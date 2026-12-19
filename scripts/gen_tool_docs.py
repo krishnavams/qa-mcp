@@ -94,6 +94,7 @@ ENGINES = [
             "analyse_root_cause",
             "generate_regression_test",
             "verify_regression_test",
+            "export_investigation_report",
         ],
     ),
     ("Administration", ["get_server_status", "list_pending_approvals", "get_audit_log", "query_application_data"]),

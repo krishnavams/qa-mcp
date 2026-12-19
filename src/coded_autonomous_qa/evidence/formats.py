@@ -30,7 +30,10 @@ ALLOWED_TYPES: dict[EvidenceKind, dict[str, str]] = {
     EvidenceKind.DOM_SNAPSHOT: {".html": "text/html", ".htm": "text/html", ".txt": "text/plain"},
     EvidenceKind.ENVIRONMENT_METADATA: {".json": "application/json"},
     EvidenceKind.REPRODUCTION_STEPS: {".md": "text/markdown", ".txt": "text/plain", ".json": "application/json"},
+    EvidenceKind.INVESTIGATION_REPORT: {".md": "text/markdown", ".json": "application/json"},
 }
+#: Kinds only the server produces. A host can neither ingest nor attach them, so a forged report cannot exist.
+SERVER_ONLY_KINDS = frozenset({EvidenceKind.INVESTIGATION_REPORT})
 ARTIFACT_KINDS = frozenset(ALLOWED_TYPES)
 
 #: Kinds that are large binary captures; passing tests drop these unless ``keep_passed='all'``.

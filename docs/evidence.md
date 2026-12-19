@@ -69,6 +69,10 @@ Set `CODED_QA_EVIDENCE_BACKEND_LOG_FILE` to a file under `CODED_QA_ALLOWED_ROOTS
 
 `get_defect_evidence`, `get_artifact_manifest`, `export_defect_evidence_zip`, `ingest_evidence`, `check_evidence_completeness`, `get_evidence_storage_report`, `cleanup_evidence` — see [tools.md](tools.md). Completeness statuses: `captured`, `corrupt`, `missing`, `missing_host_evidence` (these three make a package incomplete) and the explained non-gaps `unsupported_by_engine`, `disabled_by_policy`, `disabled_by_config`, `discarded_by_retention`, `not_configured`, `not_found`, `not_applicable`, `not_supplied`.
 
+## Investigation reports
+
+`export_investigation_report` stores a Markdown and a JSON report as artifacts of kind `investigation_report` in the original run's case directory, hashed, manifest-indexed and linked to the defect (so cleanup keeps them). The kind is produced by the server only: `ingest_evidence` refuses it (`server_only_kind`), and investigation analysis ignores it so a report is never read back as evidence. See [autonomous-bug-investigator/README.md](autonomous-bug-investigator/README.md).
+
 ## Known limitations
 
 - Video and trace pixels are not redacted; the policy above is the only protection.

@@ -434,3 +434,26 @@ async def test_verify_regression_test_over_mcp(tmp_path, workspace):
         assert done["verification"]["executions"][1]["outcome"] == "not_performed"
         assert [e["role"] for e in done["verification"]["executions"]] == ["original", "reproduction", "verification"]
     assert [a for a in svc.repo.list_audit(100) if a["tool"] == "verify_regression_test"]
+
+
+async def test_export_report_tool_over_mcp(tmp_path, workspace):
+    from tests.unit.investigation_support import failed_defect, safe_steps
+
+    settings = make_settings(tmp_path, workspace)
+    mcp, svc = create_server(settings, SQLiteKnowledgeRepository(settings.db_path))
+    defect = failed_defect(svc, safe_steps())
+    async with Client(mcp) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        assert tools["export_investigation_report"].annotations.destructive_hint is False
+        assert tools["export_investigation_report"].annotations.open_world_hint is False
+        inv_id = data(await c.call_tool("start_bug_investigation", {"defect_id": defect["id"]}))["investigation_id"]
+        out = data(await c.call_tool("export_investigation_report", {"investigation_id": inv_id}))
+        assert out["report_version"] == 1 and out["created"] is True and len(out["artifacts"]) == 2
+        assert {a["format"] for a in out["artifacts"]} == {"markdown", "json"}
+        assert len(out["sections"]) == 12 and "## 12. Remaining risks and unanswered questions" in out["markdown"]
+        assert all(len(a["sha256"]) == 64 for a in out["artifacts"])
+        again = data(await c.call_tool("export_investigation_report", {"investigation_id": inv_id}))
+        assert again["created"] is False and again["content_hash"] == out["content_hash"]
+        missing = data(await c.call_tool("export_investigation_report", {"investigation_id": "inv_nope"}))
+        assert missing["error_code"] == "not_found"
+    assert [a for a in svc.repo.list_audit(100) if a["tool"] == "export_investigation_report"]

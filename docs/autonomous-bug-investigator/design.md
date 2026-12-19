@@ -1,7 +1,10 @@
 # Autonomous Bug Investigator - design
 
-Status: **design only** (stage 1). No application code has been changed. Everything below was verified against the
-source on branch `claude/keen-ramanujan-vb92ws` at `dd564ef` (clean tree; one commit ahead of origin).
+Status: **implemented** (stages 2-8; see [README.md](README.md) for the user guide). This document is the original
+design, verified against the source at `dd564ef`. Where the implementation differs: tests are *proposed* and
+verification replays the recorded recipe through the existing engine rather than executing approved pytest code;
+the target test repository is found through the existing `CODED_QA_POM_DIRS` / `CODED_QA_TEST_DIRS` settings and the
+POM index; verification takes two approvals (the test proposal, and the run's plan when a step is state-changing).
 
 Product principle: QA-MCP never pretends to know what the evidence does not establish.
 

@@ -91,7 +91,11 @@ class EvidenceAnalyzer:
         run = self.repo.get_run(inv.run_id)
         results = [r for r in self.repo.list_step_results(inv.run_id) if inv.test_case_id in (None, r.test_case_id)]
         tc = self._test_case(inv.test_case_id or (results[0].test_case_id if results else None))
-        artifacts = self.repo.list_artifacts(run_id=inv.run_id, test_case_id=inv.test_case_id)
+        artifacts = [  # a report the server generated earlier is output, never evidence
+            a
+            for a in self.repo.list_artifacts(run_id=inv.run_id, test_case_id=inv.test_case_id)
+            if a.kind is not EvidenceKind.INVESTIGATION_REPORT
+        ]
         inventory = [self._inventory(a) for a in artifacts]
         usable = [a for a, i in zip(artifacts, inventory, strict=True) if i["verification"] == "ok"]
         for a, i in zip(artifacts, inventory, strict=True):

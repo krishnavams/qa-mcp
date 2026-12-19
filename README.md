@@ -20,6 +20,17 @@ Every failed test case gets a verified evidence package (video, trace, screensho
 - **Honest capability reporting.** Engines declare what they can capture; Selenium never claims video, trace or HAR, and host engines never get fabricated evidence. Completeness separates unsupported, disabled, discarded and genuinely missing.
 - **Verified, portable packages.** SHA-256 per artifact, per-case manifests, and ZIP export that re-verifies every file and fails on corruption.
 
+## Highlights: Autonomous Bug Investigator
+
+From a recorded defect to a developer-ready report, with the evidence deciding what is claimed. Guide: [docs/autonomous-bug-investigator/README.md](docs/autonomous-bug-investigator/README.md).
+
+- **Facts, inferences, hypotheses and unknowns are kept apart.** Every finding cites its evidence; missing evidence is reported with its impact; "no root cause is established" is a normal result.
+- **Safe, isolated reproduction.** The failing case is replayed as a new run with its own browser context and evidence package. Anything not demonstrably read-only needs a person's approval; nothing is retried automatically.
+- **Hypotheses are ranked, never decreed.** `confirmed` needs reproduction, two independent evidence kinds, step correlation and no contradiction. Your host LLM's hypotheses are untrusted and cannot exceed `supported`.
+- **Regression tests from your own conventions.** Pytest proposals use only discovered POMs, locators and fixtures, withhold secret values, and are never written to your repository.
+- **Honest verification.** After you fix the app, the recipe is replayed and compared with the original and reproduction runs; a pass only counts when it was first shown to fail and the server established it.
+- **Markdown and JSON reports** with 12 sections, stored and versioned through the evidence store.
+
 ## How it works (one paragraph)
 
 MCP servers cannot call another server's tools or the host's built-in tools. So this server **plans, validates and remembers**, and the host **acts**: tools that need the application return `action_requests` naming the host tool to call (Coded's `browser` + `view_image`, PyMidsense vision tools, the Automation Script Generator `skill`, `bash` for the test runner). The host performs them and reports back through `record_screen_observation`, `record_step_result`, `ingest_test_results`, … Every result carries an `execution_state` (`planned`, `awaiting_host_execution`, `in_progress`, `executed`, `verified`, `blocked`, …); nothing is reported as explored, executed or verified until the host has reported it.
@@ -68,6 +79,7 @@ Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-inte
 | [docs/tools.md](docs/tools.md) | Every MCP tool, resource and prompt (generated from the server) |
 | [docs/workflows.md](docs/workflows.md) | Example QA workflows, step by step |
 | [docs/evidence.md](docs/evidence.md) | Defect evidence and video capture: engines, storage, retention, redaction, backend logs, tools |
+| [docs/autonomous-bug-investigator/README.md](docs/autonomous-bug-investigator/README.md) | Autonomous Bug Investigator: lifecycle, tools, safety gates, report (design in `design.md`) |
 | [docs/security.md](docs/security.md) | Threat model and every safety control |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |
 

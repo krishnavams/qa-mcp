@@ -20,7 +20,7 @@ from coded_autonomous_qa.engines.bug_hunter import BugHunterEngine
 from coded_autonomous_qa.engines.context import EngineContext, result
 from coded_autonomous_qa.evidence import retention
 from coded_autonomous_qa.evidence.completeness import case_completeness
-from coded_autonomous_qa.evidence.formats import ARTIFACT_KINDS, EvidenceError
+from coded_autonomous_qa.evidence.formats import ARTIFACT_KINDS, SERVER_ONLY_KINDS, EvidenceError
 from coded_autonomous_qa.evidence.package import merge_evidence, merge_occurrence
 from coded_autonomous_qa.evidence.redaction import Redactor
 from coded_autonomous_qa.evidence.store import sha256_file
@@ -203,6 +203,8 @@ class EvidenceEngine:
             try:
                 if item.kind not in ARTIFACT_KINDS:
                     raise EvidenceError(f"{item.kind.value} is not a file artifact.", code="unsupported_kind")
+                if item.kind in SERVER_ONLY_KINDS:
+                    raise EvidenceError(f"{item.kind.value} is produced by the server only.", code="server_only_kind")
                 if item.step_id and item.step_id not in step_ids:
                     raise SafetyError(f"Step {item.step_id} is not part of that test case.", code="unknown_step")
                 art = self._ingest_one(run_id, test_case_id, item, source)

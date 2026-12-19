@@ -7,6 +7,7 @@ never writes state itself.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from coded_autonomous_qa.engines.context import EngineContext
@@ -22,6 +23,7 @@ from coded_autonomous_qa.investigation.models import (
     ReproductionPlan,
     TestProposal,
 )
+from coded_autonomous_qa.investigation.report import ReportBuilder, render_markdown
 from coded_autonomous_qa.investigation.reproduction import ReproductionPlanner, evaluate_outcome
 from coded_autonomous_qa.investigation.rootcause import MAX_HOST_CARRIED, MAX_HOST_HYPOTHESES, RootCauseAnalyzer
 from coded_autonomous_qa.investigation.states import TERMINAL, check_resume, check_transition
@@ -29,7 +31,14 @@ from coded_autonomous_qa.investigation.testgen import ConventionScanner, Regress
 from coded_autonomous_qa.investigation.verification import BLOCKED as V_BLOCKED
 from coded_autonomous_qa.investigation.verification import FIXED, compare
 from coded_autonomous_qa.knowledge import NotFound, StaleInvestigation
-from coded_autonomous_qa.knowledge.models import ApprovalStatus, TestCase, new_id, stable_hash
+from coded_autonomous_qa.knowledge.models import (
+    ApprovalStatus,
+    ArtifactSource,
+    EvidenceKind,
+    TestCase,
+    new_id,
+    stable_hash,
+)
 from coded_autonomous_qa.safety.guards import SafetyError, require_execution_permission, require_test_environment
 
 S = InvestigationState
@@ -882,3 +891,66 @@ class InvestigationEngine:
         else:  # still reproducible / inconclusive: the investigation is not finished; another attempt is possible
             inv = self.transition(inv.id, S.AWAITING_TEST_APPROVAL, tool=tool, outcome=f"verification: {verdict}")
         return {"investigation": inv, "record": rec, "finished": True, "created": created}
+
+    # ------------------------------------------------------------------ reports
+    def export_report(self, investigation_id: str, *, tool: str = "export_investigation_report") -> dict[str, Any]:
+        """Build the developer report (structured JSON and Markdown) from the stored records and keep both through
+        the existing artifact store (hashed, manifest-indexed, linked to the defect so cleanup protects them).
+        Read-only for the investigation: no state change. Idempotent: unchanged records return the latest export;
+        a changed investigation stores a new version and every earlier export is kept."""
+        inv = self.get(investigation_id)
+        report = ReportBuilder(self.ctx).build(inv)
+        content_hash = stable_hash(report)
+        markdown = render_markdown(report)
+        latest = self.last_record(inv.id, RecordKind.REPORT)
+        if latest is not None and latest.payload.get("content_hash") == content_hash:
+            return {"investigation": inv, "record": latest, "report": report, "markdown": markdown, "created": False}
+        version = len(self.repo.list_investigation_records(inv.id, RecordKind.REPORT)) + 1
+        stored: list[dict[str, Any]] = []
+        if inv.run_id and inv.test_case_id:
+            blobs = (
+                ("markdown", ".md", markdown.encode()),
+                ("json", ".json", json.dumps(report, indent=2, sort_keys=True).encode()),
+            )
+            arts = []
+            for fmt, suffix, data in blobs:
+                art = self.ctx.artifacts.add_bytes(
+                    data,
+                    suffix=suffix,
+                    run_id=inv.run_id,
+                    test_case_id=inv.test_case_id,
+                    kind=EvidenceKind.INVESTIGATION_REPORT,
+                    source=ArtifactSource.SERVER,
+                    capture_engine="server",
+                    redacted=True,
+                    summary=f"Investigation {inv.id} report v{version} ({fmt})",
+                    metadata={"investigation_id": inv.id, "version": version, "format": fmt},
+                )
+                arts.append(art)
+                stored.append(
+                    {
+                        "format": fmt,
+                        "artifact_id": art.id,
+                        "sha256": art.sha256,
+                        "size_bytes": art.size_bytes,
+                        "path": str(self.ctx.artifacts.resolve(art)),
+                    }
+                )
+            self.repo.link_defect_artifacts(inv.defect_id, [a.id for a in arts])
+        rec, created = self.add_record(
+            inv.id,
+            RecordKind.REPORT,
+            {"version": version, "content_hash": content_hash, "state": inv.state.value, "artifacts": stored,
+             "stored": bool(stored)},
+            input_hash={"report": content_hash},
+        )  # fmt: skip
+        self.repo.append_investigation_event(
+            InvestigationEvent(
+                investigation_id=inv.id,
+                kind="stage",
+                tool=tool,
+                outcome=f"report v{version} exported" if stored else "report built (nothing to store it under)",
+                data={"record_id": rec.id, "content_hash": content_hash},
+            )
+        )
+        return {"investigation": inv, "record": rec, "report": report, "markdown": markdown, "created": created}

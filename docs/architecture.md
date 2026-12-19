@@ -116,6 +116,10 @@ Data location (outside the repository):
 
 `evidence/` (`ArtifactStore`, `CaseSession`, `Redactor`, retention, completeness) sits between the adapters and the repository. Adapters only declare capabilities and return raw files (`begin_case` / `end_case`); the recorder redacts, stores, hashes and indexes them, and `BugHunter` links the package to the defect. Full description: [evidence.md](evidence.md).
 
+## Bug investigation
+
+`investigation/` coordinates stages over existing components; it adds no evidence store and no execution engine. `InvestigationEngine` is the only writer of investigation state (compare-and-set `version`, every transition stored with its event, immutable append-only stage records with an input hash for idempotency). `EvidenceAnalyzer` (timeline and classified findings), `ReproductionPlanner` and `evaluate_outcome` (reproduction through `ExecutionEngine`), `RootCauseAnalyzer` (ranked hypotheses; host input untrusted), `RegressionTestGenerator` with `ConventionScanner` (proposal-only), `compare` (three-way verification) and `ReportBuilder` are deterministic and never call a model. Details: [autonomous-bug-investigator/README.md](autonomous-bug-investigator/README.md).
+
 ## Regression learning
 
 `ingest_test_results` updates per-test history (runs, failures, pass↔fail flips, duration). When a run is linked to a `change_id`, every (changed file, test) pair is counted in `failure_associations`, so a test that failed the last time `auth.py` changed is recommended the next time `auth.py` changes, even with no import path between them.

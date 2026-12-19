@@ -837,6 +837,35 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             verification=p,
         )
 
+    @tool("discovery", RECORDING)
+    def export_investigation_report(investigation_id: str) -> dict[str, Any]:
+        """Export the developer report for an investigation as Markdown and structured JSON, with these sections:
+        defect, investigation, environment, original failure, evidence inventory, chronological timeline,
+        reproduction outcome, root-cause hypotheses, supporting and contradicting evidence, regression-test
+        proposal, verification outcome, remaining risks and unanswered questions. Built only from stored records;
+        it shows each hypothesis, proposal and verdict at its recorded status and says what is still unknown.
+        Both files are stored through the evidence store (hashed, linked to the defect); a changed investigation
+        gets a new version and earlier exports are kept. The investigation itself is not changed."""
+        out = svc.investigator.export_report(investigation_id)
+        rec, report = out["record"], out["report"]
+        p = rec.payload
+        return result(
+            ExecutionState.ANALYZED,
+            (
+                f"Report v{p['version']} exported ({'new' if out['created'] else 'unchanged'})."
+                if p["stored"]
+                else "Report built but not stored: the investigation has no execution to store it under."
+            ),
+            **_investigation_view(out["investigation"]),
+            created=out["created"],
+            report_record_id=rec.id,
+            report_version=p["version"],
+            content_hash=p["content_hash"],
+            artifacts=p["artifacts"],
+            sections=list(report["sections"]),
+            markdown=out["markdown"],
+        )
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""
