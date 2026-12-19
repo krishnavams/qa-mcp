@@ -63,6 +63,16 @@ class EvidenceKind(StrEnum):
     TEST_RESULT = "test_result"
     HUMAN = "human"
     AI_INFERENCE = "ai_inference"  # reasoning only — never sufficient for verification
+    # Defect-investigation artifacts (stored files, see ``coded_autonomous_qa.evidence``).
+    VIDEO = "video"
+    PLAYWRIGHT_TRACE = "playwright_trace"
+    CONSOLE_LOG = "console_log"
+    NETWORK_LOG = "network_log"
+    HAR = "har"
+    BACKEND_LOG = "backend_log"
+    DOM_SNAPSHOT = "dom_snapshot"
+    ENVIRONMENT_METADATA = "environment_metadata"
+    REPRODUCTION_STEPS = "reproduction_steps"
 
 
 class VerificationLevel(StrEnum):
@@ -91,6 +101,72 @@ class Evidence(Strict):
     file_verified: bool = Field(default=False, description="True when the server hashed the referenced file.")
     verification: VerificationLevel | None = Field(default=None, description="Set on execution evidence.")
     provenance: dict[str, Any] = Field(default_factory=dict, description="Reporter, engine, session, assertion.")
+    # Set when ``ref`` is a file kept in the artifact store (all optional, so older records still load).
+    artifact_id: str | None = Field(default=None, description="Artifact store id of the stored file.")
+    test_case_id: str | None = None
+    step_id: str | None = None
+    size_bytes: int | None = None
+    mime_type: str | None = None
+    capture_engine: str | None = Field(default=None, description="Engine that captured it (playwright, host, ...).")
+    redacted: bool = Field(default=False, description="True when secrets were scrubbed before the file was stored.")
+
+
+class ArtifactSource(StrEnum):
+    SERVER = "server"  # captured by a direct engine inside this process
+    HOST = "host"  # supplied by the host and ingested (copied and re-hashed)
+
+
+class Artifact(Strict):
+    """A file in the evidence store: one row of the evidence index, one entry of a manifest."""
+
+    id: str = Field(default_factory=lambda: new_id("art"))
+    run_id: str
+    test_case_id: str
+    step_id: str | None = None
+    kind: EvidenceKind
+    relpath: str = Field(description="Path relative to the evidence directory (never absolute).")
+    sha256: str
+    size_bytes: int = Field(ge=0)
+    mime_type: str
+    source: ArtifactSource
+    capture_engine: str
+    redacted: bool = False
+    summary: str = Field(default="", max_length=1000)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utcnow)
+
+    def to_evidence(self, ref: str, *, summary: str | None = None) -> Evidence:
+        """The :class:`Evidence` record that points at this stored file."""
+        return Evidence(
+            kind=self.kind,
+            summary=(summary or self.summary or f"{self.kind.value} artifact")[:4000],
+            ref=ref,
+            sha256=self.sha256,
+            source_tool=self.capture_engine,
+            run_id=self.run_id,
+            captured_at=self.created_at,
+            file_verified=True,
+            provenance={"source": self.source.value},
+            artifact_id=self.id,
+            test_case_id=self.test_case_id,
+            step_id=self.step_id,
+            size_bytes=self.size_bytes,
+            mime_type=self.mime_type,
+            capture_engine=self.capture_engine,
+            redacted=self.redacted,
+        )
+
+
+class CaptureIssue(Strict):
+    """Something that could not be captured. Stored next to the artifacts, never instead of the test outcome."""
+
+    id: str = Field(default_factory=lambda: new_id("cap"))
+    run_id: str
+    test_case_id: str | None = None
+    kind: EvidenceKind | None = None
+    stage: str = Field(description="start | stop | sanitize | store | ingest | backend_logs")
+    message: str = Field(max_length=2000)
+    created_at: str = Field(default_factory=utcnow)
 
 
 # ---------------------------------------------------------------------------
