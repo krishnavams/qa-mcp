@@ -3,17 +3,36 @@ and `uv run playwright install chromium` (or set CODED_QA_BROWSER_EXECUTABLE).""
 
 from __future__ import annotations
 
+import platform
 import uuid
 from pathlib import Path
 from typing import Any
 
-from coded_autonomous_qa.adapters.browser.base import AdapterError, BrowserAdapter, UrlGuard
+from coded_autonomous_qa.adapters.browser.base import (
+    AdapterError,
+    BrowserAdapter,
+    CapturedFile,
+    CaptureScope,
+    CaseCapture,
+    UrlGuard,
+)
 from coded_autonomous_qa.adapters.browser.semantic import CLICK_ROLES
-from coded_autonomous_qa.knowledge.models import ElementTarget, StepAction
+from coded_autonomous_qa.knowledge.models import ElementTarget, EvidenceKind, StepAction
 
 
 class PlaywrightAdapter(BrowserAdapter):
     engine = "playwright"
+    evidence_capabilities = frozenset(
+        {
+            EvidenceKind.SCREENSHOT,
+            EvidenceKind.VIDEO,
+            EvidenceKind.PLAYWRIGHT_TRACE,
+            EvidenceKind.HAR,
+            EvidenceKind.CONSOLE_LOG,
+            EvidenceKind.NETWORK_LOG,
+            EvidenceKind.DOM_SNAPSHOT,
+        }
+    )
 
     def __init__(
         self,
@@ -34,6 +53,13 @@ class PlaywrightAdapter(BrowserAdapter):
         w, h = (int(x) for x in viewport.lower().split("x"))
         self.viewport = {"width": w, "height": h}
         self._pw = self._browser = self._context = self.page = None
+        self._scope: CaptureScope | None = None
+        self._tracing = False
+        self._start_issues: list[tuple[EvidenceKind | None, str, str]] = []
+        self._videos: list[Any] = []
+        self._console_full: list[str] = []
+        self._network_full: list[str] = []
+        self._correlation: dict[str, None] = {}  # insertion-ordered set of correlation ids seen in responses
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -48,9 +74,13 @@ class PlaywrightAdapter(BrowserAdapter):
         self.reset()
 
     def reset(self) -> None:
+        self._open_context()
+
+    def _open_context(self, context_options: dict[str, Any] | None = None) -> None:
         if self._context is not None:
             self._context.close()
-        self._context = self._browser.new_context(viewport=self.viewport)
+        self._videos, self._console_full, self._network_full, self._correlation = [], [], [], {}
+        self._context = self._browser.new_context(viewport=self.viewport, **(context_options or {}))
         self._context.set_default_timeout(self.timeout_ms)
         # The guard is context-wide: it sees the main-frame navigation of EVERY page, including tabs opened by
         # target=_blank links or window.open, before the request is sent.
@@ -61,6 +91,11 @@ class PlaywrightAdapter(BrowserAdapter):
         self._network.clear()
 
     def _watch(self, page: Any) -> None:
+        if page.video is not None:
+            self._videos.append(page.video)
+        page.on("console", lambda m: self._console_full.append(f"{m.type}: {m.text}"))
+        page.on("pageerror", lambda e: self._console_full.append(f"uncaught: {e}"))
+        page.on("response", self._note_response)
         page.on("console", lambda m: self._console.append(f"{m.type}: {m.text}") if m.type == "error" else None)
         page.on("pageerror", lambda e: self._console.append(f"uncaught: {e}"))
         page.on("requestfailed", lambda r: self._network.append(f"{r.method} {r.url} ({r.failure or 'failed'})"))
@@ -70,6 +105,20 @@ class PlaywrightAdapter(BrowserAdapter):
                 self._network.append(f"{r.request.method} {r.url} -> HTTP {r.status}") if r.status >= 400 else None
             ),
         )
+
+    def _note_response(self, response: Any) -> None:
+        """Full network log line plus any correlation id the backend echoed in a response header."""
+        req = response.request
+        self._network_full.append(f"{req.method} {response.url} -> HTTP {response.status} ({req.resource_type})")
+        if self._scope is None:
+            return
+        try:
+            headers = response.headers
+        except Exception:
+            return
+        for name in self._scope.correlation_headers:
+            if value := headers.get(name):
+                self._correlation[value[:128]] = None
 
     def _other_pages(self) -> list[tuple[Any, str]]:
         out = []
@@ -123,6 +172,128 @@ class PlaywrightAdapter(BrowserAdapter):
             "browser": self.browser_name,
             "browser_version": self._browser.version if self._browser else None,
         }
+
+    # ------------------------------------------------------------------ per-test-case capture
+    def begin_case(self, scope: CaptureScope | None = None) -> None:
+        """New browser context for one test case; video, HAR and trace start before any step runs.
+
+        Recording that cannot start never stops the test: the context is created without it and the problem is
+        reported by :meth:`end_case`."""
+        self._scope, self._tracing = scope, False
+        self._start_issues = []
+        if scope is None:
+            self.reset()
+            return
+        scope.work_dir.mkdir(parents=True, exist_ok=True)
+        video = (
+            {"record_video_dir": str(scope.work_dir / "video"), "record_video_size": dict(self.viewport)}
+            if scope.video
+            else {}
+        )
+        # Bodies are omitted from the HAR: they would carry customer data; headers/cookies are redacted afterwards.
+        har = (
+            {
+                "record_har_path": str(scope.work_dir / "network.har"),
+                "record_har_content": "omit",
+                "record_har_mode": "full",
+            }
+            if scope.har
+            else {}
+        )
+        # Degrade one capability at a time: no video first (it needs ffmpeg), then no HAR, then plain.
+        attempts = [(video | har, None), (har, "video"), ({}, "video and HAR")]
+        for i, (options, _) in enumerate(attempts):
+            try:
+                self._open_context(options)
+                break
+            except Exception as exc:
+                reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+                if i + 1 == len(attempts):
+                    raise AdapterError(f"Could not create a browser context for the test case: {reason}") from exc
+                dropped = attempts[i + 1][1]
+                kind = EvidenceKind.VIDEO if dropped == "video" else None
+                self._start_issues.append((kind, "start", f"{dropped} will not be recorded: {reason}"))
+        if scope.trace:
+            try:
+                self._context.tracing.start(screenshots=scope.trace_screenshots, snapshots=True, sources=False)
+                self._tracing = True
+            except Exception as exc:
+                self._start_issues.append((EvidenceKind.PLAYWRIGHT_TRACE, "start", f"trace did not start: {exc}"))
+
+    def end_case(self) -> CaseCapture:
+        """Stop tracing, take a final DOM snapshot, close the context (which finalizes video and HAR) and return
+        the raw files. Every stage is isolated so one failure does not lose the others."""
+        scope = self._scope
+        cap = CaseCapture(issues=list(self._start_issues))
+        if scope is None or self._context is None:
+            return cap
+        context, page = self._context, self.page
+
+        def attempt(kind: EvidenceKind | None, stage: str, fn: Any) -> None:
+            try:
+                fn()
+            except Exception as exc:
+                cap.issues.append(
+                    (kind, stage, f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}")
+                )
+
+        cap.environment = self.describe() | {
+            "viewport": self.viewport,
+            "playwright_os": platform.platform(),
+            "final_url": None,
+        }
+        if page is not None:
+            attempt(None, "stop", lambda: cap.environment.update(final_url=page.url, final_title=page.title()))
+        if scope.dom_snapshot and page is not None:
+            attempt(EvidenceKind.DOM_SNAPSHOT, "stop", lambda: self._dump_dom(page, scope, cap))
+        if self._tracing:
+            trace_path = scope.work_dir / "trace.zip"
+
+            def stop_trace() -> None:
+                context.tracing.stop(path=str(trace_path))
+                cap.files.append(
+                    CapturedFile(EvidenceKind.PLAYWRIGHT_TRACE, trace_path, "Playwright trace (open with trace viewer)")
+                )
+
+            attempt(EvidenceKind.PLAYWRIGHT_TRACE, "stop", stop_trace)
+        attempt(None, "stop", context.close)  # finalizes the video and HAR files; nothing is read before this
+        self._context = self.page = None
+        self._tracing = False
+        if scope.video:
+            for i, video in enumerate(self._videos):
+                attempt(
+                    EvidenceKind.VIDEO,
+                    "stop",
+                    lambda v=video, i=i: cap.files.append(
+                        CapturedFile(EvidenceKind.VIDEO, Path(v.path()), "browser video", {"page_index": i})
+                    ),
+                )
+        har = scope.work_dir / "network.har"
+        if scope.har:
+            if har.is_file():
+                cap.files.append(CapturedFile(EvidenceKind.HAR, har, "HAR network capture (bodies omitted)"))
+            else:
+                cap.issues.append((EvidenceKind.HAR, "stop", "HAR file was not written"))
+        if scope.console_log and self._console_full:
+            self._write_log(scope.work_dir / "console.log", self._console_full, EvidenceKind.CONSOLE_LOG, cap)
+        if scope.network_log and self._network_full:
+            self._write_log(scope.work_dir / "network.log", self._network_full, EvidenceKind.NETWORK_LOG, cap)
+        cap.correlation_ids = list(self._correlation)
+        return cap
+
+    @staticmethod
+    def _write_log(path: Path, lines: list[str], kind: EvidenceKind, cap: CaseCapture) -> None:
+        try:
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            cap.files.append(CapturedFile(kind, path, f"{kind.value.replace('_', ' ')} for the test case"))
+        except OSError as exc:
+            cap.issues.append((kind, "stop", f"could not write {path.name}: {exc}"))
+
+    @staticmethod
+    def _dump_dom(page: Any, scope: CaptureScope, cap: CaseCapture) -> None:
+        path = scope.work_dir / "dom.html"
+        path.write_text(page.content(), encoding="utf-8")
+        cap.files.append(CapturedFile(EvidenceKind.DOM_SNAPSHOT, path, "DOM of the final page state"))
 
     # ------------------------------------------------------------------ primitives
     def _goto(self, url: str) -> None:
