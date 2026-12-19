@@ -10,6 +10,16 @@ A standalone **Model Context Protocol server** that gives the [Coded](https://gi
 | 19 | **Natural Language Testing** | Parses plain-English tests, generates positive + negative plans mapped to host tools and existing POM members, runs them through the host, and writes reports. |
 | 20 | **Autonomous Regression Brain** | Read-only git analysis, import-graph impact, POM/screen mapping, risk scoring, and test selection that learns from historical failures. |
 
+## Highlights: defect evidence
+
+Every failed test case gets a verified evidence package (video, trace, screenshots, logs, HAR, DOM, environment, reproduction steps, optional backend logs). Details in [docs/evidence.md](docs/evidence.md).
+
+- **Per-test-case recording that can't lose the test.** Fresh browser context per case, with video, HAR and trace running before step one and the context closed before files are read. Capture failures degrade one capability at a time and never change the test outcome.
+- **Duplicate defects keep every execution's evidence.** A repeat failure adds an occurrence with its own video, trace and logs; evidence linked to a defect is never deleted.
+- **Redaction before storage.** Secrets, auth headers, cookies and URL tokens are scrubbed from logs, DOM, HAR and traces, with a fail-closed re-scan. Video and trace screenshots are disabled when a test types secrets.
+- **Honest capability reporting.** Engines declare what they can capture; Selenium never claims video, trace or HAR, and host engines never get fabricated evidence. Completeness separates unsupported, disabled, discarded and genuinely missing.
+- **Verified, portable packages.** SHA-256 per artifact, per-case manifests, and ZIP export that re-verifies every file and fails on corruption.
+
 ## How it works (one paragraph)
 
 MCP servers cannot call another server's tools or the host's built-in tools. So this server **plans, validates and remembers**, and the host **acts**: tools that need the application return `action_requests` naming the host tool to call (Coded's `browser` + `view_image`, PyMidsense vision tools, the Automation Script Generator `skill`, `bash` for the test runner). The host performs them and reports back through `record_screen_observation`, `record_step_result`, `ingest_test_results`, … Every result carries an `execution_state` (`planned`, `awaiting_host_execution`, `in_progress`, `executed`, `verified`, `blocked`, …); nothing is reported as explored, executed or verified until the host has reported it.
