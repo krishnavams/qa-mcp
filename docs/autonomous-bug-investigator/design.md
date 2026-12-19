@@ -33,6 +33,13 @@ Product principle: QA-MCP never pretends to know what the evidence does not esta
 5. **State-changing detection exists only as `TestStep.destructive` + keywords** (`destructive_terms`). The reproduction planner reuses it and adds a conservative rule: an unclassifiable step in a reproduction is treated as state-changing.
 6. **Regression-test generation has real inputs only when POMs are indexed** (`list_poms`) and the repository has a test layout the code index can see. If not, the proposal is emitted as a structured specification with `code=None` and a stated limitation.
 
+### 1.3 Reasoning model (confirmed with the operator)
+
+The operator's coding agent has its own LLMs. QA-MCP therefore stays deterministic and **never calls a model**:
+the host LLM reads the stored findings and proposes hypotheses, reproduction refinements and test code through the
+investigation tools; the server validates every proposal against stored evidence (cited artifacts exist and are
+verified, quoted identifiers occur in the cited text, safety gates apply) and records it with `origin=host`.
+
 ## 2. Architecture
 
 New package `src/coded_autonomous_qa/investigation/`, wired into `Services` as `svc.investigator`. It **coordinates** existing engines; it contains no capture, storage or execution logic of its own.

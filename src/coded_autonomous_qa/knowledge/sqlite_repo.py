@@ -18,6 +18,12 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
+from coded_autonomous_qa.investigation.models import (
+    Investigation,
+    InvestigationEvent,
+    InvestigationRecord,
+    RecordKind,
+)
 from coded_autonomous_qa.knowledge.models import (
     Application,
     Approval,
@@ -45,7 +51,7 @@ from coded_autonomous_qa.safety.masking import mask_value
 
 M = TypeVar("M", bound=BaseModel)
 
-SCHEMA_VERSION = 2  # 2: artifact columns on evidence_index, defect_artifacts, capture_issues
+SCHEMA_VERSION = 3  # 2: artifact columns, defect_artifacts, capture_issues; 3: investigations (+events, records)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -98,6 +104,18 @@ CREATE TABLE IF NOT EXISTS defect_artifacts (
   step_id TEXT, linked_at TEXT NOT NULL, PRIMARY KEY(defect_id, artifact_id));
 CREATE TABLE IF NOT EXISTS capture_issues (
   id TEXT PRIMARY KEY, run_id TEXT NOT NULL, test_case_id TEXT, created_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS investigations (
+  id TEXT PRIMARY KEY, defect_id TEXT NOT NULL, run_id TEXT, test_case_id TEXT, state TEXT NOT NULL,
+  version INTEGER NOT NULL, created_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS investigation_events (
+  id TEXT PRIMARY KEY, investigation_id TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL,
+  UNIQUE(investigation_id, seq));
+CREATE TABLE IF NOT EXISTS investigation_records (
+  id TEXT PRIMARY KEY, investigation_id TEXT NOT NULL, kind TEXT NOT NULL, input_hash TEXT, created_at TEXT NOT NULL,
+  data TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_investigation_record_input
+  ON investigation_records(investigation_id, kind, input_hash) WHERE input_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_investigations_defect ON investigations(defect_id, state);
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, tool TEXT NOT NULL, tier TEXT NOT NULL,
   arguments TEXT NOT NULL, outcome TEXT NOT NULL, execution_state TEXT, duration_ms INTEGER NOT NULL,
@@ -125,6 +143,10 @@ _ARTIFACT_OWNER = "artifact"
 
 class NotFound(KeyError):
     pass
+
+
+class StaleInvestigation(Exception):
+    """The investigation changed since it was read (another writer advanced it)."""
 
 
 class ArtifactInUse(Exception):
@@ -696,6 +718,129 @@ class SQLiteKnowledgeRepository:
             )
         return self._many(CaptureIssue, "SELECT data FROM capture_issues WHERE run_id=? ORDER BY rowid", (run_id,))
 
+    # --- investigations -------------------------------------------------------------
+    def save_investigation(
+        self, inv: Investigation, *, event: InvestigationEvent | None = None, expected_version: int | None = None
+    ) -> Investigation:
+        """Insert or update with compare-and-set on ``version``; the event is stored in the same transaction, so a
+        state change and its history can never diverge. ``expected_version=None`` is only for a new record."""
+        with self._tx() as c:
+            current = c.execute("SELECT version FROM investigations WHERE id=?", (inv.id,)).fetchone()
+            if current is None:
+                if expected_version is not None:
+                    raise NotFound(f"Investigation not found: {inv.id}")
+                saved = inv.model_copy(update={"version": 1})
+                c.execute(
+                    "INSERT INTO investigations(id, defect_id, run_id, test_case_id, state, version, created_at, data) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        saved.id,
+                        saved.defect_id,
+                        saved.run_id,
+                        saved.test_case_id,
+                        saved.state.value,
+                        1,
+                        saved.created_at,
+                        _dump(saved),
+                    ),
+                )
+            else:
+                if expected_version is None or current["version"] != expected_version:
+                    raise StaleInvestigation(f"Investigation {inv.id} was changed by another writer.")
+                saved = inv.model_copy(update={"version": expected_version + 1, "updated_at": utcnow()})
+                c.execute(
+                    "UPDATE investigations SET state=?, version=?, data=? WHERE id=?",
+                    (saved.state.value, saved.version, _dump(saved), saved.id),
+                )
+            if event is not None:
+                self._insert_event(c, event.model_copy(update={"investigation_id": saved.id}))
+        return saved
+
+    @staticmethod
+    def _insert_event(c: sqlite3.Connection, event: InvestigationEvent) -> InvestigationEvent:
+        seq = c.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM investigation_events WHERE investigation_id=?",
+            (event.investigation_id,),
+        ).fetchone()["n"]
+        stored = event.model_copy(update={"seq": seq})
+        c.execute(
+            "INSERT INTO investigation_events(id, investigation_id, seq, at, data) VALUES(?,?,?,?,?)",
+            (stored.id, stored.investigation_id, seq, stored.at, _dump(stored)),
+        )
+        return stored
+
+    def append_investigation_event(self, event: InvestigationEvent) -> InvestigationEvent:
+        with self._tx() as c:
+            if c.execute("SELECT 1 FROM investigations WHERE id=?", (event.investigation_id,)).fetchone() is None:
+                raise NotFound(f"Investigation not found: {event.investigation_id}")
+            return self._insert_event(c, event)
+
+    def get_investigation(self, investigation_id: str) -> Investigation:
+        return self._one(Investigation, "SELECT data FROM investigations WHERE id=?", (investigation_id,))
+
+    def list_investigations(self, defect_id: str | None = None, state: str | None = None) -> list[Investigation]:
+        where, params = [], []
+        if defect_id:
+            where.append("defect_id=?")
+            params.append(defect_id)
+        if state:
+            where.append("state=?")
+            params.append(state)
+        sql = "SELECT data FROM investigations" + (" WHERE " + " AND ".join(where) if where else "")
+        return self._many(Investigation, sql + " ORDER BY created_at, rowid", tuple(params))
+
+    def list_investigation_events(self, investigation_id: str) -> list[InvestigationEvent]:
+        return self._many(
+            InvestigationEvent,
+            "SELECT data FROM investigation_events WHERE investigation_id=? ORDER BY seq",
+            (investigation_id,),
+        )
+
+    def save_investigation_record(self, record: InvestigationRecord) -> tuple[InvestigationRecord, bool]:
+        """Append a stage record. With an ``input_hash`` the call is idempotent: an existing record for the same
+        (investigation, kind, hash) is returned with ``created=False``."""
+        with self._tx() as c:
+            if c.execute("SELECT 1 FROM investigations WHERE id=?", (record.investigation_id,)).fetchone() is None:
+                raise NotFound(f"Investigation not found: {record.investigation_id}")
+            if record.input_hash is not None:
+                row = c.execute(
+                    "SELECT data FROM investigation_records WHERE investigation_id=? AND kind=? AND input_hash=?",
+                    (record.investigation_id, record.kind.value, record.input_hash),
+                ).fetchone()
+                if row is not None:
+                    return InvestigationRecord.model_validate_json(row["data"]), False
+            c.execute(
+                "INSERT INTO investigation_records(id, investigation_id, kind, input_hash, created_at, data) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    record.id,
+                    record.investigation_id,
+                    record.kind.value,
+                    record.input_hash,
+                    record.created_at,
+                    _dump(record),
+                ),
+            )
+        return record, True
+
+    def get_investigation_record(self, record_id: str) -> InvestigationRecord:
+        return self._one(InvestigationRecord, "SELECT data FROM investigation_records WHERE id=?", (record_id,))
+
+    def list_investigation_records(
+        self, investigation_id: str, kind: RecordKind | None = None
+    ) -> list[InvestigationRecord]:
+        if kind is not None:
+            return self._many(
+                InvestigationRecord,
+                "SELECT data FROM investigation_records WHERE investigation_id=? AND kind=? ORDER BY rowid",
+                (investigation_id, kind.value),
+            )
+        return self._many(
+            InvestigationRecord,
+            "SELECT data FROM investigation_records WHERE investigation_id=? ORDER BY rowid",
+            (investigation_id,),
+        )
+
     # --- evidence / audit ---------------------------------------------------------
     def list_evidence(self, owner_type: str, owner_id: str) -> list[dict[str, Any]]:
         return [
@@ -760,6 +905,9 @@ class SQLiteKnowledgeRepository:
             "evidence_index",
             "defect_artifacts",
             "capture_issues",
+            "investigations",
+            "investigation_events",
+            "investigation_records",
             "audit_log",
         ]
         return {t: self._rows(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"] for t in tables}
