@@ -18,11 +18,19 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
+from coded_autonomous_qa.investigation.models import (
+    Investigation,
+    InvestigationEvent,
+    InvestigationRecord,
+    RecordKind,
+)
 from coded_autonomous_qa.knowledge.models import (
     Application,
     Approval,
     ApprovalStatus,
+    Artifact,
     BusinessRule,
+    CaptureIssue,
     ChangeSet,
     CodeDependency,
     Component,
@@ -43,7 +51,7 @@ from coded_autonomous_qa.safety.masking import mask_value
 
 M = TypeVar("M", bound=BaseModel)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3  # 2: artifact columns, defect_artifacts, capture_issues; 3: investigations (+events, records)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -91,6 +99,23 @@ CREATE TABLE IF NOT EXISTS failure_associations (
 CREATE TABLE IF NOT EXISTS evidence_index (
   id INTEGER PRIMARY KEY AUTOINCREMENT, owner_type TEXT NOT NULL, owner_id TEXT NOT NULL, kind TEXT NOT NULL,
   ref TEXT, sha256 TEXT, summary TEXT NOT NULL, captured_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS defect_artifacts (
+  defect_id TEXT NOT NULL, artifact_id TEXT NOT NULL, run_id TEXT NOT NULL, test_case_id TEXT NOT NULL,
+  step_id TEXT, linked_at TEXT NOT NULL, PRIMARY KEY(defect_id, artifact_id));
+CREATE TABLE IF NOT EXISTS capture_issues (
+  id TEXT PRIMARY KEY, run_id TEXT NOT NULL, test_case_id TEXT, created_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS investigations (
+  id TEXT PRIMARY KEY, defect_id TEXT NOT NULL, run_id TEXT, test_case_id TEXT, state TEXT NOT NULL,
+  version INTEGER NOT NULL, created_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS investigation_events (
+  id TEXT PRIMARY KEY, investigation_id TEXT NOT NULL, seq INTEGER NOT NULL, at TEXT NOT NULL, data TEXT NOT NULL,
+  UNIQUE(investigation_id, seq));
+CREATE TABLE IF NOT EXISTS investigation_records (
+  id TEXT PRIMARY KEY, investigation_id TEXT NOT NULL, kind TEXT NOT NULL, input_hash TEXT, created_at TEXT NOT NULL,
+  data TEXT NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_investigation_record_input
+  ON investigation_records(investigation_id, kind, input_hash) WHERE input_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_investigations_defect ON investigations(defect_id, state);
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, tool TEXT NOT NULL, tier TEXT NOT NULL,
   arguments TEXT NOT NULL, outcome TEXT NOT NULL, execution_state TEXT, duration_ms INTEGER NOT NULL,
@@ -103,8 +128,29 @@ CREATE INDEX IF NOT EXISTS ix_deps_target ON code_dependencies(repo, target);
 """
 
 
+#: Columns added to ``evidence_index`` by schema version 2 (artifact rows use owner_type='artifact').
+_ARTIFACT_COLUMNS = {
+    "artifact_id": "TEXT",
+    "run_id": "TEXT",
+    "test_case_id": "TEXT",
+    "step_id": "TEXT",
+    "size_bytes": "INTEGER",
+    "relpath": "TEXT",
+    "data": "TEXT",
+}
+_ARTIFACT_OWNER = "artifact"
+
+
 class NotFound(KeyError):
     pass
+
+
+class StaleInvestigation(Exception):
+    """The investigation changed since it was read (another writer advanced it)."""
+
+
+class ArtifactInUse(Exception):
+    """An artifact is referenced by a defect and must not be deleted."""
 
 
 def _dump(model: BaseModel) -> str:
@@ -128,11 +174,30 @@ class SQLiteKnowledgeRepository:
             self._conn.execute(
                 "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (str(SCHEMA_VERSION),)
             )
+            self._migrate()
         if self.path != ":memory:":
             try:
                 Path(self.path).chmod(0o600)
             except OSError:  # pragma: no cover
                 pass
+
+    def _migrate(self) -> None:
+        """Bring an existing database up to ``SCHEMA_VERSION``. Idempotent; only adds, never rewrites."""
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(evidence_index)")}
+        for name, decl in _ARTIFACT_COLUMNS.items():
+            if name not in have:
+                self._conn.execute(f"ALTER TABLE evidence_index ADD COLUMN {name} {decl}")
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_evidence_artifact ON evidence_index(artifact_id) "
+            "WHERE artifact_id IS NOT NULL"
+        )
+        self._conn.execute("CREATE INDEX IF NOT EXISTS ix_evidence_run ON evidence_index(run_id, test_case_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS ix_defect_artifacts_artifact ON defect_artifacts(artifact_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS ix_capture_issues_run ON capture_issues(run_id)")
+        self._conn.execute(
+            "UPDATE meta SET value=? WHERE key='schema_version' AND CAST(value AS INTEGER) < ?",
+            (str(SCHEMA_VERSION), SCHEMA_VERSION),
+        )
 
     def close(self) -> None:
         self._conn.close()
@@ -411,6 +476,8 @@ class SQLiteKnowledgeRepository:
                 (defect.id, defect.app_id, defect.signature, defect.status.value, _dump(defect)),
             )
             self._index_evidence(c, "defect", defect.id, defect.evidence)
+            # Stored files a defect points at can never be cleaned up from under it.
+            self._link_artifacts(c, defect.id, [e.artifact_id for e in defect.evidence if e.artifact_id])
         return defect
 
     def get_defect(self, defect_id: str) -> Defect:
@@ -521,6 +588,259 @@ class SQLiteKnowledgeRepository:
             out.setdefault(r["test_id"], {})[r["file_path"]] = (r["failures"], r["runs"])
         return out
 
+    # --- artifacts (files in the evidence store) ---------------------------------------
+    def save_artifact(self, artifact: Artifact) -> Artifact:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO evidence_index(owner_type, owner_id, kind, ref, sha256, summary, captured_at, "
+                "artifact_id, run_id, test_case_id, step_id, size_bytes, relpath, data) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    _ARTIFACT_OWNER,
+                    artifact.run_id,
+                    artifact.kind.value,
+                    artifact.relpath,
+                    artifact.sha256,
+                    artifact.summary,
+                    artifact.created_at,
+                    artifact.id,
+                    artifact.run_id,
+                    artifact.test_case_id,
+                    artifact.step_id,
+                    artifact.size_bytes,
+                    artifact.relpath,
+                    _dump(artifact),
+                ),
+            )
+        return artifact
+
+    def get_artifact(self, artifact_id: str) -> Artifact:
+        return self._one(Artifact, "SELECT data FROM evidence_index WHERE artifact_id=?", (artifact_id,))
+
+    def list_artifacts(
+        self, run_id: str | None = None, test_case_id: str | None = None, kind: str | None = None
+    ) -> list[Artifact]:
+        where, params = ["owner_type=?"], [_ARTIFACT_OWNER]
+        for column, value in (("run_id", run_id), ("test_case_id", test_case_id), ("kind", kind)):
+            if value is not None:
+                where.append(f"{column}=?")
+                params.append(value)
+        sql = f"SELECT data FROM evidence_index WHERE {' AND '.join(where)} ORDER BY id"
+        return self._many(Artifact, sql, tuple(params))
+
+    def delete_artifact(self, artifact_id: str) -> None:
+        """Remove an artifact's index row. Refused (:class:`ArtifactInUse`) while any defect references it."""
+        with self._tx() as c:
+            if defects := self._defects_for(c, artifact_id):
+                raise ArtifactInUse(f"Artifact {artifact_id} is referenced by defect(s) {', '.join(defects)}.")
+            c.execute("DELETE FROM evidence_index WHERE artifact_id=?", (artifact_id,))
+
+    def link_defect_artifacts(self, defect_id: str, artifact_ids: list[str]) -> int:
+        """Record that a defect references these artifacts (idempotent). Returns the number of new links."""
+        with self._tx() as c:
+            return self._link_artifacts(c, defect_id, artifact_ids)
+
+    def _link_artifacts(self, c: sqlite3.Connection, defect_id: str, artifact_ids: list[str]) -> int:
+        added = 0
+        for aid in dict.fromkeys(artifact_ids):
+            row = c.execute(
+                "SELECT run_id, test_case_id, step_id FROM evidence_index WHERE artifact_id=?", (aid,)
+            ).fetchone()
+            if row is None:
+                continue
+            cur = c.execute(
+                "INSERT OR IGNORE INTO defect_artifacts(defect_id, artifact_id, run_id, test_case_id, step_id, "
+                "linked_at) VALUES(?,?,?,?,?,?)",
+                (defect_id, aid, row["run_id"], row["test_case_id"], row["step_id"], utcnow()),
+            )
+            added += cur.rowcount
+        return added
+
+    def list_defect_artifacts(self, defect_id: str) -> list[Artifact]:
+        return self._many(
+            Artifact,
+            "SELECT e.data FROM defect_artifacts d JOIN evidence_index e ON e.artifact_id = d.artifact_id "
+            "WHERE d.defect_id=? ORDER BY d.rowid",
+            (defect_id,),
+        )
+
+    @staticmethod
+    def _defects_for(c: sqlite3.Connection, artifact_id: str) -> list[str]:
+        return [
+            r["defect_id"]
+            for r in c.execute("SELECT defect_id FROM defect_artifacts WHERE artifact_id=?", (artifact_id,))
+        ]
+
+    def defects_for_artifact(self, artifact_id: str) -> list[str]:
+        return [
+            r["defect_id"]
+            for r in self._rows("SELECT defect_id FROM defect_artifacts WHERE artifact_id=?", (artifact_id,))
+        ]
+
+    def referenced_artifact_ids(self) -> set[str]:
+        return {r["artifact_id"] for r in self._rows("SELECT DISTINCT artifact_id FROM defect_artifacts")}
+
+    def artifact_usage(self) -> dict[str, Any]:
+        rows = self._rows(
+            "SELECT kind, run_id, COUNT(*) AS n, COALESCE(SUM(size_bytes), 0) AS b FROM evidence_index "
+            "WHERE owner_type=? GROUP BY kind, run_id",
+            (_ARTIFACT_OWNER,),
+        )
+        by_kind: dict[str, dict[str, int]] = {}
+        by_run: dict[str, dict[str, int]] = {}
+        for r in rows:
+            for bucket, key in ((by_kind, r["kind"]), (by_run, r["run_id"])):
+                entry = bucket.setdefault(key, {"count": 0, "bytes": 0})
+                entry["count"] += r["n"]
+                entry["bytes"] += r["b"]
+        return {
+            "count": sum(r["n"] for r in rows),
+            "total_bytes": sum(r["b"] for r in rows),
+            "by_kind": by_kind,
+            "by_run": by_run,
+        }
+
+    def save_capture_issue(self, issue: CaptureIssue) -> CaptureIssue:
+        with self._tx() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO capture_issues(id, run_id, test_case_id, created_at, data) VALUES(?,?,?,?,?)",
+                (issue.id, issue.run_id, issue.test_case_id, issue.created_at, _dump(issue)),
+            )
+        return issue
+
+    def list_capture_issues(self, run_id: str, test_case_id: str | None = None) -> list[CaptureIssue]:
+        if test_case_id is not None:
+            return self._many(
+                CaptureIssue,
+                "SELECT data FROM capture_issues WHERE run_id=? AND (test_case_id=? OR test_case_id IS NULL) "
+                "ORDER BY rowid",
+                (run_id, test_case_id),
+            )
+        return self._many(CaptureIssue, "SELECT data FROM capture_issues WHERE run_id=? ORDER BY rowid", (run_id,))
+
+    # --- investigations -------------------------------------------------------------
+    def save_investigation(
+        self, inv: Investigation, *, event: InvestigationEvent | None = None, expected_version: int | None = None
+    ) -> Investigation:
+        """Insert or update with compare-and-set on ``version``; the event is stored in the same transaction, so a
+        state change and its history can never diverge. ``expected_version=None`` is only for a new record."""
+        with self._tx() as c:
+            current = c.execute("SELECT version FROM investigations WHERE id=?", (inv.id,)).fetchone()
+            if current is None:
+                if expected_version is not None:
+                    raise NotFound(f"Investigation not found: {inv.id}")
+                saved = inv.model_copy(update={"version": 1})
+                c.execute(
+                    "INSERT INTO investigations(id, defect_id, run_id, test_case_id, state, version, created_at, data) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        saved.id,
+                        saved.defect_id,
+                        saved.run_id,
+                        saved.test_case_id,
+                        saved.state.value,
+                        1,
+                        saved.created_at,
+                        _dump(saved),
+                    ),
+                )
+            else:
+                if expected_version is None or current["version"] != expected_version:
+                    raise StaleInvestigation(f"Investigation {inv.id} was changed by another writer.")
+                saved = inv.model_copy(update={"version": expected_version + 1, "updated_at": utcnow()})
+                c.execute(
+                    "UPDATE investigations SET state=?, version=?, data=? WHERE id=?",
+                    (saved.state.value, saved.version, _dump(saved), saved.id),
+                )
+            if event is not None:
+                self._insert_event(c, event.model_copy(update={"investigation_id": saved.id}))
+        return saved
+
+    @staticmethod
+    def _insert_event(c: sqlite3.Connection, event: InvestigationEvent) -> InvestigationEvent:
+        seq = c.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM investigation_events WHERE investigation_id=?",
+            (event.investigation_id,),
+        ).fetchone()["n"]
+        stored = event.model_copy(update={"seq": seq})
+        c.execute(
+            "INSERT INTO investigation_events(id, investigation_id, seq, at, data) VALUES(?,?,?,?,?)",
+            (stored.id, stored.investigation_id, seq, stored.at, _dump(stored)),
+        )
+        return stored
+
+    def append_investigation_event(self, event: InvestigationEvent) -> InvestigationEvent:
+        with self._tx() as c:
+            if c.execute("SELECT 1 FROM investigations WHERE id=?", (event.investigation_id,)).fetchone() is None:
+                raise NotFound(f"Investigation not found: {event.investigation_id}")
+            return self._insert_event(c, event)
+
+    def get_investigation(self, investigation_id: str) -> Investigation:
+        return self._one(Investigation, "SELECT data FROM investigations WHERE id=?", (investigation_id,))
+
+    def list_investigations(self, defect_id: str | None = None, state: str | None = None) -> list[Investigation]:
+        where, params = [], []
+        if defect_id:
+            where.append("defect_id=?")
+            params.append(defect_id)
+        if state:
+            where.append("state=?")
+            params.append(state)
+        sql = "SELECT data FROM investigations" + (" WHERE " + " AND ".join(where) if where else "")
+        return self._many(Investigation, sql + " ORDER BY created_at, rowid", tuple(params))
+
+    def list_investigation_events(self, investigation_id: str) -> list[InvestigationEvent]:
+        return self._many(
+            InvestigationEvent,
+            "SELECT data FROM investigation_events WHERE investigation_id=? ORDER BY seq",
+            (investigation_id,),
+        )
+
+    def save_investigation_record(self, record: InvestigationRecord) -> tuple[InvestigationRecord, bool]:
+        """Append a stage record. With an ``input_hash`` the call is idempotent: an existing record for the same
+        (investigation, kind, hash) is returned with ``created=False``."""
+        with self._tx() as c:
+            if c.execute("SELECT 1 FROM investigations WHERE id=?", (record.investigation_id,)).fetchone() is None:
+                raise NotFound(f"Investigation not found: {record.investigation_id}")
+            if record.input_hash is not None:
+                row = c.execute(
+                    "SELECT data FROM investigation_records WHERE investigation_id=? AND kind=? AND input_hash=?",
+                    (record.investigation_id, record.kind.value, record.input_hash),
+                ).fetchone()
+                if row is not None:
+                    return InvestigationRecord.model_validate_json(row["data"]), False
+            c.execute(
+                "INSERT INTO investigation_records(id, investigation_id, kind, input_hash, created_at, data) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    record.id,
+                    record.investigation_id,
+                    record.kind.value,
+                    record.input_hash,
+                    record.created_at,
+                    _dump(record),
+                ),
+            )
+        return record, True
+
+    def get_investigation_record(self, record_id: str) -> InvestigationRecord:
+        return self._one(InvestigationRecord, "SELECT data FROM investigation_records WHERE id=?", (record_id,))
+
+    def list_investigation_records(
+        self, investigation_id: str, kind: RecordKind | None = None
+    ) -> list[InvestigationRecord]:
+        if kind is not None:
+            return self._many(
+                InvestigationRecord,
+                "SELECT data FROM investigation_records WHERE investigation_id=? AND kind=? ORDER BY rowid",
+                (investigation_id, kind.value),
+            )
+        return self._many(
+            InvestigationRecord,
+            "SELECT data FROM investigation_records WHERE investigation_id=? ORDER BY rowid",
+            (investigation_id,),
+        )
+
     # --- evidence / audit ---------------------------------------------------------
     def list_evidence(self, owner_type: str, owner_id: str) -> list[dict[str, Any]]:
         return [
@@ -583,6 +903,11 @@ class SQLiteKnowledgeRepository:
             "code_dependencies",
             "test_history",
             "evidence_index",
+            "defect_artifacts",
+            "capture_issues",
+            "investigations",
+            "investigation_events",
+            "investigation_records",
             "audit_log",
         ]
         return {t: self._rows(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"] for t in tables}

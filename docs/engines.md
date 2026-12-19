@@ -109,6 +109,10 @@ One browser per run (`start` → `stop`, always in `finally`), a fresh context p
 | Navigation guard (driven page) | blocked **before** the request (context-wide route interception) | detected right after the action; the step fails and the session goes back |
 | New tabs / windows (`target=_blank`, `window.open`) | their first navigation goes through the same context-wide guard before it is sent; any extra page left on a disallowed, error, `data:`/`javascript:`/`file:`/`blob:` URL is closed and the step fails | every new window is inspected as soon as it appears; one on a disallowed or unreadable URL is closed and the step fails (WebDriver cannot block it beforehand) |
 
+### Defect evidence per engine
+
+Playwright records video, trace, HAR, console/network logs and a DOM snapshot per test case; Selenium captures screenshots, a DOM snapshot and (Chrome/Edge) browser console/failed-request logs and **never** reports video, trace or HAR (`unsupported_by_engine`); host engines supply evidence through `ingest_evidence`. See [evidence.md](evidence.md).
+
 ### Supported actions and assertions
 
 Actions: `navigate`, `click`, `fill`, `select`, `check`, `press`, `wait` (time, or wait-for an assertion), `assert`, `observe`. `ai_action` (free-form) needs a vision engine and is reported as `blocked` by direct engines.

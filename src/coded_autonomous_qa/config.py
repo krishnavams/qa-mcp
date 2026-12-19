@@ -103,6 +103,49 @@ class BrowserSettings(BaseModel):
     viewport: str = "1280x800"
 
 
+class EvidenceSettings(BaseModel):
+    """Defect-evidence capture, storage limits and retention (``CODED_QA_EVIDENCE_*``).
+
+    Everything stays under the server's data directory; nothing is ever uploaded.
+    """
+
+    video: bool = Field(default=True, description="Record a video per test case (Playwright).")
+    video_when_secrets: bool = Field(
+        default=False,
+        description="Video and trace screenshots cannot be redacted. When a test case types a ${secret:...} "
+        "value they are switched off unless this is true.",
+    )
+    trace: bool = Field(default=True, description="Record a Playwright trace per test case.")
+    har: bool = True
+    console_log: bool = True
+    network_log: bool = True
+    dom_snapshot: bool = True
+    keep_passed: str = Field(
+        default="screenshots",
+        description="What a passing test case keeps: 'screenshots' (step screenshots + manifest) or 'all'.",
+    )
+    failed_retention_days: int = Field(
+        default=0, ge=0, description="Age-based cleanup of failed-test evidence; 0 keeps it until removed by hand."
+    )
+    max_artifact_bytes: int = Field(default=200 * 1024 * 1024, ge=1, description="Largest single artifact.")
+    max_total_bytes: int = Field(default=5 * 1024**3, ge=0, description="Evidence store quota; 0 = unlimited.")
+    correlation_headers: list[str] = Field(
+        default_factory=lambda: ["x-request-id", "x-correlation-id"],
+        description="Response headers whose values are used to find backend log lines.",
+    )
+    backend_log_file: Path | None = Field(default=None, description="Backend log file read by the file provider.")
+    backend_log_window_s: int = Field(default=5, ge=0, description="Seconds of log kept around the test case window.")
+    backend_log_max_lines: int = Field(default=2000, ge=1)
+
+    @field_validator("keep_passed")
+    @classmethod
+    def _keep_passed(cls, v: str) -> str:
+        v = v.strip().lower()
+        if v not in {"screenshots", "all"}:
+            raise ValueError("keep_passed must be 'screenshots' or 'all'")
+        return v
+
+
 class Settings(BaseModel):
     data_dir: Path
     environment: str = "local"
@@ -137,6 +180,7 @@ class Settings(BaseModel):
     script_generator_skill: str = "automation-script-generator"
     pom_generator_skill: str = "automation-script-generator"
 
+    evidence: EvidenceSettings = Field(default_factory=lambda: EvidenceSettings())
     app_db_paths: list[Path] = Field(default_factory=list, description="SQLite files opened read-only.")
     allow_secret_injection: bool = False
     max_screens_per_run: int = 40
@@ -155,6 +199,10 @@ class Settings(BaseModel):
     @property
     def evidence_dir(self) -> Path:
         return self.data_dir / "evidence"
+
+    @property
+    def exports_dir(self) -> Path:
+        return self.data_dir / "exports"
 
     @property
     def reports_dir(self) -> Path:
@@ -177,12 +225,46 @@ class Settings(BaseModel):
         return [*self.allowed_roots, self.data_dir]
 
     def ensure_dirs(self) -> None:
-        for d in (self.data_dir, self.evidence_dir, self.reports_dir, self.results_dir, self.audit_log_path.parent):
+        for d in (
+            self.data_dir,
+            self.evidence_dir,
+            self.exports_dir,
+            self.reports_dir,
+            self.results_dir,
+            self.audit_log_path.parent,
+        ):
             d.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.data_dir, 0o700)
         except OSError:  # pragma: no cover - best effort on odd filesystems
             pass
+
+
+def _env_int(name: str, default: int) -> int:
+    value = _env(name)
+    return default if value is None else int(value)
+
+
+def _evidence_from_env() -> EvidenceSettings:
+    d = EvidenceSettings()
+    log_file = _env("EVIDENCE_BACKEND_LOG_FILE")
+    return EvidenceSettings(
+        video=_env_bool("EVIDENCE_VIDEO", d.video),
+        video_when_secrets=_env_bool("EVIDENCE_VIDEO_WITH_SECRETS", d.video_when_secrets),
+        trace=_env_bool("EVIDENCE_TRACE", d.trace),
+        har=_env_bool("EVIDENCE_HAR", d.har),
+        console_log=_env_bool("EVIDENCE_CONSOLE_LOG", d.console_log),
+        network_log=_env_bool("EVIDENCE_NETWORK_LOG", d.network_log),
+        dom_snapshot=_env_bool("EVIDENCE_DOM_SNAPSHOT", d.dom_snapshot),
+        keep_passed=_env("EVIDENCE_KEEP_PASSED", d.keep_passed),
+        failed_retention_days=_env_int("EVIDENCE_FAILED_RETENTION_DAYS", d.failed_retention_days),
+        max_artifact_bytes=_env_int("EVIDENCE_MAX_ARTIFACT_MB", d.max_artifact_bytes // 1024**2) * 1024**2,
+        max_total_bytes=_env_int("EVIDENCE_MAX_TOTAL_MB", d.max_total_bytes // 1024**2) * 1024**2,
+        correlation_headers=[h.lower() for h in _env_list("EVIDENCE_CORRELATION_HEADERS")] or d.correlation_headers,
+        backend_log_file=Path(log_file).expanduser().resolve() if log_file else None,
+        backend_log_window_s=_env_int("EVIDENCE_BACKEND_LOG_WINDOW_S", d.backend_log_window_s),
+        backend_log_max_lines=_env_int("EVIDENCE_BACKEND_LOG_MAX_LINES", d.backend_log_max_lines),
+    )
 
 
 def _paths(values: list[str]) -> list[Path]:
@@ -211,6 +293,7 @@ def load_settings() -> Settings:
             action_timeout_ms=int(_env("ACTION_TIMEOUT_MS", "10000")),
             viewport=_env("VIEWPORT", "1280x800"),
         ),
+        "evidence": _evidence_from_env(),
         "allow_secret_injection": _env_bool("ALLOW_SECRET_INJECTION", False),
         "log_level": _env("LOG_LEVEL", "INFO"),
         "approval_ttl_minutes": int(_env("APPROVAL_TTL_MINUTES", "120")),

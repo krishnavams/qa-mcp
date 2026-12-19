@@ -17,8 +17,18 @@ from coded_autonomous_qa.engines.context import EngineContext, result
 from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.explorer import SUBMIT_WORDS
 from coded_autonomous_qa.engines.values import probes_for, valid_value
+from coded_autonomous_qa.evidence.completeness import case_completeness
+from coded_autonomous_qa.evidence.formats import EvidenceError
+from coded_autonomous_qa.evidence.package import (
+    case_artifacts,
+    ensure_case_documents,
+    merge_evidence,
+    merge_occurrence,
+    render_evidence_section,
+)
 from coded_autonomous_qa.knowledge.models import (
     Defect,
+    DefectOccurrence,
     DefectStatus,
     Evidence,
     EvidenceKind,
@@ -563,15 +573,47 @@ class BugHunterEngine:
             actual=target.actual or target.error or "failed",
             steps=repro,
             signature=sig,
-            evidence=target.evidence,
+            evidence=self._evidence_package(run, tc, results, target.evidence),
             run_id=run_id,
+            test_case_id=tc.id,
+            step_id=target.step_id,
         )
+        completeness = self._completeness(run_id, tc.id)
         return result(
             ExecutionState.RECORDED,
             f"Defect {defect['id']} is {defect['status']} "
-            f"({len(defect['run_ids'])} executed run(s) with this signature).",
+            f"({len(defect['run_ids'])} executed run(s) with this signature)."
+            + ("" if completeness.get("complete", True) else " Evidence is incomplete: see evidence_completeness."),
             defect=defect,
+            evidence_completeness=completeness,
         )
+
+    def _evidence_package(self, run, tc, results, step_evidence: list[Evidence]) -> list[Evidence]:
+        """The failed step's evidence plus every artifact stored for its test case (video, trace, logs, ...)."""
+        try:
+            ensure_case_documents(
+                self.ctx.artifacts,
+                self.ctx.repo,
+                run_id=run.id,
+                tc=tc,
+                results=results,
+                engine=run.summary.get("engine") or "host",
+                environment=self.ctx.settings.environment,
+            )
+        except (EvidenceError, SafetyError, OSError) as exc:  # the defect is still reported
+            self.ctx.evidence_recorder.record_issue(run.id, tc.id, "store", f"derived documents: {exc}")
+        package = list(step_evidence)
+        have = {e.artifact_id for e in package if e.artifact_id}
+        package += [
+            self.ctx.artifacts.evidence_for(a) for a in case_artifacts(self.ctx.repo, run.id, tc.id) if a.id not in have
+        ]
+        return package
+
+    def _completeness(self, run_id: str, test_case_id: str) -> dict[str, Any]:
+        try:
+            return case_completeness(self.ctx.settings, self.ctx.repo, self.ctx.artifacts, run_id, test_case_id)
+        except Exception as exc:  # reporting completeness must never block the defect report
+            return {"complete": None, "error": str(exc)}
 
     def _save_defect(
         self,
@@ -586,13 +628,33 @@ class BugHunterEngine:
         signature: str,
         evidence: list[Evidence],
         run_id: str | None,
+        test_case_id: str | None = None,
+        step_id: str | None = None,
     ) -> dict[str, Any]:
         existing = self.ctx.repo.find_defects_by_signature(signature)
+        occurrence = (
+            DefectOccurrence(
+                run_id=run_id,
+                test_case_id=test_case_id,
+                step_id=step_id,
+                artifact_ids=[e.artifact_id for e in evidence if e.artifact_id],
+            )
+            if run_id
+            else None
+        )
         if existing:
             d = existing[0]
             run_ids = d.run_ids + ([run_id] if run_id and run_id not in d.run_ids else [])
             status = DefectStatus.REPRODUCED if len(run_ids) >= 2 else d.status
-            d = d.model_copy(update={"run_ids": run_ids, "status": status, "evidence": [*d.evidence, *evidence][-30:]})
+            # A duplicate keeps every earlier execution's evidence and adds this one's; artifacts are never dropped.
+            d = d.model_copy(
+                update={
+                    "run_ids": run_ids,
+                    "status": status,
+                    "evidence": merge_evidence(d.evidence, evidence),
+                    "occurrences": merge_occurrence(d.occurrences, occurrence) if occurrence else d.occurrences,
+                }
+            )
         else:
             d = Defect(
                 app_id=app_id,
@@ -606,16 +668,23 @@ class BugHunterEngine:
                 signature=signature,
                 run_ids=[run_id] if run_id else [],
                 evidence=evidence,
+                occurrences=[occurrence] if occurrence else [],
             )
+        self.ctx.repo.save_defect(d)  # also links every referenced artifact, which protects it from cleanup
+        return self.write_defect_report(d).model_dump()
+
+    def write_defect_report(self, d: Defect) -> Defect:
+        """(Re)write the Markdown report, including the evidence package, and store the defect with its path."""
         path = data_path(self.ctx.settings, "reports", f"{d.id}.md")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self._defect_markdown(d), encoding="utf-8")
+        package = render_evidence_section(d, self.ctx.repo, self.ctx.artifacts)
+        path.write_text(self._defect_markdown(d, package), encoding="utf-8")
         d = d.model_copy(update={"report_path": str(path)})
         self.ctx.repo.save_defect(d)
-        return d.model_dump()
+        return d
 
     @staticmethod
-    def _defect_markdown(d: Defect) -> str:
+    def _defect_markdown(d: Defect, package: list[str] | None = None) -> str:
         lines = [
             f"# {d.title}",
             "",
@@ -637,6 +706,7 @@ class BugHunterEngine:
             + (" (sha256 verified)" if e.file_verified else "")
             for e in d.evidence
         ] or ["- none"]
+        lines += package or []
         if d.status is DefectStatus.SUSPECTED:
             lines += ["", "> Suspected: observed once or derived from analysis. Re-run to confirm before filing."]
         return "\n".join(lines) + "\n"

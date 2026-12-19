@@ -25,6 +25,7 @@ from coded_autonomous_qa.knowledge.models import (
     Assertion,
     AssertionKind,
     ElementTarget,
+    EvidenceKind,
     StepAction,
     StepStatus,
     TestStep,
@@ -57,6 +58,41 @@ class StepOutcome:
     notes: list[str] = field(default_factory=list)
 
 
+@dataclass
+class CaptureScope:
+    """What an adapter should record for one test case, and where it may write the raw files.
+
+    Raw files go to ``work_dir`` and are *unsanitized*: the evidence recorder redacts and stores them."""
+
+    work_dir: Path
+    video: bool = False
+    trace: bool = False
+    trace_screenshots: bool = False  # trace screencast frames show the page; off when pixels cannot be redacted
+    har: bool = False
+    console_log: bool = False
+    network_log: bool = False
+    dom_snapshot: bool = False
+    correlation_headers: tuple[str, ...] = ()
+
+
+@dataclass
+class CapturedFile:
+    kind: EvidenceKind
+    path: Path
+    summary: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class CaseCapture:
+    """The result of :meth:`BrowserAdapter.end_case`: raw files plus every capture problem, never an exception."""
+
+    files: list[CapturedFile] = field(default_factory=list)
+    issues: list[tuple[EvidenceKind | None, str, str]] = field(default_factory=list)  # (kind, stage, message)
+    correlation_ids: list[str] = field(default_factory=list)
+    environment: dict[str, Any] = field(default_factory=dict)
+
+
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip().lower()
 
@@ -65,6 +101,8 @@ class BrowserAdapter(abc.ABC):
     """Base class for direct engines. One instance = one browser session."""
 
     engine: str = "abstract"
+    #: Evidence kinds this engine can capture itself. Anything else must be supplied by the host.
+    evidence_capabilities: frozenset[EvidenceKind] = frozenset({EvidenceKind.SCREENSHOT})
     #: Actions this engine can perform without a vision model.
     supported_actions: frozenset[StepAction] = frozenset(
         {
@@ -113,6 +151,17 @@ class BrowserAdapter(abc.ABC):
 
     def describe(self) -> dict[str, Any]:
         return {"engine": self.engine, "session_id": self.session_id, "headless": self.headless}
+
+    # ------------------------------------------------------------------ per-test-case capture
+    def begin_case(self, scope: CaptureScope | None = None) -> None:
+        """Fresh state for a test case, recording what ``scope`` asks for and the engine supports.
+
+        The default just resets: engines without recording ignore the scope."""
+        self.reset()
+
+    def end_case(self) -> CaseCapture:
+        """Finish recording and return the raw files. Must not raise: problems are returned as issues."""
+        return CaseCapture()
 
     # ------------------------------------------------------------------ primitives (engine-specific)
     @abc.abstractmethod

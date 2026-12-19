@@ -16,9 +16,12 @@ from typing import Any
 from coded_autonomous_qa.adapters.browser import AdapterError, StepOutcome, assertion_for_step
 from coded_autonomous_qa.adapters.framework import ResultParseError, parse_junit_xml
 from coded_autonomous_qa.engines.context import EngineContext, file_evidence, result
+from coded_autonomous_qa.evidence.formats import EvidenceError
+from coded_autonomous_qa.evidence.recorder import CaseSession
 from coded_autonomous_qa.knowledge.models import (
     Approval,
     ApprovalStatus,
+    ArtifactSource,
     AssertionKind,
     BusinessRule,
     Evidence,
@@ -281,34 +284,57 @@ class ExecutionEngine:
             self.ctx.repo.save_run(run)
             pending = {r.step_id: r for r in self.ctx.repo.list_step_results(run.id)}
             for tc in cases:
-                adapter.reset()
                 base = start_urls[tc.id]
+                case = self.ctx.evidence_recorder.case(
+                    run_id=run.id, test_case=tc, adapter=adapter, engine=engine, base_url=base
+                )
+                case.begin()  # fresh context, recording started before the first action
                 failed_at: str | None = None
+                completed = False
+                executed: list[tuple[TestStep, StepOutcome | None]] = []
                 try:
-                    adapter.navigate(base)
-                except Exception as exc:
-                    failed_at = f"could not open start URL {base}: {exc}"
-                for i, step in enumerate(tc.steps):
-                    if failed_at:
-                        out = StepOutcome(
-                            StepStatus.BLOCKED, VerificationLevel.UNVERIFIED, error=f"Not run: {failed_at}"
-                        )
-                    else:
-                        out = adapter.run_step(
-                            step,
-                            base_url=base,
-                            resolve_value=resolve_value,
-                            resolve_url=lambda t, b=base: self.ctx.resolve_url(t, b),
-                            shot_name=f"{tc.id}_{i:02d}_{step.action.value}",
-                        )
-                        if out.status in (StepStatus.FAILED, StepStatus.BLOCKED):
-                            failed_at = f"step {i + 1} ({step.action.value}) did not pass"
-                    self._save_direct(pending[step.id], out, engine, session)
+                    try:
+                        adapter.navigate(base)
+                    except Exception as exc:
+                        failed_at = f"could not open start URL {base}: {exc}"
+                    for i, step in enumerate(tc.steps):
+                        if failed_at:
+                            out = StepOutcome(
+                                StepStatus.BLOCKED, VerificationLevel.UNVERIFIED, error=f"Not run: {failed_at}"
+                            )
+                            executed.append((step, None))
+                        else:
+                            out = adapter.run_step(
+                                step,
+                                base_url=base,
+                                resolve_value=resolve_value,
+                                resolve_url=lambda t, b=base: self.ctx.resolve_url(t, b),
+                                shot_name=f"{tc.id}_{i:02d}_{step.action.value}",
+                            )
+                            executed.append((step, out))
+                            if out.status in (StepStatus.FAILED, StepStatus.BLOCKED):
+                                failed_at = f"step {i + 1} ({step.action.value}) did not pass"
+                        self._save_direct(pending[step.id], out, engine, session, case=case, index=i)
+                    completed = True
+                finally:
+                    # Never raises; an exception above (not a failed step) also keeps all evidence.
+                    run.summary.setdefault("evidence", {})[tc.id] = case.finish(
+                        failed_at is not None or not completed, executed
+                    )
+                    self.ctx.repo.save_run(run)
         finally:
             adapter.stop()
         return self._finish_run(self.ctx.repo.get_run(run.id), self.ctx.repo.list_step_results(run.id))
 
-    def _save_direct(self, rec: StepResult, out: StepOutcome, engine: str, session: dict[str, Any] | None) -> None:
+    def _save_direct(
+        self,
+        rec: StepResult,
+        out: StepOutcome,
+        engine: str,
+        session: dict[str, Any] | None,
+        case: CaseSession | None = None,
+        index: int = 0,
+    ) -> None:
         provenance = {
             "reporter": "server",
             "engine": engine,
@@ -327,7 +353,11 @@ class ExecutionEngine:
                 summary=mask_text(f"{out.status.value}: {out.actual or ''} {out.error or ''}".strip())[:4000],
             )
         ]
-        if out.screenshot_path and (
+        # Prefer the artifact store (per-run/per-case layout); a store failure falls back to the plain file reference.
+        stored = case.register_screenshot(rec.step_id, out, index) if case else None
+        if stored is not None:
+            evidence.append(stored)
+        elif out.screenshot_path and (
             shot := file_evidence(
                 self.ctx,
                 out.screenshot_path,
@@ -401,14 +431,7 @@ class ExecutionEngine:
                 summary=mask_text(f"{status.value}: {actual or ''} {error or ''}".strip())[:4000],
             )
         ]
-        if ev := file_evidence(
-            self.ctx,
-            screenshot_path,
-            kind=EvidenceKind.SCREENSHOT,
-            summary="step screenshot",
-            source_tool=source_tool,
-            run_id=run_id,
-        ):
+        if ev := self._host_screenshot(pending[step_id], screenshot_path, source_tool):
             evidence.append(ev)
         if log_excerpt:
             evidence.append(
@@ -440,6 +463,38 @@ class ExecutionEngine:
                 remaining=remaining,
             )
         return self._finish_run(run, results)
+
+    def _host_screenshot(self, rec: StepResult, path: str | None, source_tool: str) -> Evidence | None:
+        """A screenshot reported by the host: copied into the artifact store and re-hashed (verified ingestion).
+
+        If the store refuses it (wrong type, too large, over quota) the plain hashed file reference is kept, as
+        before, and the refusal is recorded as a capture issue."""
+        if not path:
+            return None
+        try:
+            art = self.ctx.artifacts.add_file(
+                path,
+                run_id=rec.run_id,
+                test_case_id=rec.test_case_id,
+                kind=EvidenceKind.SCREENSHOT,
+                source=ArtifactSource.HOST,
+                capture_engine=source_tool,
+                step_id=rec.step_id,
+                summary="step screenshot reported by the host",
+            )
+            return self.ctx.artifacts.evidence_for(art, summary="step screenshot")
+        except (EvidenceError, SafetyError) as exc:
+            self.ctx.evidence_recorder.record_issue(
+                rec.run_id, rec.test_case_id, "ingest", f"host screenshot not stored: {exc}", EvidenceKind.SCREENSHOT
+            )
+        return file_evidence(
+            self.ctx,
+            path,
+            kind=EvidenceKind.SCREENSHOT,
+            summary="step screenshot",
+            source_tool=source_tool,
+            run_id=rec.run_id,
+        )
 
     def _step(self, test_case_id: str, step_id: str) -> TestStep | None:
         return next((s for s in self.ctx.repo.get_test_case(test_case_id).steps if s.id == step_id), None)

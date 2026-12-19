@@ -24,13 +24,17 @@ from coded_autonomous_qa.config import PermissionMode, Settings, get_settings
 from coded_autonomous_qa.engines.bug_hunter import BugHunterEngine
 from coded_autonomous_qa.engines.business_rules import BusinessRuleEngine
 from coded_autonomous_qa.engines.context import EngineContext, result
+from coded_autonomous_qa.engines.evidence import EvidenceEngine, HostEvidenceItem
 from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.explorer import ExplorerEngine
 from coded_autonomous_qa.engines.nl_testing import NaturalLanguageTestingEngine
 from coded_autonomous_qa.engines.regression import RegressionEngine
+from coded_autonomous_qa.investigation.models import RecordKind, ReproductionPlan
+from coded_autonomous_qa.investigation.orchestrator import InvestigationEngine
 from coded_autonomous_qa.knowledge import KnowledgeRepository, NotFound, SQLiteKnowledgeRepository
 from coded_autonomous_qa.knowledge.models import (
     ApprovalStatus,
+    EvidenceKind,
     ExecutionState,
     RuleType,
     ScreenObservation,
@@ -58,6 +62,7 @@ Destructive plans need a local human approval (`coded-qa approve <id>`); it cann
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 RECORDING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 EXECUTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+LOCAL_DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 AppId = Annotated[str, Field(description="Application id or registered name.")]
 
@@ -98,6 +103,8 @@ class Services:
         self.explorer = ExplorerEngine(self.ctx)
         self.rules = BusinessRuleEngine(self.ctx, self.execution)
         self.bugs = BugHunterEngine(self.ctx, self.execution)
+        self.evidence = EvidenceEngine(self.ctx, self.bugs)
+        self.investigator = InvestigationEngine(self.ctx, self.execution)
         self.nl = NaturalLanguageTestingEngine(self.ctx, self.execution)
         self.regression = RegressionEngine(self.ctx, self.execution)
 
@@ -410,6 +417,64 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         return result(ExecutionState.ANALYZED, f"{len(ds)} defect(s).", defects=[d.model_dump() for d in ds])
 
     # ======================================================================
+    # Defect evidence — artifacts, manifests, export, host ingestion, completeness
+    # ======================================================================
+    @tool("discovery", READ_ONLY)
+    def get_defect_evidence(
+        defect_id: str,
+        kinds: list[EvidenceKind] | None = None,
+        run_id: str | None = None,
+        include_text: bool = False,
+        max_chars: Annotated[int, Field(ge=100, le=100000)] = 20000,
+    ) -> dict[str, Any]:
+        """Evidence of a defect across all its executions: artifact metadata (kind, SHA-256, size, path, captured
+        by, re-verified status) grouped by run. `include_text` adds masked text of logs/DOM/metadata."""
+        return svc.evidence.defect_evidence(defect_id, kinds, run_id, include_text, max_chars)
+
+    @tool("discovery", READ_ONLY)
+    def get_artifact_manifest(run_id: str, test_case_id: str | None = None, verify: bool = True) -> dict[str, Any]:
+        """Manifest of the stored artifacts of a run (or one test case): hashes, sizes, MIME types, provenance,
+        capture issues and, unless `verify` is false, a fresh integrity check of every file."""
+        return svc.evidence.manifest(run_id, test_case_id, verify)
+
+    @tool("discovery", RECORDING)
+    def export_defect_evidence_zip(defect_id: str, kinds: list[EvidenceKind] | None = None) -> dict[str, Any]:
+        """Write a ZIP (artifacts of every execution, manifest, defect report, completeness) to the data
+        directory's exports folder. Files are re-verified first; nothing is uploaded anywhere."""
+        return svc.evidence.export_zip(defect_id, kinds)
+
+    @tool("execution", RECORDING)
+    def ingest_evidence(
+        run_id: str,
+        test_case_id: str,
+        items: Annotated[list[HostEvidenceItem], Field(min_length=1, max_length=25)],
+        defect_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Report evidence the host produced (video, trace, screenshot, logs, HAR...) for a test case of a run.
+        Files must be under an allowed root; each is copied, hashed, type- and size-checked (text/HAR/traces are
+        redacted) and stored with provenance 'host'. Give `defect_id` to attach them to an existing defect."""
+        return svc.evidence.ingest(run_id, test_case_id, items, defect_id)
+
+    @tool("discovery", READ_ONLY)
+    def check_evidence_completeness(
+        run_id: str | None = None, test_case_id: str | None = None, defect_id: str | None = None
+    ) -> dict[str, Any]:
+        """Which evidence kinds were captured for a defect, run or test case, and why each other kind is absent
+        (unsupported by the engine, disabled by configuration, not supplied by the host, or genuinely missing)."""
+        return svc.evidence.completeness(run_id, test_case_id, defect_id)
+
+    @tool("discovery", READ_ONLY)
+    def get_evidence_storage_report() -> dict[str, Any]:
+        """Evidence storage usage (indexed and on-disk bytes, quota, per kind and run) and the retention settings."""
+        return svc.evidence.storage_report()
+
+    @tool("discovery", LOCAL_DELETE)
+    def cleanup_evidence(dry_run: bool = True) -> dict[str, Any]:
+        """Apply the retention policy (heavy artifacts of passing tests, expired failed-test evidence). Dry run by
+        default. Never removes evidence referenced by a defect; reports bytes freed and what was protected."""
+        return svc.evidence.cleanup(dry_run)
+
+    # ======================================================================
     # Engine 19 — Natural Language Testing
     # ======================================================================
     @tool("discovery", READ_ONLY)
@@ -529,6 +594,278 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     # ======================================================================
     # Administration
     # ======================================================================
+    # ======================================================================
+    # Autonomous Bug Investigator (docs/autonomous-bug-investigator/design.md)
+    # ======================================================================
+    def _investigation_view(inv: Any) -> dict[str, Any]:
+        return {
+            "investigation_id": inv.id,
+            "defect_id": inv.defect_id,
+            "run_id": inv.run_id,
+            "test_case_id": inv.test_case_id,
+            "investigation_state": inv.state.value,
+            "environment": inv.environment,
+            "error_code": inv.error_code,
+            "status_message": inv.message,
+            "summary": inv.summary,
+        }
+
+    @tool("discovery", RECORDING)
+    def start_bug_investigation(
+        defect_id: str, run_id: str | None = None, test_case_id: str | None = None
+    ) -> dict[str, Any]:
+        """Start (or resume the open) investigation of a defect and analyse its stored evidence: verified
+        inventory, chronological timeline and findings classified as observed_fact / inference / unknown, plus
+        missing evidence and its impact. Read-only: nothing is executed. Defaults to the defect's latest
+        occurrence. Evidence content is never treated as a root cause."""
+        inv, created = svc.investigator.start(defect_id, run_id, test_case_id)
+        out = svc.investigator.analyse(inv.id)
+        inv, rec = out["investigation"], out["record"]
+        payload = rec.payload if rec else {}
+        return result(
+            ExecutionState.ANALYZED if inv.state.value != "inconclusive" else ExecutionState.FAILED,
+            f"Investigation {inv.id} {'started' if created else 'resumed'}: {inv.state.value}. "
+            + (inv.message or "Evidence analysed; no root cause is established at this stage."),
+            **_investigation_view(inv),
+            created=created,
+            analysis_record_id=rec.id if rec else None,
+            analysis_summary=payload.get("summary"),
+            missing_evidence=payload.get("missing_evidence", []),
+        )
+
+    @tool("discovery", READ_ONLY)
+    def get_investigation(investigation_id: str, include_findings: bool = True) -> dict[str, Any]:
+        """An investigation's state, resume point, event history and (optionally) its latest analysis: findings
+        with their evidence references, missing evidence, occurrence comparison."""
+        inv = svc.investigator.get(investigation_id)
+        rec = svc.investigator.last_record(inv.id, RecordKind.ANALYSIS)
+        analysis = None
+        if rec is not None:
+            analysis = {k: v for k, v in rec.payload.items() if k not in ("timeline", "untimed")}
+            if not include_findings:
+                analysis.pop("findings", None)
+        return result(
+            ExecutionState.ANALYZED,
+            f"Investigation {inv.id} is {inv.state.value}.",
+            **_investigation_view(inv),
+            resume_point=svc.investigator.resume_point(inv.id),
+            events=[e.model_dump(mode="json") for e in svc.investigator.events(inv.id)],
+            analysis=analysis,
+        )
+
+    @tool("discovery", READ_ONLY)
+    def get_investigation_timeline(
+        investigation_id: str,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+    ) -> dict[str, Any]:
+        """The chronological timeline of the latest analysis (steps, HAR requests, backend log lines, capture
+        issues). Entries from sources with no trustworthy time are listed separately as `untimed`, never guessed
+        into the order."""
+        out = svc.investigator.timeline(investigation_id, offset, limit)
+        return result(
+            ExecutionState.ANALYZED,
+            f"{len(out['entries'])} of {out['total']} timeline entries.",
+            investigation_id=investigation_id,
+            **{k: v for k, v in out.items() if k != "investigation"},
+        )
+
+    @tool("discovery", RECORDING)
+    def plan_bug_reproduction(investigation_id: str, new_attempt: bool = False) -> dict[str, Any]:
+        """Plan a safe reproduction of the defect (nothing runs): preconditions, environment and test-data
+        requirements, ordered actions, expected result, failure indicators, evidence to collect, and a per-step
+        assessment of whether it could change business state. Anything not demonstrably read-only requires a
+        person's approval (`coded-qa approve <id>`); there is no tool that approves."""
+        out = svc.investigator.plan_reproduction(investigation_id, new_attempt=new_attempt)
+        inv, rec = out["investigation"], out["record"]
+        plan = ReproductionPlan.model_validate(rec.payload)
+        if plan.blockers:
+            state, note = ExecutionState.BLOCKED, "The reproduction is blocked: " + "; ".join(plan.blockers)
+        elif plan.requires_approval:
+            state = ExecutionState.REQUIRES_APPROVAL
+            note = (
+                f"Planned. {sum(a.classification != 'read_only' for a in plan.assessments)} step(s) may change "
+                f"state; a person must run `coded-qa approve {plan.approval_id}` before run_bug_reproduction."
+            )
+        else:
+            state, note = ExecutionState.PLANNED, "Planned. Every step is read-only; no approval is needed."
+        return result(
+            state,
+            note,
+            **_investigation_view(inv),
+            plan_record_id=rec.id,
+            reproduction_plan=rec.payload,
+            approval_id=plan.approval_id,
+        )
+
+    @tool("execution", EXECUTION)
+    def run_bug_reproduction(investigation_id: str, approval_id: str | None = None) -> dict[str, Any]:
+        """Execute the planned reproduction (execution mode, test environments only) as a separate run with a
+        fresh browser context and its own evidence package. Steps that are not demonstrably read-only need
+        `approval_id`. Outcome: reproduced | not_reproduced | inconclusive | blocked | setup_failed. Never retried
+        automatically; calling again resumes or returns the recorded result."""
+        out = svc.investigator.run_reproduction(investigation_id, approval_id)
+        inv = out["investigation"]
+        if out.get("awaiting_approval"):
+            return result(
+                ExecutionState.REQUIRES_APPROVAL,
+                f"Nothing was executed. A person must approve locally: `coded-qa approve {out['approval_id']}`, then "
+                "call run_bug_reproduction again with approval_id.",
+                **_investigation_view(inv),
+                approval_id=out["approval_id"],
+            )
+        if out.get("awaiting_host"):
+            return result(
+                ExecutionState.AWAITING_HOST_EXECUTION,
+                f"Reproduction run {out['run_id']} awaits the host's step reports (record_step_result); call "
+                "run_bug_reproduction again once every step is reported.",
+                **_investigation_view(inv),
+                reproduction_run_id=out["run_id"],
+            )
+        rec = out["record"]
+        return result(
+            ExecutionState.EXECUTED if rec.payload["outcome"] != "blocked" else ExecutionState.BLOCKED,
+            f"Reproduction outcome: {rec.payload['outcome']}. {rec.payload.get('reason', '')}",
+            **_investigation_view(inv),
+            reproduction=rec.payload,
+        )
+
+    @tool("discovery", RECORDING)
+    def analyse_root_cause(
+        investigation_id: str, host_hypotheses: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Rank evidence-backed root-cause hypotheses for an investigation. Read-only and deterministic (no model
+        is called). Each hypothesis has supporting and contradicting evidence references, missing evidence, a
+        confidence with its explanation, a next diagnostic action and a status (unverified | supported | rejected |
+        confirmed). `confirmed` needs every explicit criterion (reproduced in an isolated run, two independent
+        evidence kinds, correlation with the failing step, no contradiction) and is never given to a host-proposed
+        hypothesis. `host_hypotheses` (max 10) is optional untrusted input: each item is
+        {description, supporting_refs[], contradicting_refs[], next_action?}; every reference is validated, quoted
+        identifiers must literally appear in the cited evidence, and status/confidence cannot be set by the host."""
+        out = svc.investigator.analyse_root_cause(investigation_id, host_hypotheses)
+        rec = out["record"]
+        established = rec.payload["root_cause_established"]
+        return result(
+            ExecutionState.ANALYZED,
+            rec.payload["statement"],
+            **_investigation_view(out["investigation"]),
+            created=out["created"],
+            hypotheses_record_id=rec.id,
+            root_cause_established=established,
+            hypotheses=rec.payload["hypotheses"],
+            rejected_host_input=rec.payload["rejected_host_input"],
+            reproduction_outcome=rec.payload["reproduction_outcome"],
+            missing_evidence=rec.payload["missing_evidence"],
+        )
+
+    @tool("discovery", RECORDING)
+    def generate_regression_test(investigation_id: str, host_test: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Propose a Python/Pytest regression test for a diagnosed investigation. Proposal-only: it is stored,
+        never written into a repository, committed or overwritten. Code uses only names discovered in the
+        configured POM/test directories (POM classes, locator keys, conftest fixtures); anything that cannot be
+        grounded is listed under `limitations` and left as `# NOT GENERATED`; literal and secret values are never
+        emitted. A ready proposal needs a person's approval (`coded-qa approve <approval_id>`), bound to its
+        content hash. `host_test` ({code, title?}, max 20 KB) is optional untrusted input: it must parse, may not
+        import os/sys/subprocess/network modules or call eval/exec/open, may not contain secret-like text, and
+        any POM/fixture name that was not discovered keeps it from approval."""
+        out = svc.investigator.generate_regression_test(investigation_id, host_test)
+        rec, approval = out["record"], out["approval"]
+        p = rec.payload
+        if approval is not None and approval.status.value == "pending":
+            state = ExecutionState.REQUIRES_APPROVAL
+            note = f"Proposal stored; nothing was written. A person must approve: `coded-qa approve {approval.id}`."
+        elif approval is not None and approval.status.value == "approved":
+            state, note = ExecutionState.ANALYZED, "The proposal is approved. It still has not been written anywhere."
+        elif not p["ready_for_approval"]:
+            state = ExecutionState.ANALYZED
+            note = "Proposal stored but not ready for approval: see limitations (undiscovered names)."
+        else:
+            state, note = ExecutionState.ANALYZED, f"Proposal {approval.status.value if approval else 'stored'}."
+        return result(
+            state,
+            note,
+            **_investigation_view(out["investigation"]),
+            created=out["created"],
+            proposal_record_id=rec.id,
+            approval_id=approval.id if approval else None,
+            approval_status=approval.status.value if approval else None,
+            proposal=p,
+        )
+
+    @tool("execution", EXECUTION)
+    def verify_regression_test(
+        investigation_id: str,
+        approval_id: str,
+        run_approval_id: str | None = None,
+        new_attempt: bool = False,
+    ) -> dict[str, Any]:
+        """After the operator changed the system under test (outside QA-MCP), replay the recorded recipe through
+        the existing engine (execution mode, test environments only) and compare the ORIGINAL, REPRODUCTION and
+        VERIFICATION executions. Needs `approval_id`: the approved test proposal (hash must still match). If a
+        step is not demonstrably read-only, the verification run's plan needs its own approval
+        (`run_approval_id`). Verdict: still_reproducible | not_reproducible_after_change | inconclusive | blocked.
+        A pass only counts as not_reproducible_after_change when the same recipe was shown to fail first and the
+        server itself established the pass. The approved test code is not executed; the application is never
+        modified. `new_attempt` starts another verification after a previous one finished."""
+        out = svc.investigator.verify_regression_test(
+            investigation_id, approval_id, run_approval_id, new_attempt=new_attempt
+        )
+        inv = out["investigation"]
+        if out.get("awaiting_approval"):
+            return result(
+                ExecutionState.REQUIRES_APPROVAL,
+                f"Nothing was executed. A person must approve the verification run: "
+                f"`coded-qa approve {out['approval_id']}`, then call verify_regression_test again with "
+                "run_approval_id.",
+                **_investigation_view(inv),
+                run_approval_id=out["approval_id"],
+            )
+        if out.get("awaiting_host"):
+            return result(
+                ExecutionState.AWAITING_HOST_EXECUTION,
+                f"Verification run {out['run_id']} awaits the host's step reports (record_step_result); call "
+                "verify_regression_test again once every step is reported.",
+                **_investigation_view(inv),
+                verification_run_id=out["run_id"],
+            )
+        rec = out["record"]
+        p = rec.payload
+        return result(
+            ExecutionState.BLOCKED if p["verdict"] == "blocked" else ExecutionState.EXECUTED,
+            f"Verification verdict: {p['verdict']}. {p['reason']}",
+            **_investigation_view(inv),
+            verification=p,
+        )
+
+    @tool("discovery", RECORDING)
+    def export_investigation_report(investigation_id: str) -> dict[str, Any]:
+        """Export the developer report for an investigation as Markdown and structured JSON, with these sections:
+        defect, investigation, environment, original failure, evidence inventory, chronological timeline,
+        reproduction outcome, root-cause hypotheses, supporting and contradicting evidence, regression-test
+        proposal, verification outcome, remaining risks and unanswered questions. Built only from stored records;
+        it shows each hypothesis, proposal and verdict at its recorded status and says what is still unknown.
+        Both files are stored through the evidence store (hashed, linked to the defect); a changed investigation
+        gets a new version and earlier exports are kept. The investigation itself is not changed."""
+        out = svc.investigator.export_report(investigation_id)
+        rec, report = out["record"], out["report"]
+        p = rec.payload
+        return result(
+            ExecutionState.ANALYZED,
+            (
+                f"Report v{p['version']} exported ({'new' if out['created'] else 'unchanged'})."
+                if p["stored"]
+                else "Report built but not stored: the investigation has no execution to store it under."
+            ),
+            **_investigation_view(out["investigation"]),
+            created=out["created"],
+            report_record_id=rec.id,
+            report_version=p["version"],
+            content_hash=p["content_hash"],
+            artifacts=p["artifacts"],
+            sections=list(report["sections"]),
+            markdown=out["markdown"],
+        )
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""
@@ -569,6 +906,7 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             allowed_roots=[str(r) for r in s.allowed_roots],
             integrations=integrations,
             knowledge_base=svc.repo.stats(),
+            evidence=svc.ctx.artifacts.usage(),
         )
 
     @tool("discovery", READ_ONLY)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -18,6 +18,8 @@ from coded_autonomous_qa.adapters.browser import (
 )
 from coded_autonomous_qa.adapters.host_tools import ActionPlanner, HostProfile
 from coded_autonomous_qa.config import Settings
+from coded_autonomous_qa.evidence.recorder import EvidenceRecorder
+from coded_autonomous_qa.evidence.store import ArtifactStore
 from coded_autonomous_qa.knowledge.models import Evidence, EvidenceKind, ExecutionState, ScreenObservation
 from coded_autonomous_qa.knowledge.repository import KnowledgeRepository
 from coded_autonomous_qa.safety.guards import (
@@ -41,6 +43,12 @@ class EngineContext:
     repo: KnowledgeRepository
     profile: HostProfile | None
     profile_error: str | None = None
+    artifacts: ArtifactStore = field(init=False, repr=False)
+    evidence_recorder: EvidenceRecorder = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.artifacts = ArtifactStore(self.settings, self.repo)
+        self.evidence_recorder = EvidenceRecorder(self.settings, self.repo, self.artifacts)
 
     def require_profile(self) -> HostProfile:
         if self.profile is None:

@@ -1,0 +1,65 @@
+{
+  "execution_state": "analyzed",
+  "message": "1 of 1 evidence package(s) complete. Unsupported or disabled kinds are reported as such and do not count as incomplete.",
+  "complete": true,
+  "cases": [
+    {
+      "run_id": "<run_id>",
+      "test_case_id": "tc_2d1041cc47c2",
+      "outcome": "failed",
+      "engine": "coded-browser",
+      "engine_mode": "host_mediated",
+      "complete": true,
+      "incomplete_kinds": [],
+      "kinds": {
+        "screenshot": {
+          "status": "captured",
+          "count": 1
+        },
+        "video": {
+          "status": "captured",
+          "count": 1
+        },
+        "playwright_trace": {
+          "status": "not_supplied",
+          "count": 0,
+          "reason": "host-mediated engines supply this themselves (ingest_evidence)"
+        },
+        "har": {
+          "status": "not_supplied",
+          "count": 0,
+          "reason": "host-mediated engines supply this themselves (ingest_evidence)"
+        },
+        "console_log": {
+          "status": "captured",
+          "count": 1
+        },
+        "network_log": {
+          "status": "not_supplied",
+          "count": 0,
+          "reason": "host-mediated engines supply this themselves (ingest_evidence)"
+        },
+        "dom_snapshot": {
+          "status": "not_supplied",
+          "count": 0,
+          "reason": "host-mediated engines supply this themselves (ingest_evidence)"
+        },
+        "environment_metadata": {
+          "status": "captured",
+          "count": 1
+        },
+        "reproduction_steps": {
+          "status": "captured",
+          "count": 1
+        },
+        "backend_log": {
+          "status": "captured",
+          "count": 1
+        }
+      },
+      "artifact_count": 6,
+      "total_bytes": 1129,
+      "capture_issues": []
+    }
+  ]
+}

@@ -71,14 +71,43 @@ ENGINES = [
             "generate_regression_report",
         ],
     ),
+    (
+        "Defect evidence",
+        [
+            "get_defect_evidence",
+            "get_artifact_manifest",
+            "export_defect_evidence_zip",
+            "ingest_evidence",
+            "check_evidence_completeness",
+            "get_evidence_storage_report",
+            "cleanup_evidence",
+        ],
+    ),
+    (
+        "Bug investigation",
+        [
+            "start_bug_investigation",
+            "get_investigation",
+            "get_investigation_timeline",
+            "plan_bug_reproduction",
+            "run_bug_reproduction",
+            "analyse_root_cause",
+            "generate_regression_test",
+            "verify_regression_test",
+            "export_investigation_report",
+        ],
+    ),
     ("Administration", ["get_server_status", "list_pending_approvals", "get_audit_log", "query_application_data"]),
 ]
 TIER = {
+    "run_bug_reproduction": "execution",
+    "verify_regression_test": "execution",
     "verify_business_rules": "execution",
     "execute_test_plan": "execution",
     "run_existing_tests": "execution",
     "record_step_result": "execution (reporting)",
     "ingest_test_results": "execution (reporting)",
+    "ingest_evidence": "execution (reporting)",
 }
 
 
