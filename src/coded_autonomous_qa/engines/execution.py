@@ -16,10 +16,12 @@ from typing import Any
 from coded_autonomous_qa.adapters.browser import AdapterError, StepOutcome, assertion_for_step
 from coded_autonomous_qa.adapters.framework import ResultParseError, parse_junit_xml
 from coded_autonomous_qa.engines.context import EngineContext, file_evidence, result
+from coded_autonomous_qa.evidence.formats import EvidenceError
 from coded_autonomous_qa.evidence.recorder import CaseSession
 from coded_autonomous_qa.knowledge.models import (
     Approval,
     ApprovalStatus,
+    ArtifactSource,
     AssertionKind,
     BusinessRule,
     Evidence,
@@ -429,14 +431,7 @@ class ExecutionEngine:
                 summary=mask_text(f"{status.value}: {actual or ''} {error or ''}".strip())[:4000],
             )
         ]
-        if ev := file_evidence(
-            self.ctx,
-            screenshot_path,
-            kind=EvidenceKind.SCREENSHOT,
-            summary="step screenshot",
-            source_tool=source_tool,
-            run_id=run_id,
-        ):
+        if ev := self._host_screenshot(pending[step_id], screenshot_path, source_tool):
             evidence.append(ev)
         if log_excerpt:
             evidence.append(
@@ -468,6 +463,38 @@ class ExecutionEngine:
                 remaining=remaining,
             )
         return self._finish_run(run, results)
+
+    def _host_screenshot(self, rec: StepResult, path: str | None, source_tool: str) -> Evidence | None:
+        """A screenshot reported by the host: copied into the artifact store and re-hashed (verified ingestion).
+
+        If the store refuses it (wrong type, too large, over quota) the plain hashed file reference is kept, as
+        before, and the refusal is recorded as a capture issue."""
+        if not path:
+            return None
+        try:
+            art = self.ctx.artifacts.add_file(
+                path,
+                run_id=rec.run_id,
+                test_case_id=rec.test_case_id,
+                kind=EvidenceKind.SCREENSHOT,
+                source=ArtifactSource.HOST,
+                capture_engine=source_tool,
+                step_id=rec.step_id,
+                summary="step screenshot reported by the host",
+            )
+            return self.ctx.artifacts.evidence_for(art, summary="step screenshot")
+        except (EvidenceError, SafetyError) as exc:
+            self.ctx.evidence_recorder.record_issue(
+                rec.run_id, rec.test_case_id, "ingest", f"host screenshot not stored: {exc}", EvidenceKind.SCREENSHOT
+            )
+        return file_evidence(
+            self.ctx,
+            path,
+            kind=EvidenceKind.SCREENSHOT,
+            summary="step screenshot",
+            source_tool=source_tool,
+            run_id=rec.run_id,
+        )
 
     def _step(self, test_case_id: str, step_id: str) -> TestStep | None:
         return next((s for s in self.ctx.repo.get_test_case(test_case_id).steps if s.id == step_id), None)

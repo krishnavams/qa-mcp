@@ -508,6 +508,16 @@ class DefectStatus(StrEnum):
     CLOSED = "closed"
 
 
+class DefectOccurrence(Strict):
+    """One execution that exhibited a defect: which run, test case and failed step, and the evidence kept for it."""
+
+    run_id: str
+    test_case_id: str | None = None
+    step_id: str | None = None
+    recorded_at: str = Field(default_factory=utcnow)
+    artifact_ids: list[str] = Field(default_factory=list)
+
+
 class Defect(Strict):
     id: str = Field(default_factory=lambda: new_id("bug"))
     app_id: str | None = None
@@ -522,6 +532,9 @@ class Defect(Strict):
     signature: str
     run_ids: list[str] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
+    occurrences: list[DefectOccurrence] = Field(
+        default_factory=list, description="Every execution that failed this way, with its evidence (never truncated)."
+    )
     report_path: str | None = None
     created_at: str = Field(default_factory=utcnow)
 

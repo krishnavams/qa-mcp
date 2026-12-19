@@ -24,6 +24,7 @@ from coded_autonomous_qa.config import PermissionMode, Settings, get_settings
 from coded_autonomous_qa.engines.bug_hunter import BugHunterEngine
 from coded_autonomous_qa.engines.business_rules import BusinessRuleEngine
 from coded_autonomous_qa.engines.context import EngineContext, result
+from coded_autonomous_qa.engines.evidence import EvidenceEngine, HostEvidenceItem
 from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.explorer import ExplorerEngine
 from coded_autonomous_qa.engines.nl_testing import NaturalLanguageTestingEngine
@@ -31,6 +32,7 @@ from coded_autonomous_qa.engines.regression import RegressionEngine
 from coded_autonomous_qa.knowledge import KnowledgeRepository, NotFound, SQLiteKnowledgeRepository
 from coded_autonomous_qa.knowledge.models import (
     ApprovalStatus,
+    EvidenceKind,
     ExecutionState,
     RuleType,
     ScreenObservation,
@@ -58,6 +60,7 @@ Destructive plans need a local human approval (`coded-qa approve <id>`); it cann
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 RECORDING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 EXECUTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+LOCAL_DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 AppId = Annotated[str, Field(description="Application id or registered name.")]
 
@@ -98,6 +101,7 @@ class Services:
         self.explorer = ExplorerEngine(self.ctx)
         self.rules = BusinessRuleEngine(self.ctx, self.execution)
         self.bugs = BugHunterEngine(self.ctx, self.execution)
+        self.evidence = EvidenceEngine(self.ctx, self.bugs)
         self.nl = NaturalLanguageTestingEngine(self.ctx, self.execution)
         self.regression = RegressionEngine(self.ctx, self.execution)
 
@@ -410,6 +414,64 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         return result(ExecutionState.ANALYZED, f"{len(ds)} defect(s).", defects=[d.model_dump() for d in ds])
 
     # ======================================================================
+    # Defect evidence — artifacts, manifests, export, host ingestion, completeness
+    # ======================================================================
+    @tool("discovery", READ_ONLY)
+    def get_defect_evidence(
+        defect_id: str,
+        kinds: list[EvidenceKind] | None = None,
+        run_id: str | None = None,
+        include_text: bool = False,
+        max_chars: Annotated[int, Field(ge=100, le=100000)] = 20000,
+    ) -> dict[str, Any]:
+        """Evidence of a defect across all its executions: artifact metadata (kind, SHA-256, size, path, captured
+        by, re-verified status) grouped by run. `include_text` adds masked text of logs/DOM/metadata."""
+        return svc.evidence.defect_evidence(defect_id, kinds, run_id, include_text, max_chars)
+
+    @tool("discovery", READ_ONLY)
+    def get_artifact_manifest(run_id: str, test_case_id: str | None = None, verify: bool = True) -> dict[str, Any]:
+        """Manifest of the stored artifacts of a run (or one test case): hashes, sizes, MIME types, provenance,
+        capture issues and, unless `verify` is false, a fresh integrity check of every file."""
+        return svc.evidence.manifest(run_id, test_case_id, verify)
+
+    @tool("discovery", RECORDING)
+    def export_defect_evidence_zip(defect_id: str, kinds: list[EvidenceKind] | None = None) -> dict[str, Any]:
+        """Write a ZIP (artifacts of every execution, manifest, defect report, completeness) to the data
+        directory's exports folder. Files are re-verified first; nothing is uploaded anywhere."""
+        return svc.evidence.export_zip(defect_id, kinds)
+
+    @tool("execution", RECORDING)
+    def ingest_evidence(
+        run_id: str,
+        test_case_id: str,
+        items: Annotated[list[HostEvidenceItem], Field(min_length=1, max_length=25)],
+        defect_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Report evidence the host produced (video, trace, screenshot, logs, HAR...) for a test case of a run.
+        Files must be under an allowed root; each is copied, hashed, type- and size-checked (text/HAR/traces are
+        redacted) and stored with provenance 'host'. Give `defect_id` to attach them to an existing defect."""
+        return svc.evidence.ingest(run_id, test_case_id, items, defect_id)
+
+    @tool("discovery", READ_ONLY)
+    def check_evidence_completeness(
+        run_id: str | None = None, test_case_id: str | None = None, defect_id: str | None = None
+    ) -> dict[str, Any]:
+        """Which evidence kinds were captured for a defect, run or test case, and why each other kind is absent
+        (unsupported by the engine, disabled by configuration, not supplied by the host, or genuinely missing)."""
+        return svc.evidence.completeness(run_id, test_case_id, defect_id)
+
+    @tool("discovery", READ_ONLY)
+    def get_evidence_storage_report() -> dict[str, Any]:
+        """Evidence storage usage (indexed and on-disk bytes, quota, per kind and run) and the retention settings."""
+        return svc.evidence.storage_report()
+
+    @tool("discovery", LOCAL_DELETE)
+    def cleanup_evidence(dry_run: bool = True) -> dict[str, Any]:
+        """Apply the retention policy (heavy artifacts of passing tests, expired failed-test evidence). Dry run by
+        default. Never removes evidence referenced by a defect; reports bytes freed and what was protected."""
+        return svc.evidence.cleanup(dry_run)
+
+    # ======================================================================
     # Engine 19 — Natural Language Testing
     # ======================================================================
     @tool("discovery", READ_ONLY)
@@ -569,6 +631,7 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             allowed_roots=[str(r) for r in s.allowed_roots],
             integrations=integrations,
             knowledge_base=svc.repo.stats(),
+            evidence=svc.ctx.artifacts.usage(),
         )
 
     @tool("discovery", READ_ONLY)

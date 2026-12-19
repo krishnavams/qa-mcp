@@ -67,6 +67,18 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `recommend_regression_tests` | discovery | `change_id`*, `max_tests`, `time_budget_s` | Select and prioritise tests using impact, history and failure associations learned from past runs. |
 | `generate_regression_report` | discovery | `change_id`* | Markdown regression report: risk, recommendations and executions linked to the change. |
 
+## Defect evidence
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `get_defect_evidence` | discovery | `defect_id`*, `kinds`, `run_id`, `include_text`, `max_chars` | Evidence of a defect across all its executions: artifact metadata (kind, SHA-256, size, path, captured by, re-verified status) grouped by run. `include_text` adds masked text of logs/DOM/metadata. |
+| `get_artifact_manifest` | discovery | `run_id`*, `test_case_id`, `verify` | Manifest of the stored artifacts of a run (or one test case): hashes, sizes, MIME types, provenance, capture issues and, unless `verify` is false, a fresh integrity check of every file. |
+| `export_defect_evidence_zip` | discovery | `defect_id`*, `kinds` | Write a ZIP (artifacts of every execution, manifest, defect report, completeness) to the data directory's exports folder. Files are re-verified first; nothing is uploaded anywhere. |
+| `ingest_evidence` | execution (reporting) | `run_id`*, `test_case_id`*, `items`*, `defect_id` | Report evidence the host produced (video, trace, screenshot, logs, HAR...) for a test case of a run. Files must be under an allowed root; each is copied, hashed, type- and size-checked (text/HAR/traces are redacted) and stored with provenance 'host'. Give `defect_id` to attach them to an existing defect. |
+| `check_evidence_completeness` | discovery | `run_id`, `test_case_id`, `defect_id` | Which evidence kinds were captured for a defect, run or test case, and why each other kind is absent (unsupported by the engine, disabled by configuration, not supplied by the host, or genuinely missing). |
+| `get_evidence_storage_report` | discovery | — | Evidence storage usage (indexed and on-disk bytes, quota, per kind and run) and the retention settings. |
+| `cleanup_evidence` | discovery | `dry_run` | Apply the retention policy (heavy artifacts of passing tests, expired failed-test evidence). Dry run by default. Never removes evidence referenced by a defect; reports bytes freed and what was protected. |
+
 ## Administration
 
 | Tool | Tier | Parameters | Description |

@@ -71,6 +71,18 @@ ENGINES = [
             "generate_regression_report",
         ],
     ),
+    (
+        "Defect evidence",
+        [
+            "get_defect_evidence",
+            "get_artifact_manifest",
+            "export_defect_evidence_zip",
+            "ingest_evidence",
+            "check_evidence_completeness",
+            "get_evidence_storage_report",
+            "cleanup_evidence",
+        ],
+    ),
     ("Administration", ["get_server_status", "list_pending_approvals", "get_audit_log", "query_application_data"]),
 ]
 TIER = {
@@ -79,6 +91,7 @@ TIER = {
     "run_existing_tests": "execution",
     "record_step_result": "execution (reporting)",
     "ingest_test_results": "execution (reporting)",
+    "ingest_evidence": "execution (reporting)",
 }
 
 
