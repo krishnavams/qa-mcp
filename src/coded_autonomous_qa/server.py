@@ -730,6 +730,34 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             reproduction=rec.payload,
         )
 
+    @tool("discovery", RECORDING)
+    def analyse_root_cause(
+        investigation_id: str, host_hypotheses: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Rank evidence-backed root-cause hypotheses for an investigation. Read-only and deterministic (no model
+        is called). Each hypothesis has supporting and contradicting evidence references, missing evidence, a
+        confidence with its explanation, a next diagnostic action and a status (unverified | supported | rejected |
+        confirmed). `confirmed` needs every explicit criterion (reproduced in an isolated run, two independent
+        evidence kinds, correlation with the failing step, no contradiction) and is never given to a host-proposed
+        hypothesis. `host_hypotheses` (max 10) is optional untrusted input: each item is
+        {description, supporting_refs[], contradicting_refs[], next_action?}; every reference is validated, quoted
+        identifiers must literally appear in the cited evidence, and status/confidence cannot be set by the host."""
+        out = svc.investigator.analyse_root_cause(investigation_id, host_hypotheses)
+        rec = out["record"]
+        established = rec.payload["root_cause_established"]
+        return result(
+            ExecutionState.ANALYZED,
+            rec.payload["statement"],
+            **_investigation_view(out["investigation"]),
+            created=out["created"],
+            hypotheses_record_id=rec.id,
+            root_cause_established=established,
+            hypotheses=rec.payload["hypotheses"],
+            rejected_host_input=rec.payload["rejected_host_input"],
+            reproduction_outcome=rec.payload["reproduction_outcome"],
+            missing_evidence=rec.payload["missing_evidence"],
+        )
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""

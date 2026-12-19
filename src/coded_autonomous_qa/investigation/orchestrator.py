@@ -22,6 +22,7 @@ from coded_autonomous_qa.investigation.models import (
     ReproductionPlan,
 )
 from coded_autonomous_qa.investigation.reproduction import ReproductionPlanner, evaluate_outcome
+from coded_autonomous_qa.investigation.rootcause import MAX_HOST_CARRIED, MAX_HOST_HYPOTHESES, RootCauseAnalyzer
 from coded_autonomous_qa.investigation.states import TERMINAL, check_resume, check_transition
 from coded_autonomous_qa.knowledge import NotFound, StaleInvestigation
 from coded_autonomous_qa.knowledge.models import ApprovalStatus, TestCase, new_id, stable_hash
@@ -516,3 +517,80 @@ class InvestigationEngine:
         elif inv.state is not S.DIAGNOSING:
             inv = self.transition(inv.id, S.DIAGNOSING, tool=tool, outcome=f"reproduction {payload['outcome']}")
         return {"investigation": inv, "record": rec, "finished": True, "created": created}
+
+    # ------------------------------------------------------------------ stage: root-cause analysis
+    def analyse_root_cause(
+        self,
+        investigation_id: str,
+        host_hypotheses: list[dict[str, Any]] | None = None,
+        *,
+        tool: str = "analyse_root_cause",
+    ) -> dict[str, Any]:
+        """Rank evidence-backed hypotheses. Read-only and idempotent: the same evidence, reproduction outcome and
+        host input return the stored record; anything new appends one. Host hypotheses are untrusted and carried
+        forward (re-evaluated) in later calls."""
+        inv = self.get(investigation_id)
+        host_hypotheses = list(host_hypotheses or [])
+        if len(host_hypotheses) > MAX_HOST_HYPOTHESES:
+            raise SafetyError(f"At most {MAX_HOST_HYPOTHESES} host hypotheses per call.", code="too_many_hypotheses")
+        stored = self.last_record(inv.id, RecordKind.HYPOTHESES)
+        if inv.state in (S.GENERATING_TEST, S.AWAITING_TEST_APPROVAL, S.VERIFYING, S.COMPLETED) and stored:
+            return {"investigation": inv, "record": stored, "created": False}
+        if inv.state is S.REPRODUCING:
+            raise SafetyError(
+                "A reproduction is still running; finish it before analysing the root cause.",
+                code="reproduction_in_progress",
+            )
+        if inv.state is S.PENDING or (analysis := self.last_record(inv.id, RecordKind.ANALYSIS)) is None:
+            raise SafetyError("Run the evidence analysis first.", code="analysis_required")
+        if inv.state in TERMINAL:
+            if stored:
+                return {"investigation": inv, "record": stored, "created": False}
+            raise SafetyError(
+                f"The investigation is {inv.state.value}; resume it before analysing the root cause.",
+                code="investigation_terminal",
+            )
+        repro = self.last_record(inv.id, RecordKind.REPRODUCTION)
+        repro_payload = repro.payload if repro and repro.payload.get("stage") == "finished" else None
+        carried = stored.payload.get("host_inputs", []) if stored else []
+        merged: dict[str, dict[str, Any]] = {}
+        for raw in [*carried, *host_hypotheses]:
+            merged.setdefault(stable_hash(raw), raw)
+        inputs = list(merged.values())[-MAX_HOST_CARRIED:]
+        key = {
+            "analysis": analysis.id,
+            "reproduction": repro.id if repro_payload and repro else None,
+            "host": sorted(merged),
+        }
+        if inv.state in (S.ANALYSING, S.AWAITING_APPROVAL):
+            inv = self.transition(inv.id, S.DIAGNOSING, tool=tool, outcome="root-cause analysis started")
+        try:
+            payload = RootCauseAnalyzer(self.ctx).analyse(
+                inv, {**analysis.payload, "record_id": analysis.id}, repro_payload, inputs
+            )
+        except Exception as exc:  # a fault here is a failure, never a quiet "no cause"
+            self.transition(
+                inv.id,
+                S.FAILED,
+                tool=tool,
+                error_code="root_cause_failed",
+                message=f"{type(exc).__name__}: {exc}"[:500],
+            )
+            raise
+        rec, created = self.add_record(inv.id, RecordKind.HYPOTHESES, payload, input_hash=key)
+        self.repo.append_investigation_event(
+            InvestigationEvent(
+                investigation_id=inv.id,
+                kind="stage",
+                tool=tool,
+                outcome="hypotheses recorded" if created else "hypotheses unchanged",
+                data={"record_id": rec.id, **payload["summary"]},
+            )
+        )
+        inv = self.update_summary(
+            inv.id,
+            hypotheses_record_id=rec.id,
+            root_cause_established=payload["root_cause_established"],
+            hypotheses=payload["summary"],
+        )
+        return {"investigation": inv, "record": rec, "created": created}

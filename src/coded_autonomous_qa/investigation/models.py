@@ -185,3 +185,37 @@ class ReproductionOutcome(StrEnum):
     INCONCLUSIVE = "inconclusive"
     BLOCKED = "blocked"
     SETUP_FAILED = "setup_failed"
+
+
+# ----------------------------------------------------------------------------- root cause
+class HypothesisStatus(StrEnum):
+    UNVERIFIED = "unverified"
+    SUPPORTED = "supported"
+    REJECTED = "rejected"
+    CONFIRMED = "confirmed"
+
+
+class Hypothesis(Strict):
+    """A candidate explanation. Never a fact; ``confirmed`` is only reachable through explicit criteria."""
+
+    id: str = Field(default_factory=lambda: new_id("hyp"))
+    description: str = Field(max_length=1000)
+    origin: str = Field(pattern="^(server|host)$")
+    rule: str | None = Field(default=None, description="Deterministic rule that proposed it (server origin).")
+    supporting: list[EvidenceRef] = Field(default_factory=list)
+    contradicting: list[EvidenceRef] = Field(default_factory=list)
+    missing_evidence: list[str] = Field(default_factory=list)
+    confidence: str = Field(pattern="^(low|medium|high)$")
+    confidence_reason: str
+    score: dict[str, Any] = Field(default_factory=dict, description="Every input of the ranking, for audit.")
+    next_action: str
+    status: HypothesisStatus = HypothesisStatus.UNVERIFIED
+    criteria: dict[str, bool] = Field(default_factory=dict, description="Confirmation criteria and whether each holds.")
+
+    @model_validator(mode="after")
+    def _confirmed_needs_criteria(self) -> Hypothesis:
+        if self.status is HypothesisStatus.CONFIRMED and not (self.criteria and all(self.criteria.values())):
+            raise ValueError("a hypothesis can only be confirmed when every confirmation criterion holds")
+        if self.status is HypothesisStatus.SUPPORTED and not self.supporting:
+            raise ValueError("a supported hypothesis needs supporting evidence references")
+        return self

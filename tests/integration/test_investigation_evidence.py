@@ -234,3 +234,41 @@ def _errors(planned: dict) -> list:
 
     n = len(planned["reproduction_plan"]["actions"])
     return [*([(StepStatus.PASSED, None)] * (n - 1)), (StepStatus.FAILED, ERROR)]
+
+
+async def test_root_cause_tool_over_mcp(tmp_path, workspace):
+    from tests.unit.investigation_support import failed_defect, safe_steps
+
+    settings = make_settings(tmp_path, workspace)
+    mcp, svc = create_server(settings, SQLiteKnowledgeRepository(settings.db_path))
+    defect = failed_defect(svc, safe_steps())
+    async with Client(mcp) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        assert tools["analyse_root_cause"].annotations.destructive_hint is False
+        assert tools["analyse_root_cause"].annotations.open_world_hint is False
+        inv_id = data(await c.call_tool("start_bug_investigation", {"defect_id": defect["id"]}))["investigation_id"]
+        out = data(await c.call_tool("analyse_root_cause", {"investigation_id": inv_id}))
+        assert (
+            out["root_cause_established"] is False
+            and "No root cause is established" in out["status_message"] + out["message"]
+        )
+        assert out["investigation_state"] == "diagnosing"
+        again = data(await c.call_tool("analyse_root_cause", {"investigation_id": inv_id}))
+        assert again["created"] is False and again["hypotheses_record_id"] == out["hypotheses_record_id"]
+        bad = data(
+            await c.call_tool(
+                "analyse_root_cause",
+                {"investigation_id": inv_id, "host_hypotheses": [{"description": "x", "status": "confirmed"}]},
+            )
+        )
+        assert bad["rejected_host_input"] and bad["root_cause_established"] is False
+        too_many = data(
+            await c.call_tool(
+                "analyse_root_cause", {"investigation_id": inv_id, "host_hypotheses": [{"description": "x"}] * 11}
+            )
+        )
+        assert too_many["error_code"] == "too_many_hypotheses"
+        assert (
+            data(await c.call_tool("analyse_root_cause", {"investigation_id": "inv_nope"}))["error_code"] == "not_found"
+        )
+    assert [a for a in svc.repo.list_audit(100) if a["tool"] == "analyse_root_cause"]
