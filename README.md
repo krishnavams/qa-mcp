@@ -57,6 +57,7 @@ Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-inte
 | [docs/architecture.md](docs/architecture.md) | Layers, orchestration loop, truthful states, rule lifecycle, data model |
 | [docs/tools.md](docs/tools.md) | Every MCP tool, resource and prompt (generated from the server) |
 | [docs/workflows.md](docs/workflows.md) | Example QA workflows, step by step |
+| [docs/evidence.md](docs/evidence.md) | Defect evidence and video capture: engines, storage, retention, redaction, backend logs, tools |
 | [docs/security.md](docs/security.md) | Threat model and every safety control |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |
 

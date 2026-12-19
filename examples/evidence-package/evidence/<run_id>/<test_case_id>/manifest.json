@@ -1,0 +1,137 @@
+{
+  "artifacts": [
+    {
+      "capture_engine": "server",
+      "created_at": "2026-12-19T13:52:26+00:00",
+      "id": "art_4362c87f0387",
+      "kind": "reproduction_steps",
+      "metadata": {},
+      "mime_type": "text/markdown",
+      "redacted": true,
+      "relpath": "<run_id>/tc_2d1041cc47c2/reproduction_steps-art_4362c87f0387.md",
+      "run_id": "<run_id>",
+      "sha256": "0190a72cc23e2c00014fefd57662ce7822d0f5409ba7285bb7fdc5c190c09e03",
+      "size_bytes": 351,
+      "source": "server",
+      "step_id": null,
+      "summary": "reproduction steps derived from the test plan and the recorded step results",
+      "test_case_id": "tc_2d1041cc47c2",
+      "verification": "ok"
+    },
+    {
+      "capture_engine": "server",
+      "created_at": "2026-12-19T13:52:26+00:00",
+      "id": "art_22479918d6b5",
+      "kind": "environment_metadata",
+      "metadata": {},
+      "mime_type": "application/json",
+      "redacted": true,
+      "relpath": "<run_id>/tc_2d1041cc47c2/environment_metadata-art_22479918d6b5.json",
+      "run_id": "<run_id>",
+      "sha256": "bd1218eb2029526f07cb46f69ff53299dea5d45f03ce0ec19a6f3a5204cbd51d",
+      "size_bytes": 381,
+      "source": "server",
+      "step_id": null,
+      "summary": "environment metadata known to the server",
+      "test_case_id": "tc_2d1041cc47c2",
+      "verification": "ok"
+    },
+    {
+      "capture_engine": "coded-browser",
+      "created_at": "2026-12-19T13:52:26+00:00",
+      "id": "art_12127194ed09",
+      "kind": "screenshot",
+      "metadata": {
+        "original_name": "failure.png"
+      },
+      "mime_type": "image/png",
+      "redacted": false,
+      "relpath": "<run_id>/tc_2d1041cc47c2/screenshot-art_12127194ed09.png",
+      "run_id": "<run_id>",
+      "sha256": "9656be35bd353ebedd79d7d24a14df408ef96b99fb4e4b4542e3bdd56de73134",
+      "size_bytes": 32,
+      "source": "host",
+      "step_id": null,
+      "summary": "SYNTHETIC EXAMPLE - invented data, not a real recording",
+      "test_case_id": "tc_2d1041cc47c2",
+      "verification": "ok"
+    },
+    {
+      "capture_engine": "coded-browser",
+      "created_at": "2026-12-19T13:52:26+00:00",
+      "id": "art_5df27860356e",
+      "kind": "video",
+      "metadata": {
+        "original_name": "recording.webm"
+      },
+      "mime_type": "video/webm",
+      "redacted": false,
+      "relpath": "<run_id>/tc_2d1041cc47c2/video-art_5df27860356e.webm",
+      "run_id": "<run_id>",
+      "sha256": "3ceedb363609374cb81da875140fc5be9f9159ddfea0c024ff870caf2854e37e",
+      "size_bytes": 64,
+      "source": "host",
+      "step_id": null,
+      "summary": "SYNTHETIC EXAMPLE - invented data, not a real recording",
+      "test_case_id": "tc_2d1041cc47c2",
+      "verification": "ok"
+    },
+    {
+      "capture_engine": "coded-browser",
+      "created_at": "2026-12-19T13:52:26+00:00",
+      "id": "art_0e541a71310a",
+      "kind": "console_log",
+      "metadata": {
+        "original_name": "console.log"
+      },
+      "mime_type": "text/plain",
+      "redacted": true,
+      "relpath": "<run_id>/tc_2d1041cc47c2/console_log-art_0e541a71310a.log",
+      "run_id": "<run_id>",
+      "sha256": "41411e4e5413cd134f2d75137369226222fa31f9a6803052a3700c36769afe59",
+      "size_bytes": 143,
+      "source": "host",
+      "step_id": null,
+      "summary": "SYNTHETIC EXAMPLE - invented data, not a real recording",
+      "test_case_id": "tc_2d1041cc47c2",
+      "verification": "ok"
+    },
+    {
+      "capture_engine": "coded-browser",
+      "created_at": "2026-12-19T13:52:26+00:00",
+      "id": "art_96653f494d2b",
+      "kind": "backend_log",
+      "metadata": {
+        "original_name": "backend.log"
+      },
+      "mime_type": "text/plain",
+      "redacted": true,
+      "relpath": "<run_id>/tc_2d1041cc47c2/backend_log-art_96653f494d2b.log",
+      "run_id": "<run_id>",
+      "sha256": "16236b2ee3fcc49191a0341d84d207c9a8b4258bd4475e413e4a269e618f3e2a",
+      "size_bytes": 158,
+      "source": "host",
+      "step_id": null,
+      "summary": "SYNTHETIC EXAMPLE - invented data, not a real recording",
+      "test_case_id": "tc_2d1041cc47c2",
+      "verification": "ok"
+    }
+  ],
+  "capture_issues": [],
+  "generated_at": "2026-12-19T13:52:26+00:00",
+  "run_id": "<run_id>",
+  "schema": "coded-qa-evidence-manifest/1",
+  "test_case_id": "tc_2d1041cc47c2",
+  "totals": {
+    "by_kind": {
+      "backend_log": 1,
+      "console_log": 1,
+      "environment_metadata": 1,
+      "reproduction_steps": 1,
+      "screenshot": 1,
+      "video": 1
+    },
+    "bytes": 1129,
+    "count": 6
+  }
+}

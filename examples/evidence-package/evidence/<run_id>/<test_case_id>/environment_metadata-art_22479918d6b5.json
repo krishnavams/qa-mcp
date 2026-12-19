@@ -1,0 +1,10 @@
+{
+  "run_id": "<run_id>",
+  "test_case_id": "tc_2d1041cc47c2",
+  "test_case_title": "Click Sign in and verify dashboard is shown (positive)",
+  "environment": "qa",
+  "engine": "coded-browser",
+  "start_url": "http://localhost:8080/login",
+  "server_version": "0.1.0",
+  "note": "Derived by the server; browser details are known only to the host that executed the steps."
+}

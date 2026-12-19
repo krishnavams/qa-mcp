@@ -1,0 +1,2 @@
+2026-01-01T10:00:12Z ERROR req-synthetic-1 auth-service upstream timeout Authorization: Bearer ***
+2026-01-01T10:00:12Z INFO  req-synthetic-1 retry scheduled

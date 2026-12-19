@@ -1,0 +1,9 @@
+artifacts/<run_id>/tc_2d1041cc47c2/backend_log-art_96653f494d2b.log
+artifacts/<run_id>/tc_2d1041cc47c2/console_log-art_0e541a71310a.log
+artifacts/<run_id>/tc_2d1041cc47c2/environment_metadata-art_22479918d6b5.json
+artifacts/<run_id>/tc_2d1041cc47c2/reproduction_steps-art_4362c87f0387.md
+artifacts/<run_id>/tc_2d1041cc47c2/screenshot-art_12127194ed09.png
+artifacts/<run_id>/tc_2d1041cc47c2/video-art_5df27860356e.webm
+defect.json
+defect.md
+manifest.json

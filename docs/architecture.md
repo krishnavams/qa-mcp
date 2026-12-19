@@ -98,7 +98,7 @@ Every `StepResult` has `verification` (`independently_verified`, `engine_confirm
 
 ## Knowledge base
 
-SQLite (`knowledge.db`, WAL, mode 0600) behind the `KnowledgeRepository` Protocol. Tables: `applications`, `screens`, `screen_states`, `components`, `navigation_edges`, `workflows`, `exploration_runs`, `pom_references`, `business_rules`, `test_cases`, `test_plans`, `test_runs`, `step_results`, `defects`, `approvals`, `change_sets`, `code_dependencies`, `test_history`, `failure_associations`, `evidence_index`, `audit_log`. Each row keeps the full pydantic record as JSON plus indexed key columns. To change storage, implement the Protocol.
+SQLite (`knowledge.db`, WAL, mode 0600) behind the `KnowledgeRepository` Protocol. Tables: `applications`, `screens`, `screen_states`, `components`, `navigation_edges`, `workflows`, `exploration_runs`, `pom_references`, `business_rules`, `test_cases`, `test_plans`, `test_runs`, `step_results`, `defects`, `approvals`, `change_sets`, `code_dependencies`, `test_history`, `failure_associations`, `evidence_index` (also holds artifact rows), `defect_artifacts`, `capture_issues`, `audit_log`. Schema version 2 added the evidence tables and columns via an idempotent in-place migration. Each row keeps the full pydantic record as JSON plus indexed key columns. To change storage, implement the Protocol.
 
 Data location (outside the repository):
 
@@ -107,9 +107,14 @@ Data location (outside the repository):
 ├── knowledge.db        knowledge base
 ├── reports/            execution, defect and regression reports (.md + .json)
 ├── results/            JUnit files the runner is asked to write
-├── evidence/           reserved for copied evidence
+├── evidence/           per-run, per-test-case artifacts + manifest.json (see docs/evidence.md)
+├── exports/            defect evidence ZIPs
 └── logs/audit.jsonl    append-only audit trail (also in the audit_log table)
 ```
+
+## Evidence
+
+`evidence/` (`ArtifactStore`, `CaseSession`, `Redactor`, retention, completeness) sits between the adapters and the repository. Adapters only declare capabilities and return raw files (`begin_case` / `end_case`); the recorder redacts, stores, hashes and indexes them, and `BugHunter` links the package to the defect. Full description: [evidence.md](evidence.md).
 
 ## Regression learning
 
