@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from coded_autonomous_qa.engines.context import EngineContext
+from coded_autonomous_qa.investigation.analysis import EvidenceAnalyzer
 from coded_autonomous_qa.investigation.models import (
     Investigation,
     InvestigationEvent,
@@ -189,4 +190,73 @@ class InvestigationEngine:
             "completed_stages": [k for k in order if k in done],
             "next_stage": next((k for k in order if k not in done), None),
             "terminal": inv.state in TERMINAL,
+        }
+
+    def update_summary(self, investigation_id: str, **values: Any) -> Investigation:
+        """Merge small status facts into ``summary`` (no state change, no event)."""
+        inv = self.get(investigation_id)
+        try:
+            return self.repo.save_investigation(
+                inv.model_copy(update={"summary": {**inv.summary, **values}}), expected_version=inv.version
+            )
+        except StaleInvestigation as exc:
+            raise SafetyError(str(exc), code="investigation_conflict") from exc
+
+    # ------------------------------------------------------------------ stage: evidence analysis
+    def analyse(self, investigation_id: str, *, tool: str = "start_bug_investigation") -> dict[str, Any]:
+        """Evidence intelligence. Read-only, so it runs without approval. Idempotent: unchanged evidence returns
+        the stored analysis; changed evidence appends a new one. Analysis is only (re)run while the investigation
+        is pending or analysing; later states just return what was recorded."""
+        inv = self.get(investigation_id)
+        if inv.state in (S.PENDING, S.ANALYSING):
+            if inv.state is S.PENDING:
+                inv = self.transition(inv.id, S.ANALYSING, tool=tool, outcome="analysis started")
+            try:
+                payload, key = EvidenceAnalyzer(self.ctx).analyse(inv)
+            except Exception as exc:  # an analysis fault is a failure, never a quiet success
+                self.transition(
+                    inv.id,
+                    S.FAILED,
+                    tool=tool,
+                    error_code="analysis_failed",
+                    message=f"{type(exc).__name__}: {exc}"[:500],
+                )
+                raise
+            rec, created = self.add_record(inv.id, RecordKind.ANALYSIS, payload, input_hash=key)
+            self.repo.append_investigation_event(
+                InvestigationEvent(
+                    investigation_id=inv.id,
+                    kind="stage",
+                    tool=tool,
+                    outcome="analysis recorded" if created else "analysis unchanged",
+                    data={"record_id": rec.id, **rec.payload["summary"]},
+                )
+            )
+            inv = self.update_summary(inv.id, analysis_record_id=rec.id, analysis=rec.payload["summary"])
+            if rec.payload["summary"]["usable_evidence"] == 0:
+                inv = self.transition(
+                    inv.id,
+                    S.INCONCLUSIVE,
+                    tool=tool,
+                    error_code="no_usable_evidence",
+                    message="No verified evidence could be analysed; reproduction would be needed to produce some.",
+                )
+            return {"investigation": inv, "record": rec, "created": created}
+        rec = self.last_record(inv.id, RecordKind.ANALYSIS)
+        return {"investigation": inv, "record": rec, "created": False}
+
+    def timeline(self, investigation_id: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        inv = self.get(investigation_id)
+        rec = self.last_record(inv.id, RecordKind.ANALYSIS)
+        if rec is None:
+            raise SafetyError("No analysis has been recorded for this investigation yet.", code="no_analysis")
+        entries = rec.payload["timeline"]
+        return {
+            "investigation": inv,
+            "record_id": rec.id,
+            "total": len(entries),
+            "offset": offset,
+            "entries": entries[offset : offset + limit],
+            "untimed": rec.payload["untimed"] if offset == 0 else [],
+            "truncated": rec.payload["timeline_truncated"],
         }

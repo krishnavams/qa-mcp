@@ -83,6 +83,7 @@ ENGINES = [
             "cleanup_evidence",
         ],
     ),
+    ("Bug investigation", ["start_bug_investigation", "get_investigation", "get_investigation_timeline"]),
     ("Administration", ["get_server_status", "list_pending_approvals", "get_audit_log", "query_application_data"]),
 ]
 TIER = {

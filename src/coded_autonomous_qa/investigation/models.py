@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from coded_autonomous_qa.knowledge.models import Strict, new_id, utcnow
 
@@ -84,3 +84,56 @@ class InvestigationRecord(Strict):
     input_hash: str | None = None
     created_at: str = Field(default_factory=utcnow)
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class FindingKind(StrEnum):
+    OBSERVED_FACT = "observed_fact"  # literally present in a stored, verified, server-captured artifact or record
+    INFERENCE = "inference"  # a named deterministic rule applied to facts, or content that came from the host
+    HYPOTHESIS = "hypothesis"  # a candidate explanation; never a fact (produced by root-cause analysis)
+    UNKNOWN = "unknown"  # something the evidence cannot establish
+
+
+class EvidenceRef(Strict):
+    """A stable pointer into existing records: an artifact id, a step id, a run id or a capture-issue id."""
+
+    type: str = Field(pattern="^(artifact|step|run|issue)$")
+    id: str
+    locator: str | None = Field(default=None, description="e.g. 'line 12' or 'entry 3' inside the artifact.")
+
+
+class Finding(Strict):
+    id: str = Field(default_factory=lambda: new_id("fnd"))
+    kind: FindingKind
+    statement: str = Field(max_length=1200)
+    refs: list[EvidenceRef] = Field(default_factory=list)
+    rule: str | None = Field(default=None, description="Deterministic rule id for an inference.")
+    derived_from: list[str] = Field(default_factory=list, description="Finding ids an inference rests on.")
+    trust: str = Field(default="server_captured", description="server_captured | host_supplied | derived")
+    impact: str | None = Field(default=None, description="For unknowns: what the gap means for the investigation.")
+
+    @model_validator(mode="after")
+    def _honest(self) -> Finding:
+        if self.kind is FindingKind.OBSERVED_FACT and (not self.refs or self.trust == "host_supplied"):
+            raise ValueError("an observed_fact needs evidence references and server-captured provenance")
+        if self.kind is FindingKind.INFERENCE and (not self.refs or not self.rule):
+            raise ValueError("an inference needs a rule id and evidence references")
+        if self.kind is FindingKind.UNKNOWN and not self.impact:
+            raise ValueError("an unknown must state its impact")
+        return self
+
+
+class TimelineEntry(Strict):
+    at: str | None = Field(default=None, description="UTC ISO timestamp; None when the source has no trustworthy time.")
+    source: str = Field(description="run | step | har | backend_log | console | network | capture_issue")
+    kind: str
+    summary: str = Field(max_length=600)
+    refs: list[EvidenceRef] = Field(default_factory=list)
+    trust: str = "server_captured"
+
+
+class MissingEvidence(Strict):
+    kind: str
+    status: str
+    reason: str = ""
+    impact: str
+    affects_conclusions: bool

@@ -29,6 +29,8 @@ from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.explorer import ExplorerEngine
 from coded_autonomous_qa.engines.nl_testing import NaturalLanguageTestingEngine
 from coded_autonomous_qa.engines.regression import RegressionEngine
+from coded_autonomous_qa.investigation.models import RecordKind
+from coded_autonomous_qa.investigation.orchestrator import InvestigationEngine
 from coded_autonomous_qa.knowledge import KnowledgeRepository, NotFound, SQLiteKnowledgeRepository
 from coded_autonomous_qa.knowledge.models import (
     ApprovalStatus,
@@ -102,6 +104,7 @@ class Services:
         self.rules = BusinessRuleEngine(self.ctx, self.execution)
         self.bugs = BugHunterEngine(self.ctx, self.execution)
         self.evidence = EvidenceEngine(self.ctx, self.bugs)
+        self.investigator = InvestigationEngine(self.ctx)
         self.nl = NaturalLanguageTestingEngine(self.ctx, self.execution)
         self.regression = RegressionEngine(self.ctx, self.execution)
 
@@ -591,6 +594,82 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     # ======================================================================
     # Administration
     # ======================================================================
+    # ======================================================================
+    # Autonomous Bug Investigator (docs/autonomous-bug-investigator/design.md)
+    # ======================================================================
+    def _investigation_view(inv: Any) -> dict[str, Any]:
+        return {
+            "investigation_id": inv.id,
+            "defect_id": inv.defect_id,
+            "run_id": inv.run_id,
+            "test_case_id": inv.test_case_id,
+            "investigation_state": inv.state.value,
+            "environment": inv.environment,
+            "error_code": inv.error_code,
+            "status_message": inv.message,
+            "summary": inv.summary,
+        }
+
+    @tool("discovery", RECORDING)
+    def start_bug_investigation(
+        defect_id: str, run_id: str | None = None, test_case_id: str | None = None
+    ) -> dict[str, Any]:
+        """Start (or resume the open) investigation of a defect and analyse its stored evidence: verified
+        inventory, chronological timeline and findings classified as observed_fact / inference / unknown, plus
+        missing evidence and its impact. Read-only: nothing is executed. Defaults to the defect's latest
+        occurrence. Evidence content is never treated as a root cause."""
+        inv, created = svc.investigator.start(defect_id, run_id, test_case_id)
+        out = svc.investigator.analyse(inv.id)
+        inv, rec = out["investigation"], out["record"]
+        payload = rec.payload if rec else {}
+        return result(
+            ExecutionState.ANALYZED if inv.state.value != "inconclusive" else ExecutionState.FAILED,
+            f"Investigation {inv.id} {'started' if created else 'resumed'}: {inv.state.value}. "
+            + (inv.message or "Evidence analysed; no root cause is established at this stage."),
+            **_investigation_view(inv),
+            created=created,
+            analysis_record_id=rec.id if rec else None,
+            analysis_summary=payload.get("summary"),
+            missing_evidence=payload.get("missing_evidence", []),
+        )
+
+    @tool("discovery", READ_ONLY)
+    def get_investigation(investigation_id: str, include_findings: bool = True) -> dict[str, Any]:
+        """An investigation's state, resume point, event history and (optionally) its latest analysis: findings
+        with their evidence references, missing evidence, occurrence comparison."""
+        inv = svc.investigator.get(investigation_id)
+        rec = svc.investigator.last_record(inv.id, RecordKind.ANALYSIS)
+        analysis = None
+        if rec is not None:
+            analysis = {k: v for k, v in rec.payload.items() if k not in ("timeline", "untimed")}
+            if not include_findings:
+                analysis.pop("findings", None)
+        return result(
+            ExecutionState.ANALYZED,
+            f"Investigation {inv.id} is {inv.state.value}.",
+            **_investigation_view(inv),
+            resume_point=svc.investigator.resume_point(inv.id),
+            events=[e.model_dump(mode="json") for e in svc.investigator.events(inv.id)],
+            analysis=analysis,
+        )
+
+    @tool("discovery", READ_ONLY)
+    def get_investigation_timeline(
+        investigation_id: str,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+    ) -> dict[str, Any]:
+        """The chronological timeline of the latest analysis (steps, HAR requests, backend log lines, capture
+        issues). Entries from sources with no trustworthy time are listed separately as `untimed`, never guessed
+        into the order."""
+        out = svc.investigator.timeline(investigation_id, offset, limit)
+        return result(
+            ExecutionState.ANALYZED,
+            f"{len(out['entries'])} of {out['total']} timeline entries.",
+            investigation_id=investigation_id,
+            **{k: v for k, v in out.items() if k != "investigation"},
+        )
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""

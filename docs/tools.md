@@ -79,6 +79,14 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `get_evidence_storage_report` | discovery | — | Evidence storage usage (indexed and on-disk bytes, quota, per kind and run) and the retention settings. |
 | `cleanup_evidence` | discovery | `dry_run` | Apply the retention policy (heavy artifacts of passing tests, expired failed-test evidence). Dry run by default. Never removes evidence referenced by a defect; reports bytes freed and what was protected. |
 
+## Bug investigation
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `start_bug_investigation` | discovery | `defect_id`*, `run_id`, `test_case_id` | Start (or resume the open) investigation of a defect and analyse its stored evidence: verified inventory, chronological timeline and findings classified as observed_fact / inference / unknown, plus missing evidence and its impact. Read-only: nothing is executed. Defaults to the defect's latest occurrence. Evidence content is never treated as a root cause. |
+| `get_investigation` | discovery | `investigation_id`*, `include_findings` | An investigation's state, resume point, event history and (optionally) its latest analysis: findings with their evidence references, missing evidence, occurrence comparison. |
+| `get_investigation_timeline` | discovery | `investigation_id`*, `offset`, `limit` | The chronological timeline of the latest analysis (steps, HAR requests, backend log lines, capture issues). Entries from sources with no trustworthy time are listed separately as `untimed`, never guessed into the order. |
+
 ## Administration
 
 | Tool | Tier | Parameters | Description |
