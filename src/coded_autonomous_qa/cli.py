@@ -69,10 +69,33 @@ def _show_subject(svc, approval) -> None:
             print("!! The plan changed since approval was requested; approving will not authorise it.")
 
 
+def _show_proposal(svc, approval) -> None:
+    from coded_autonomous_qa.investigation.models import TestProposal
+
+    rec = svc.repo.get_investigation_record(approval.subject_id)
+    p = TestProposal.model_validate(rec.payload)
+    print(f"Regression test proposal {rec.id} ({p.origin}-authored) for defect {p.source_defect_id}: {p.title}")
+    print(f"Objective: {p.objective}")
+    for line in p.steps:
+        print(f"  {line}")
+    print(f"Code status: {p.code_status}; suggested path (nothing is written): {p.suggested_path or 'none'}")
+    for item in p.limitations:
+        print(f"  limitation: {item}")
+    if p.code:
+        print("---- proposed code ----")
+        print(p.code)
+        print("---- end ----")
+    if p.content_hash != approval.content_hash:
+        print("!! The proposal changed since approval was requested; approving will not authorise it.")
+
+
 def cmd_decide(args: argparse.Namespace, approve: bool) -> int:
     svc = _services()
     approval = svc.repo.get_approval(args.approval_id)
-    _show_subject(svc, approval)
+    if approval.subject_type == "test_proposal":
+        _show_proposal(svc, approval)
+    else:
+        _show_subject(svc, approval)
     if not args.yes:
         if not sys.stdin.isatty():
             print("Refusing to decide without an interactive terminal (or pass --yes).", file=sys.stderr)

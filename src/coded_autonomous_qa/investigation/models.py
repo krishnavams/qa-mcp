@@ -219,3 +219,36 @@ class Hypothesis(Strict):
         if self.status is HypothesisStatus.SUPPORTED and not self.supporting:
             raise ValueError("a supported hypothesis needs supporting evidence references")
         return self
+
+
+# ----------------------------------------------------------------------------- regression-test proposal
+class TestProposal(Strict):
+    """A proposed regression test. Never written into a repository: it is a stored record until a person
+    approves it, and a change to its content invalidates that approval."""
+
+    __test__ = False
+
+    id: str = Field(default_factory=lambda: new_id("tpr"))
+    investigation_id: str
+    source_defect_id: str
+    origin: str = Field(pattern="^(server|host)$")
+    title: str = Field(max_length=300)
+    objective: str = Field(max_length=1200)
+    preconditions: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list, description="Ordered actions; literal inputs are never shown.")
+    expected_results: list[str] = Field(default_factory=list)
+    assertions: list[str] = Field(default_factory=list)
+    required_fixtures: list[str] = Field(default_factory=list)
+    evidence_requirements: list[EvidenceRef] = Field(default_factory=list)
+    conventions_used: list[str] = Field(default_factory=list, description="File paths / POM ids each name came from.")
+    limitations: list[str] = Field(default_factory=list)
+    code: str | None = Field(default=None, max_length=24_000)
+    code_status: str = Field(pattern="^(generated|partial|specification_only)$")
+    suggested_path: str | None = Field(default=None, description="Where a person could save it; never written to.")
+    verification_expectation: str = (
+        "Must fail on a build that still has the defect and pass once the defect is fixed; it asserts the "
+        "expected behaviour, not the faulty one."
+    )
+    ready_for_approval: bool = True
+    status: str = Field(default="proposed", pattern="^(proposed)$")
+    content_hash: str = ""

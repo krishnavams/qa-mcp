@@ -24,6 +24,7 @@ from coded_autonomous_qa.investigation.models import (
 from coded_autonomous_qa.investigation.reproduction import ReproductionPlanner, evaluate_outcome
 from coded_autonomous_qa.investigation.rootcause import MAX_HOST_CARRIED, MAX_HOST_HYPOTHESES, RootCauseAnalyzer
 from coded_autonomous_qa.investigation.states import TERMINAL, check_resume, check_transition
+from coded_autonomous_qa.investigation.testgen import ConventionScanner, RegressionTestGenerator
 from coded_autonomous_qa.knowledge import NotFound, StaleInvestigation
 from coded_autonomous_qa.knowledge.models import ApprovalStatus, TestCase, new_id, stable_hash
 from coded_autonomous_qa.safety.guards import SafetyError, require_execution_permission, require_test_environment
@@ -594,3 +595,97 @@ class InvestigationEngine:
             hypotheses=payload["summary"],
         )
         return {"investigation": inv, "record": rec, "created": created}
+
+    # ------------------------------------------------------------------ stage: regression-test proposal
+    def generate_regression_test(
+        self,
+        investigation_id: str,
+        host_test: dict[str, Any] | None = None,
+        *,
+        tool: str = "generate_regression_test",
+    ) -> dict[str, Any]:
+        """Propose a regression test from the investigation and the target framework's discovered conventions.
+        Proposal-only: nothing is written to a repository. A proposal that is ready needs a person's approval
+        (`coded-qa approve <id>`), bound to its content hash. Idempotent for unchanged inputs."""
+        inv = self.get(investigation_id)
+        if inv.state in (S.AWAITING_TEST_APPROVAL, S.VERIFYING, S.COMPLETED) and host_test is None:
+            stored = self.last_record(inv.id, RecordKind.TEST_PROPOSAL)
+            if stored:
+                return self._proposal_view(inv, stored, created=False)
+        if inv.state not in (S.DIAGNOSING, S.GENERATING_TEST, S.AWAITING_TEST_APPROVAL):
+            raise SafetyError(
+                f"A regression test is proposed from a diagnosed investigation; this one is {inv.state.value}.",
+                code="diagnosis_required",
+            )
+        analysis = self.last_record(inv.id, RecordKind.ANALYSIS)
+        if analysis is None:
+            raise SafetyError("Run the evidence analysis first.", code="analysis_required")
+        repro = self.last_record(inv.id, RecordKind.REPRODUCTION)
+        repro_payload = repro.payload if repro and repro.payload.get("stage") == "finished" else None
+        hyp = self.last_record(inv.id, RecordKind.HYPOTHESES)
+        gen = RegressionTestGenerator(self.ctx)
+        case = gen.case_for(inv)
+        conv = ConventionScanner(self.ctx).discover()
+        a_payload = {**analysis.payload, "record_id": analysis.id}
+        hyp_payload = hyp.payload if hyp else None
+        try:
+            proposal = (
+                gen.from_host(inv, case, host_test, a_payload, repro_payload, hyp_payload, conv)
+                if host_test is not None
+                else gen.propose(inv, case, a_payload, repro_payload, hyp_payload, conv)
+            )
+        except SafetyError:
+            raise  # a refused host test stores nothing and changes no state
+        except Exception as exc:
+            self.transition(
+                inv.id, S.FAILED, tool=tool, error_code="test_generation_failed",
+                message=f"{type(exc).__name__}: {exc}"[:500],
+            )  # fmt: skip
+            raise
+        key = {
+            "analysis": analysis.id,
+            "reproduction": repro.id if repro_payload and repro else None,
+            "hypotheses": hyp.id if hyp else None,
+            "conventions": conv.fingerprint(),
+            "hash": proposal.content_hash,
+        }
+        if inv.state is S.DIAGNOSING or inv.state is S.AWAITING_TEST_APPROVAL:
+            inv = self.transition(inv.id, S.GENERATING_TEST, tool=tool, outcome="test proposal started")
+        rec, created = self.add_record(
+            inv.id, RecordKind.TEST_PROPOSAL, proposal.model_dump(mode="json"), input_hash=key
+        )
+        self.repo.append_investigation_event(
+            InvestigationEvent(
+                investigation_id=inv.id,
+                kind="stage",
+                tool=tool,
+                outcome="test proposal recorded" if created else "test proposal unchanged",
+                data={"record_id": rec.id, "code_status": proposal.code_status, "ready": proposal.ready_for_approval},
+            )
+        )
+        approval = None
+        if proposal.ready_for_approval:
+            approval = self.execution.request_approval(
+                "test_proposal",
+                rec.id,
+                proposal.content_hash,
+                f"Regression test proposal for defect {inv.defect_id}: {proposal.title}",
+            )
+            inv = self.transition(inv.id, S.AWAITING_TEST_APPROVAL, tool=tool, outcome="awaiting test approval")
+        inv = self.update_summary(
+            inv.id,
+            test_proposal={
+                "record_id": rec.id,
+                "code_status": proposal.code_status,
+                "ready_for_approval": proposal.ready_for_approval,
+                "approval_id": approval.id if approval else None,
+            },
+        )
+        return self._proposal_view(inv, rec, created=created)
+
+    def _proposal_view(self, inv: Investigation, rec: InvestigationRecord, *, created: bool) -> dict[str, Any]:
+        info = inv.summary.get("test_proposal") or {}
+        approval = None
+        if info.get("record_id") == rec.id and info.get("approval_id"):
+            approval = self.repo.get_approval(info["approval_id"])
+        return {"investigation": inv, "record": rec, "created": created, "approval": approval}

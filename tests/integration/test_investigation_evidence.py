@@ -272,3 +272,55 @@ async def test_root_cause_tool_over_mcp(tmp_path, workspace):
             data(await c.call_tool("analyse_root_cause", {"investigation_id": "inv_nope"}))["error_code"] == "not_found"
         )
     assert [a for a in svc.repo.list_audit(100) if a["tool"] == "analyse_root_cause"]
+
+
+async def test_regression_test_tool_over_mcp(tmp_path, workspace, capsys):
+    from coded_autonomous_qa import cli
+    from tests.unit.investigation_support import failed_defect, safe_steps
+
+    pages = workspace / "pages"
+    pages.mkdir()
+    (pages / "login_page.py").write_text(
+        'class LoginPage:\n    def __init__(self, page):\n        self.sign_in = "#signin"\n'
+    )
+    settings = make_settings(tmp_path, workspace, pom_dirs=[pages], test_dirs=[workspace])
+    mcp, svc = create_server(settings, SQLiteKnowledgeRepository(settings.db_path))
+    svc.explorer.index_existing_poms([str(pages)])
+    defect = failed_defect(svc, safe_steps())
+    async with Client(mcp) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        assert tools["generate_regression_test"].annotations.destructive_hint is False
+        assert tools["generate_regression_test"].annotations.open_world_hint is False
+        inv_id = data(await c.call_tool("start_bug_investigation", {"defect_id": defect["id"]}))["investigation_id"]
+        early = data(await c.call_tool("generate_regression_test", {"investigation_id": inv_id}))
+        assert early["error_code"] == "diagnosis_required"
+        data(await c.call_tool("analyse_root_cause", {"investigation_id": inv_id}))
+        out = data(await c.call_tool("generate_regression_test", {"investigation_id": inv_id}))
+        assert (
+            out["execution_state"] == "requires_approval"
+            and out["approval_id"]
+            and "coded-qa approve" in out["message"]
+        )
+        assert out["investigation_state"] == "awaiting_test_approval"
+        assert (
+            out["proposal"]["origin"] == "server"
+            and "page.locator(loginpage.sign_in).click()" in out["proposal"]["code"]
+        )
+        pending = data(await c.call_tool("list_pending_approvals", {}))
+        assert any(a["id"] == out["approval_id"] and a["subject_type"] == "test_proposal" for a in pending["approvals"])
+        bad = data(
+            await c.call_tool(
+                "generate_regression_test",
+                {"investigation_id": inv_id, "host_test": {"code": "import os\n\n\ndef test_x():\n    pass\n"}},
+            )
+        )
+        assert bad["error_code"] == "invalid_host_test"
+        # the human reviews exactly what would be approved
+        cli._show_proposal(svc, svc.repo.get_approval(out["approval_id"]))
+        shown = capsys.readouterr().out
+        assert "proposed code" in shown and "nothing is written" in shown and "LoginPage" in shown
+        svc.execution.decide_approval(out["approval_id"], True, "tester")
+        approved = data(await c.call_tool("generate_regression_test", {"investigation_id": inv_id}))
+        assert approved["approval_status"] == "approved" and approved["created"] is False
+    assert not (workspace / "test_regression_login_flow.py").exists()
+    assert [a for a in svc.repo.list_audit(100) if a["tool"] == "generate_regression_test"]

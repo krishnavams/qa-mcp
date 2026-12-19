@@ -758,6 +758,40 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             missing_evidence=rec.payload["missing_evidence"],
         )
 
+    @tool("discovery", RECORDING)
+    def generate_regression_test(investigation_id: str, host_test: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Propose a Python/Pytest regression test for a diagnosed investigation. Proposal-only: it is stored,
+        never written into a repository, committed or overwritten. Code uses only names discovered in the
+        configured POM/test directories (POM classes, locator keys, conftest fixtures); anything that cannot be
+        grounded is listed under `limitations` and left as `# NOT GENERATED`; literal and secret values are never
+        emitted. A ready proposal needs a person's approval (`coded-qa approve <approval_id>`), bound to its
+        content hash. `host_test` ({code, title?}, max 20 KB) is optional untrusted input: it must parse, may not
+        import os/sys/subprocess/network modules or call eval/exec/open, may not contain secret-like text, and
+        any POM/fixture name that was not discovered keeps it from approval."""
+        out = svc.investigator.generate_regression_test(investigation_id, host_test)
+        rec, approval = out["record"], out["approval"]
+        p = rec.payload
+        if approval is not None and approval.status.value == "pending":
+            state = ExecutionState.REQUIRES_APPROVAL
+            note = f"Proposal stored; nothing was written. A person must approve: `coded-qa approve {approval.id}`."
+        elif approval is not None and approval.status.value == "approved":
+            state, note = ExecutionState.ANALYZED, "The proposal is approved. It still has not been written anywhere."
+        elif not p["ready_for_approval"]:
+            state = ExecutionState.ANALYZED
+            note = "Proposal stored but not ready for approval: see limitations (undiscovered names)."
+        else:
+            state, note = ExecutionState.ANALYZED, f"Proposal {approval.status.value if approval else 'stored'}."
+        return result(
+            state,
+            note,
+            **_investigation_view(out["investigation"]),
+            created=out["created"],
+            proposal_record_id=rec.id,
+            approval_id=approval.id if approval else None,
+            approval_status=approval.status.value if approval else None,
+            proposal=p,
+        )
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""
