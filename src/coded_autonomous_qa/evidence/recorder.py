@@ -26,6 +26,7 @@ from coded_autonomous_qa.adapters.browser.base import (
     StepOutcome,
 )
 from coded_autonomous_qa.config import Settings
+from coded_autonomous_qa.evidence.backend_logs import collect_backend_logs
 from coded_autonomous_qa.evidence.formats import HEAVY_KINDS, EvidenceError
 from coded_autonomous_qa.evidence.redaction import Redactor
 from coded_autonomous_qa.evidence.store import ArtifactStore
@@ -225,6 +226,8 @@ class CaseSession:
                 self._discard(captured)
                 continue
             self._store_captured(captured)
+        if failed:
+            self._collect_backend(capture, ended_at)
         self._store_generated(
             EvidenceKind.ENVIRONMENT_METADATA,
             ".json",
@@ -239,6 +242,27 @@ class CaseSession:
                 self._reproduction(steps).encode(),
             )
         self.store.write_manifest(self.run_id, self.tc.id)
+
+    def _collect_backend(self, capture: CaseCapture, ended_at: str) -> None:
+        """Failed cases only, and only when the operator configured a log file. Never raises."""
+        try:
+            result = collect_backend_logs(self.rec.settings, self.started_at, ended_at, capture.correlation_ids)
+            if result is None:
+                return
+            if not result.lines:
+                self.rec.record_issue(self.run_id, self.tc.id, "backend_logs", result.note, EvidenceKind.BACKEND_LOG)
+                return
+            raw = self.work_dir / f"backend-{uuid.uuid4().hex[:8]}.log"
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            raw.write_text("\n".join(result.lines) + "\n", encoding="utf-8")
+            summary = f"backend log: {result.matched_by_id} lines by correlation id, {result.matched_by_time} by time"
+            if result.note:
+                summary += f" ({result.note})"
+            self._store_captured(CapturedFile(EvidenceKind.BACKEND_LOG, raw, summary))
+        except Exception as exc:
+            self.rec.record_issue(
+                self.run_id, self.tc.id, "backend_logs", f"backend logs not collected: {exc}", EvidenceKind.BACKEND_LOG
+            )
 
     def _discard(self, captured: CapturedFile) -> None:
         try:

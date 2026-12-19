@@ -12,9 +12,16 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from coded_autonomous_qa.adapters.browser.base import AdapterError, BrowserAdapter, UrlGuard
+from coded_autonomous_qa.adapters.browser.base import (
+    AdapterError,
+    BrowserAdapter,
+    CapturedFile,
+    CaptureScope,
+    CaseCapture,
+    UrlGuard,
+)
 from coded_autonomous_qa.adapters.browser.semantic import CLICK_ROLES
-from coded_autonomous_qa.knowledge.models import ElementTarget, StepAction
+from coded_autonomous_qa.knowledge.models import ElementTarget, EvidenceKind, StepAction
 
 KEYS = {
     "enter": "ENTER",
@@ -110,6 +117,18 @@ class SeleniumAdapter(BrowserAdapter):
         self.viewport = viewport
         self.driver: Any = None
         self._main: Any = None
+        self._scope: CaptureScope | None = None
+        self._console_full: list[str] = []
+        self._network_full: list[str] = []
+
+    @property
+    def evidence_capabilities(self) -> frozenset[EvidenceKind]:  # type: ignore[override]
+        """WebDriver has no video, trace or HAR; those are never claimed. Console and failed-request logs
+        exist only where the browser exposes them (Chrome/Edge)."""
+        caps = {EvidenceKind.SCREENSHOT, EvidenceKind.DOM_SNAPSHOT}
+        if self.diagnostics_supported:
+            caps |= {EvidenceKind.CONSOLE_LOG, EvidenceKind.NETWORK_LOG}
+        return frozenset(caps)
 
     @property
     def diagnostics_supported(self) -> bool:
@@ -164,6 +183,48 @@ class SeleniumAdapter(BrowserAdapter):
         self._console.clear()
         self._network.clear()
 
+    def begin_case(self, scope: CaptureScope | None = None) -> None:
+        self._scope = None
+        self.reset()
+        self._console_full, self._network_full = [], []
+        self._scope = scope
+        if scope is not None:
+            scope.work_dir.mkdir(parents=True, exist_ok=True)
+
+    def end_case(self) -> CaseCapture:
+        """Final DOM and the browser log, collected before the session is reused. Never raises."""
+        scope, cap = self._scope, CaseCapture()
+        self._scope = None
+        if scope is None or self.driver is None:
+            return cap
+        cap.environment = self.describe() | {"final_url": None}
+        try:
+            cap.environment.update(final_url=self.driver.current_url, final_title=self.driver.title)
+        except Exception as exc:
+            cap.issues.append((None, "stop", f"{type(exc).__name__}: could not read final page state"))
+        if scope.dom_snapshot:
+            try:
+                path = scope.work_dir / "dom.html"
+                path.write_text(self.driver.page_source, encoding="utf-8")
+                cap.files.append(CapturedFile(EvidenceKind.DOM_SNAPSHOT, path, "DOM of the final page state"))
+            except Exception as exc:
+                cap.issues.append((EvidenceKind.DOM_SNAPSHOT, "stop", f"{type(exc).__name__}: {exc}"))
+        self._scope = scope  # let the final log read land in the per-case lists
+        self._collect_diagnostics()
+        self._scope = None
+        for want, kind, lines, name, what in (
+            (scope.console_log, EvidenceKind.CONSOLE_LOG, self._console_full, "console.log", "browser console log"),
+            (scope.network_log, EvidenceKind.NETWORK_LOG, self._network_full, "network.log", "failed requests only"),
+        ):
+            if want:
+                # An empty browser log is a real result for WebDriver (it only reports problems): say so explicitly.
+                what_none = "failed requests" if kind is EvidenceKind.NETWORK_LOG else "console messages"
+                body = lines or [f"(the browser reported no {what_none})"]
+                path = scope.work_dir / name
+                path.write_text("\n".join(body) + "\n", encoding="utf-8")
+                cap.files.append(CapturedFile(kind, path, f"{what} (Selenium browser log)"))
+        return cap
+
     def stop(self) -> None:
         if self.driver is not None:
             try:
@@ -188,9 +249,14 @@ class SeleniumAdapter(BrowserAdapter):
         except Exception:
             return
         for e in entries:
+            is_net = e.get("source") == "network"
+            if self._scope is not None:  # per-case logs keep every level, not only the failures
+                (self._network_full if is_net else self._console_full).append(
+                    f"{str(e.get('level', '')).lower()}: {e.get('message', '')}"
+                )
             if e.get("level") != "SEVERE":
                 continue
-            (self._network if e.get("source") == "network" else self._console).append(e.get("message", ""))
+            (self._network if is_net else self._console).append(e.get("message", ""))
 
     # ------------------------------------------------------------------ primitives
     def _goto(self, url: str) -> None:
