@@ -324,3 +324,113 @@ async def test_regression_test_tool_over_mcp(tmp_path, workspace, capsys):
         assert approved["approval_status"] == "approved" and approved["created"] is False
     assert not (workspace / "test_regression_login_flow.py").exists()
     assert [a for a in svc.repo.list_audit(100) if a["tool"] == "generate_regression_test"]
+
+
+# ----------------------------------------------------------------------------- stage 7: verification
+class FixableSite(Handler):
+    """The operator's change: once `fixed` is set (outside QA-MCP) the page shows the expected message."""
+
+    fixed = False
+
+    def do_GET(self):
+        if self.path.startswith("/api/ping") or not type(self).fixed:
+            return super().do_GET()
+        from tests.integration import evidence_support as es
+
+        body = es.LOGIN.replace("'Welcome ' + document.getElementById('username').value", "'Access denied'").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@needs_browser
+def test_full_lifecycle_with_a_real_browser_and_an_operator_fix(tmp_path, workspace):
+    class Site(FixableSite):
+        fixed = False
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://localhost:{srv.server_port}"
+    try:
+        svc = make_services(tmp_path, workspace)
+        out = run_cases(svc, base, ("Login is denied", login_steps("pw-1234", DENIED)))
+        defect = svc.bugs.create_defect_report(out["run_id"])["defect"]
+        eng = svc.investigator
+        inv, _ = eng.start(defect["id"])
+        assert eng.plan_reproduction(inv.id)["record"].payload["requires_approval"] is False
+        repro = eng.run_reproduction(inv.id)["record"].payload
+        assert repro["outcome"] == "reproduced"
+        eng.analyse_root_cause(inv.id)
+        proposal = eng.generate_regression_test(inv.id)
+        assert proposal["investigation"].state.value == "awaiting_test_approval"
+        with pytest.raises(Exception) as exc:  # no approval, no verification
+            eng.verify_regression_test(inv.id, proposal["approval"].id)
+        assert getattr(exc.value, "code", "") == "approval_not_granted"
+        svc.execution.decide_approval(proposal["approval"].id, True, "tester")
+        original = {a.id: a.sha256 for a in svc.repo.list_artifacts(run_id=out["run_id"])}
+
+        before = eng.verify_regression_test(inv.id, proposal["approval"].id)["record"].payload  # not fixed yet
+        assert before["verdict"] == "still_reproducible" and before["engine_mode"] == "direct"
+
+        Site.fixed = True  # the operator changes the system under test, outside QA-MCP
+        after = eng.verify_regression_test(inv.id, proposal["approval"].id, new_attempt=True)
+        p = after["record"].payload
+        assert p["verdict"] == "not_reproducible_after_change" and after["investigation"].state.value == "completed"
+        assert p["baseline_reproduced"] is True and p["evidence"]["complete"] is True
+        roles = {e["role"]: e["run_id"] for e in p["executions"]}
+        assert len({out["run_id"], roles["reproduction"], roles["verification"], before["run_id"]}) == 4
+        # a passing case keeps only what the retention policy keeps; the comparison says what is no longer there
+        assert "screenshot" in p["executions"][2]["evidence_kinds"]
+        assert any("missing from the verification" in n for n in p["notes"])
+        assert {a.id: a.sha256 for a in svc.repo.list_artifacts(run_id=out["run_id"])} == original
+        assert len(svc.repo.get_defect(defect["id"]).occurrences) == 1
+        assert svc.evidence.cleanup(dry_run=False)["removed"] == []  # every run's evidence is protected
+        again = eng.verify_regression_test(inv.id, proposal["approval"].id)
+        assert again["record"].id == after["record"].id and again["created"] is False
+    finally:
+        srv.shutdown()
+
+
+async def test_verify_regression_test_over_mcp(tmp_path, workspace):
+    from coded_autonomous_qa.knowledge.models import StepStatus
+    from tests.unit.investigation_support import ERROR, failed_defect, host_report, safe_steps
+
+    settings = make_settings(tmp_path, workspace)
+    mcp, svc = create_server(settings, SQLiteKnowledgeRepository(settings.db_path))
+    defect = failed_defect(svc, safe_steps())
+    async with Client(mcp) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        assert tools["verify_regression_test"].annotations.destructive_hint is True
+        assert tools["verify_regression_test"].annotations.read_only_hint is False
+        inv_id = data(await c.call_tool("start_bug_investigation", {"defect_id": defect["id"]}))["investigation_id"]
+        early = data(await c.call_tool("verify_regression_test", {"investigation_id": inv_id, "approval_id": "apr_x"}))
+        assert early["execution_state"] == "blocked" and early["error_code"] == "proposal_required"
+        data(await c.call_tool("analyse_root_cause", {"investigation_id": inv_id}))
+        prop = data(await c.call_tool("generate_regression_test", {"investigation_id": inv_id}))
+        pending = data(
+            await c.call_tool(
+                "verify_regression_test", {"investigation_id": inv_id, "approval_id": prop["approval_id"]}
+            )
+        )
+        assert pending["error_code"] == "approval_not_granted"
+        svc.execution.decide_approval(prop["approval_id"], True, "tester")
+        started = data(
+            await c.call_tool(
+                "verify_regression_test", {"investigation_id": inv_id, "approval_id": prop["approval_id"]}
+            )
+        )
+        assert started["execution_state"] == "awaiting_host_execution" and started["verification_run_id"]
+        plan_id = svc.repo.get_run(started["verification_run_id"]).plan_id
+        n = len(svc.repo.get_test_case(svc.repo.get_plan(plan_id).test_case_ids[0]).steps)
+        host_report(svc, plan_id, [(StepStatus.PASSED, None)] * (n - 1) + [(StepStatus.FAILED, ERROR)])
+        done = data(
+            await c.call_tool(
+                "verify_regression_test", {"investigation_id": inv_id, "approval_id": prop["approval_id"]}
+            )
+        )
+        assert done["verification"]["verdict"] == "still_reproducible"  # same failure; no baseline is needed to say so
+        assert done["verification"]["executions"][1]["outcome"] == "not_performed"
+        assert [e["role"] for e in done["verification"]["executions"]] == ["original", "reproduction", "verification"]
+    assert [a for a in svc.repo.list_audit(100) if a["tool"] == "verify_regression_test"]

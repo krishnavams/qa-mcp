@@ -792,6 +792,51 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             proposal=p,
         )
 
+    @tool("execution", EXECUTION)
+    def verify_regression_test(
+        investigation_id: str,
+        approval_id: str,
+        run_approval_id: str | None = None,
+        new_attempt: bool = False,
+    ) -> dict[str, Any]:
+        """After the operator changed the system under test (outside QA-MCP), replay the recorded recipe through
+        the existing engine (execution mode, test environments only) and compare the ORIGINAL, REPRODUCTION and
+        VERIFICATION executions. Needs `approval_id`: the approved test proposal (hash must still match). If a
+        step is not demonstrably read-only, the verification run's plan needs its own approval
+        (`run_approval_id`). Verdict: still_reproducible | not_reproducible_after_change | inconclusive | blocked.
+        A pass only counts as not_reproducible_after_change when the same recipe was shown to fail first and the
+        server itself established the pass. The approved test code is not executed; the application is never
+        modified. `new_attempt` starts another verification after a previous one finished."""
+        out = svc.investigator.verify_regression_test(
+            investigation_id, approval_id, run_approval_id, new_attempt=new_attempt
+        )
+        inv = out["investigation"]
+        if out.get("awaiting_approval"):
+            return result(
+                ExecutionState.REQUIRES_APPROVAL,
+                f"Nothing was executed. A person must approve the verification run: "
+                f"`coded-qa approve {out['approval_id']}`, then call verify_regression_test again with "
+                "run_approval_id.",
+                **_investigation_view(inv),
+                run_approval_id=out["approval_id"],
+            )
+        if out.get("awaiting_host"):
+            return result(
+                ExecutionState.AWAITING_HOST_EXECUTION,
+                f"Verification run {out['run_id']} awaits the host's step reports (record_step_result); call "
+                "verify_regression_test again once every step is reported.",
+                **_investigation_view(inv),
+                verification_run_id=out["run_id"],
+            )
+        rec = out["record"]
+        p = rec.payload
+        return result(
+            ExecutionState.BLOCKED if p["verdict"] == "blocked" else ExecutionState.EXECUTED,
+            f"Verification verdict: {p['verdict']}. {p['reason']}",
+            **_investigation_view(inv),
+            verification=p,
+        )
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""

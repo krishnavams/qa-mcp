@@ -93,12 +93,14 @@ ENGINES = [
             "run_bug_reproduction",
             "analyse_root_cause",
             "generate_regression_test",
+            "verify_regression_test",
         ],
     ),
     ("Administration", ["get_server_status", "list_pending_approvals", "get_audit_log", "query_application_data"]),
 ]
 TIER = {
     "run_bug_reproduction": "execution",
+    "verify_regression_test": "execution",
     "verify_business_rules": "execution",
     "execute_test_plan": "execution",
     "run_existing_tests": "execution",

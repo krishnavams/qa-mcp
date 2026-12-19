@@ -254,7 +254,7 @@ class RegressionTestGenerator:
             code_status=status,
             suggested_path=f"{conv.suggested_dir}/{fn}.py" if conv.suggested_dir else None,
         )
-        return self._seal(proposal)
+        return self.seal(proposal)
 
     # ------------------------------------------------------------------ host-supplied test
     def from_host(
@@ -306,7 +306,7 @@ class RegressionTestGenerator:
                 "content_hash": "",
             }
         )
-        return self._seal(proposal)
+        return self.seal(proposal)
 
     @staticmethod
     def _screen(tree: ast.Module) -> None:
@@ -473,7 +473,7 @@ class RegressionTestGenerator:
         return list(seen.values())[:20]
 
     @staticmethod
-    def _seal(proposal: TestProposal) -> TestProposal:
+    def seal(proposal: TestProposal) -> TestProposal:
         body = proposal.model_dump(exclude={"id", "content_hash"})
         return proposal.model_copy(update={"content_hash": stable_hash(body)})
 

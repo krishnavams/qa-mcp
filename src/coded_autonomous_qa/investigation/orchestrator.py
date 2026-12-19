@@ -20,11 +20,14 @@ from coded_autonomous_qa.investigation.models import (
     RecordKind,
     ReproductionOutcome,
     ReproductionPlan,
+    TestProposal,
 )
 from coded_autonomous_qa.investigation.reproduction import ReproductionPlanner, evaluate_outcome
 from coded_autonomous_qa.investigation.rootcause import MAX_HOST_CARRIED, MAX_HOST_HYPOTHESES, RootCauseAnalyzer
 from coded_autonomous_qa.investigation.states import TERMINAL, check_resume, check_transition
 from coded_autonomous_qa.investigation.testgen import ConventionScanner, RegressionTestGenerator
+from coded_autonomous_qa.investigation.verification import BLOCKED as V_BLOCKED
+from coded_autonomous_qa.investigation.verification import FIXED, compare
 from coded_autonomous_qa.knowledge import NotFound, StaleInvestigation
 from coded_autonomous_qa.knowledge.models import ApprovalStatus, TestCase, new_id, stable_hash
 from coded_autonomous_qa.safety.guards import SafetyError, require_execution_permission, require_test_environment
@@ -318,31 +321,9 @@ class InvestigationEngine:
                 inv.id, S.BLOCKED, tool=tool, error_code="reproduction_blocked", message="; ".join(plan.blockers)[:500]
             )
             return {"investigation": self.get(inv.id), "record": rec, "created": True}
-        copies = [
-            s.model_copy(update={"id": new_id("step"), "destructive": s.destructive or a.classification != "read_only"})
-            for s, a in zip(steps, plan.assessments, strict=True)
-        ]
-        case = TestCase(
-            app_id=tc.app_id,
-            title=f"Reproduce: {tc.title}"[:300],
-            kind=tc.kind,
-            origin="bug_hunter",
-            priority=tc.priority,
-            start_url=tc.start_url,
-            preconditions=list(tc.preconditions),
-            steps=copies,
-            tags=["investigation", inv.id],
-        )
-        test_plan = self.execution.create_plan(
-            tc.app_id, f"Reproduce defect {inv.defect_id} (investigation {inv.id})", [case]
-        )
-        plan = plan.model_copy(
-            update={"plan_id": test_plan.id, "test_case_id": case.id, "content_hash": test_plan.content_hash}
-        )
+        plan = self._replay_plan(inv, plan, steps, tc, purpose="Reproduce")
         if plan.requires_approval:
-            approval = self.execution.request_approval(
-                "plan", test_plan.id, test_plan.content_hash, plan.approval_reason
-            )
+            approval = self.execution.request_approval("plan", plan.plan_id, plan.content_hash, plan.approval_reason)
             plan = plan.model_copy(update={"approval_id": approval.id})
             if inv.state in (S.ANALYSING, S.DIAGNOSING):
                 inv = self.transition(
@@ -353,7 +334,7 @@ class InvestigationEngine:
                     data={"approval_id": approval.id},
                 )
         rec, created = self.add_record(
-            inv.id, RecordKind.REPRODUCTION_PLAN, plan.model_dump(mode="json"), input_hash={"plan_id": test_plan.id}
+            inv.id, RecordKind.REPRODUCTION_PLAN, plan.model_dump(mode="json"), input_hash={"plan_id": plan.plan_id}
         )
         self.update_summary(
             inv.id,
@@ -364,6 +345,34 @@ class InvestigationEngine:
             },
         )
         return {"investigation": self.get(inv.id), "record": rec, "created": created}
+
+    def _replay_plan(
+        self, inv: Investigation, plan: ReproductionPlan, steps: list[Any], tc: TestCase, *, purpose: str
+    ) -> ReproductionPlan:
+        """Copy the replayable steps into a NEW test case and plan (own ids, so its own run, fresh browser context
+        and evidence package). Steps not shown to be read-only are flagged destructive so the existing approval
+        and run gates apply to them. Used by both reproduction and verification."""
+        copies = [
+            s.model_copy(update={"id": new_id("step"), "destructive": s.destructive or a.classification != "read_only"})
+            for s, a in zip(steps, plan.assessments, strict=True)
+        ]
+        case = TestCase(
+            app_id=tc.app_id,
+            title=f"{purpose}: {tc.title}"[:300],
+            kind=tc.kind,
+            origin="bug_hunter",
+            priority=tc.priority,
+            start_url=tc.start_url,
+            preconditions=list(tc.preconditions),
+            steps=copies,
+            tags=["investigation", inv.id],
+        )
+        test_plan = self.execution.create_plan(
+            tc.app_id, f"{purpose} defect {inv.defect_id} (investigation {inv.id})", [case]
+        )
+        return plan.model_copy(
+            update={"plan_id": test_plan.id, "test_case_id": case.id, "content_hash": test_plan.content_hash}
+        )
 
     # ------------------------------------------------------------------ stage: reproduction execution
     def run_reproduction(
@@ -689,3 +698,187 @@ class InvestigationEngine:
         if info.get("record_id") == rec.id and info.get("approval_id"):
             approval = self.repo.get_approval(info["approval_id"])
         return {"investigation": inv, "record": rec, "created": created, "approval": approval}
+
+    # ------------------------------------------------------------------ stage: approved verification
+    def verify_regression_test(
+        self,
+        investigation_id: str,
+        approval_id: str | None = None,
+        run_approval_id: str | None = None,
+        *,
+        new_attempt: bool = False,
+        tool: str = "verify_regression_test",
+    ) -> dict[str, Any]:
+        """Replay the recorded recipe once more, after the operator changed the system under test, and compare
+        it with the original and reproduction executions. Gates, in order: an APPROVED test proposal whose content
+        hash still matches (``approval_id``); execution permission and a test environment; a second approval of the
+        verification run's plan when a step is not demonstrably read-only (``run_approval_id``); then the existing
+        URL and engine checks. Nothing is retried automatically and the application is never modified."""
+        inv = self.get(investigation_id)
+        records = self.repo.list_investigation_records(inv.id, RecordKind.VERIFICATION)
+        ran = [r for r in records if r.payload.get("stage") == "finished" and r.payload.get("run_id")]
+        if ran and not new_attempt and records[-1].id == ran[-1].id:
+            return {"investigation": inv, "record": ran[-1], "finished": True, "created": False}
+        finished_plans = {r.payload.get("plan_id") for r in ran}
+        planned = [r for r in records if r.payload.get("stage") == "planned"]
+        pending = planned[-1] if planned and planned[-1].payload["plan"]["plan_id"] not in finished_plans else None
+        info = inv.summary.get("test_proposal") or {}
+        if not info.get("record_id") or inv.state not in (S.AWAITING_TEST_APPROVAL, S.VERIFYING, S.BLOCKED):
+            raise SafetyError(
+                f"Verification needs an approved regression-test proposal; this investigation is {inv.state.value}.",
+                code="proposal_required",
+            )
+        proposal_rec = self.repo.get_investigation_record(info["record_id"])
+        recomputed = RegressionTestGenerator.seal(TestProposal.model_validate(proposal_rec.payload)).content_hash
+        if not approval_id:
+            raise SafetyError(
+                "Pass the approval of the test proposal (approve it with `coded-qa approve`).",
+                code="approval_required",
+            )
+        try:
+            self.execution._check_approval(approval_id, proposal_rec.id, recomputed)
+        except NotFound as exc:
+            raise SafetyError(f"Approval {approval_id} does not exist.", code="not_found") from exc
+        if inv.state is S.BLOCKED and inv.resume_state is not None:
+            inv = self.resume(inv.id, tool=tool)
+        analysis = self.last_record(inv.id, RecordKind.ANALYSIS)
+        if analysis is None or not inv.test_case_id:
+            raise SafetyError("The investigation has no analysis or test case to verify against.", code="no_analysis")
+        if pending is None:
+            plan = self._start_verification(inv, analysis, tool)
+        else:
+            plan = ReproductionPlan.model_validate(pending.payload["plan"])
+        try:
+            require_execution_permission(self.ctx.settings)
+            if plan.requires_approval:
+                waiting = {
+                    "investigation": inv,
+                    "awaiting_approval": True,
+                    "approval_id": plan.approval_id,
+                    "plan": plan,
+                }
+                if not run_approval_id:
+                    return waiting
+                if self.repo.get_approval(run_approval_id).status is ApprovalStatus.PENDING:
+                    return waiting
+                self.execution._check_approval(run_approval_id, plan.plan_id, plan.content_hash)
+        except NotFound as exc:
+            raise SafetyError(f"Approval {run_approval_id} does not exist.", code="not_found") from exc
+        except SafetyError as exc:
+            self._refuse_verification(inv, plan, exc, tool)
+            raise
+        if inv.state is not S.VERIFYING:
+            inv = self.transition(inv.id, S.VERIFYING, tool=tool, outcome="verification starting")
+        if self._find_run(plan) is None:
+            try:
+                self.execution.start_run(plan.plan_id, approval_id=run_approval_id)
+            except SafetyError as exc:
+                self._refuse_verification(self.get(inv.id), plan, exc, tool)
+                raise
+            except Exception as exc:
+                self.transition(
+                    inv.id,
+                    S.FAILED,
+                    tool=tool,
+                    error_code="verification_failed",
+                    message=f"{type(exc).__name__}: {exc}"[:500],
+                )
+                raise
+        return self._finalise_verification(self.get(inv.id), plan, analysis, tool)
+
+    def _start_verification(self, inv: Investigation, analysis: InvestigationRecord, tool: str) -> ReproductionPlan:
+        tc = self.repo.get_test_case(inv.test_case_id)
+        plan, steps = ReproductionPlanner(self.ctx).build(inv, analysis.payload, tc)
+        if plan.blockers:
+            reason = "; ".join(plan.blockers)[:500]
+            self.add_record(
+                inv.id,
+                RecordKind.VERIFICATION,
+                {"stage": "finished", "verdict": V_BLOCKED, "reason": reason, "run_id": None},
+                input_hash={"blocked": plan.blockers, "at": inv.version},
+            )
+            self.transition(inv.id, S.BLOCKED, tool=tool, error_code="verification_blocked", message=reason)
+            raise SafetyError(reason, code="verification_blocked")
+        plan = self._replay_plan(inv, plan, steps, tc, purpose="Verify")
+        if plan.requires_approval:
+            approval = self.execution.request_approval(
+                "plan", plan.plan_id, plan.content_hash, f"Verification run: {plan.approval_reason}"
+            )
+            plan = plan.model_copy(update={"approval_id": approval.id})
+        self.add_record(
+            inv.id,
+            RecordKind.VERIFICATION,
+            {"stage": "planned", "plan": plan.model_dump(mode="json")},
+            input_hash={"verification_plan": plan.plan_id},
+        )
+        return plan
+
+    def _refuse_verification(self, inv: Investigation, plan: ReproductionPlan, exc: SafetyError, tool: str) -> None:
+        self.add_record(
+            inv.id,
+            RecordKind.VERIFICATION,
+            {
+                "stage": "finished",
+                "verdict": V_BLOCKED,
+                "error_code": exc.code,
+                "reason": str(exc)[:500],
+                "plan_id": plan.plan_id,
+                "run_id": None,
+            },
+            input_hash={"refused": plan.plan_id, "code": exc.code, "at": inv.version},
+        )
+        if inv.state not in (S.BLOCKED, S.FAILED, S.COMPLETED, S.INCONCLUSIVE):
+            self.transition(inv.id, S.BLOCKED, tool=tool, error_code=exc.code, message=str(exc)[:500])
+
+    def _finalise_verification(
+        self, inv: Investigation, plan: ReproductionPlan, analysis: InvestigationRecord, tool: str
+    ) -> dict[str, Any]:
+        run = self._find_run(plan)
+        if run is None:
+            raise SafetyError("The verification run was not created.", code="verification_failed")
+        direct = run.summary.get("engine_mode") == "direct"
+        if not direct and run.state.value != "executed":
+            return {"investigation": inv, "awaiting_host": True, "run_id": run.id, "plan": plan}
+        case = self.repo.get_test_case(plan.test_case_id)
+        results = [r for r in self.repo.list_step_results(run.id) if r.test_case_id == plan.test_case_id]
+        evaluation = evaluate_outcome(plan, results, [s.id for s in case.steps], run.state.value)
+        artifacts = self.repo.list_artifacts(run_id=run.id, test_case_id=plan.test_case_id)
+        if artifacts:
+            self.repo.link_defect_artifacts(inv.defect_id, [a.id for a in artifacts])
+        completeness = case_completeness(self.ctx.settings, self.repo, self.ctx.artifacts, run.id, plan.test_case_id)
+        repro = self.last_record(inv.id, RecordKind.REPRODUCTION)
+        repro_payload = repro.payload if repro and repro.payload.get("stage") == "finished" else None
+        comparison = compare(
+            analysis.payload,
+            repro_payload,
+            {**evaluation, "run_id": run.id},
+            sorted({a.kind.value for a in artifacts}),
+        )
+        payload = {
+            "stage": "finished",
+            "plan_id": plan.plan_id,
+            "run_id": run.id,
+            "test_case_id": plan.test_case_id,
+            "engine_mode": run.summary.get("engine_mode"),
+            "evidence": {
+                "artifact_ids": [a.id for a in artifacts],
+                "complete": completeness.get("complete"),
+                "incomplete_kinds": completeness.get("incomplete_kinds", []),
+            },
+            "evaluation": evaluation,
+            **comparison,
+        }
+        rec, created = self.add_record(
+            inv.id, RecordKind.VERIFICATION, payload, input_hash={"finished": plan.plan_id, "run": run.id}
+        )
+        inv = self.update_summary(inv.id, verification={"verdict": payload["verdict"], "run_id": run.id})
+        verdict = payload["verdict"]
+        if verdict == V_BLOCKED:
+            inv = self.transition(
+                inv.id, S.BLOCKED, tool=tool, error_code="verification_blocked", message=payload["reason"][:500]
+            )
+        elif verdict == FIXED:
+            inv = self.transition(inv.id, S.COMPLETED, tool=tool, outcome=f"verification: {verdict}")
+        else:  # still reproducible / inconclusive: the investigation is not finished; another attempt is possible
+            inv = self.transition(inv.id, S.AWAITING_TEST_APPROVAL, tool=tool, outcome=f"verification: {verdict}")
+        return {"investigation": inv, "record": rec, "finished": True, "created": created}
