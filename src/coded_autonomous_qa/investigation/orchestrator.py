@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from coded_autonomous_qa.engines.context import EngineContext
+from coded_autonomous_qa.evidence.completeness import case_completeness
 from coded_autonomous_qa.investigation.analysis import EvidenceAnalyzer
 from coded_autonomous_qa.investigation.models import (
     Investigation,
@@ -17,19 +18,29 @@ from coded_autonomous_qa.investigation.models import (
     InvestigationRecord,
     InvestigationState,
     RecordKind,
+    ReproductionOutcome,
+    ReproductionPlan,
 )
+from coded_autonomous_qa.investigation.reproduction import ReproductionPlanner, evaluate_outcome
 from coded_autonomous_qa.investigation.states import TERMINAL, check_resume, check_transition
 from coded_autonomous_qa.knowledge import NotFound, StaleInvestigation
-from coded_autonomous_qa.knowledge.models import stable_hash
-from coded_autonomous_qa.safety.guards import SafetyError, require_test_environment
+from coded_autonomous_qa.knowledge.models import ApprovalStatus, TestCase, new_id, stable_hash
+from coded_autonomous_qa.safety.guards import SafetyError, require_execution_permission, require_test_environment
 
 S = InvestigationState
 
 
 class InvestigationEngine:
-    def __init__(self, ctx: EngineContext) -> None:
+    def __init__(self, ctx: EngineContext, execution: Any = None) -> None:
         self.ctx = ctx
         self.repo = ctx.repo
+        self._execution = execution
+
+    @property
+    def execution(self) -> Any:
+        if self._execution is None:
+            raise SafetyError("Reproduction needs the execution engine.", code="not_configured")
+        return self._execution
 
     # ------------------------------------------------------------------ create / read
     def start(
@@ -260,3 +271,248 @@ class InvestigationEngine:
             "untimed": rec.payload["untimed"] if offset == 0 else [],
             "truncated": rec.payload["timeline_truncated"],
         }
+
+    # ------------------------------------------------------------------ stage: reproduction planning
+    def plan_reproduction(
+        self, investigation_id: str, *, new_attempt: bool = False, tool: str = "plan_bug_reproduction"
+    ) -> dict[str, Any]:
+        """Plan a safe reproduction. Nothing runs. The plan replays the original test case up to the failing step
+        as a *new* case/plan (its own run id and evidence package). Steps that are not demonstrably read-only
+        need a person's approval, bound to the generated plan's content hash (``coded-qa approve <id>``)."""
+        inv = self.get(investigation_id)
+        if inv.state is S.PENDING:
+            self.analyse(inv.id, tool=tool)
+            inv = self.get(inv.id)
+        existing = self.last_record(inv.id, RecordKind.REPRODUCTION_PLAN)
+        if existing is not None and not new_attempt:
+            return {"investigation": inv, "record": existing, "created": False}
+        if inv.state not in (S.ANALYSING, S.AWAITING_APPROVAL, S.DIAGNOSING):
+            raise SafetyError(
+                f"A reproduction cannot be planned while the investigation is {inv.state.value}.", code="invalid_state"
+            )
+        latest = self.last_record(inv.id, RecordKind.REPRODUCTION)
+        if latest is not None and latest.payload.get("stage") != "finished":
+            raise SafetyError(
+                "A reproduction run is still in progress; it is not replaced or retried.",
+                code="reproduction_in_progress",
+            )
+        analysis = self.last_record(inv.id, RecordKind.ANALYSIS)
+        if analysis is None:
+            raise SafetyError("Run the evidence analysis first.", code="no_analysis")
+        if not inv.test_case_id:
+            self.transition(inv.id, S.BLOCKED, tool=tool, error_code="no_test_case", message="no test case to replay")
+            raise SafetyError("The investigation has no test case to replay.", code="no_test_case")
+        try:
+            tc = self.repo.get_test_case(inv.test_case_id)
+        except NotFound as exc:
+            self.transition(inv.id, S.BLOCKED, tool=tool, error_code="no_test_case", message="test case missing")
+            raise SafetyError(
+                f"Test case {inv.test_case_id} is not in the knowledge base.", code="no_test_case"
+            ) from exc
+        plan, steps = ReproductionPlanner(self.ctx).build(inv, analysis.payload, tc)
+        if plan.blockers:
+            rec, _ = self.add_record(inv.id, RecordKind.REPRODUCTION_PLAN, plan.model_dump(mode="json"))
+            self.transition(
+                inv.id, S.BLOCKED, tool=tool, error_code="reproduction_blocked", message="; ".join(plan.blockers)[:500]
+            )
+            return {"investigation": self.get(inv.id), "record": rec, "created": True}
+        copies = [
+            s.model_copy(update={"id": new_id("step"), "destructive": s.destructive or a.classification != "read_only"})
+            for s, a in zip(steps, plan.assessments, strict=True)
+        ]
+        case = TestCase(
+            app_id=tc.app_id,
+            title=f"Reproduce: {tc.title}"[:300],
+            kind=tc.kind,
+            origin="bug_hunter",
+            priority=tc.priority,
+            start_url=tc.start_url,
+            preconditions=list(tc.preconditions),
+            steps=copies,
+            tags=["investigation", inv.id],
+        )
+        test_plan = self.execution.create_plan(
+            tc.app_id, f"Reproduce defect {inv.defect_id} (investigation {inv.id})", [case]
+        )
+        plan = plan.model_copy(
+            update={"plan_id": test_plan.id, "test_case_id": case.id, "content_hash": test_plan.content_hash}
+        )
+        if plan.requires_approval:
+            approval = self.execution.request_approval(
+                "plan", test_plan.id, test_plan.content_hash, plan.approval_reason
+            )
+            plan = plan.model_copy(update={"approval_id": approval.id})
+            if inv.state in (S.ANALYSING, S.DIAGNOSING):
+                inv = self.transition(
+                    inv.id,
+                    S.AWAITING_APPROVAL,
+                    tool=tool,
+                    outcome="approval requested",
+                    data={"approval_id": approval.id},
+                )
+        rec, created = self.add_record(
+            inv.id, RecordKind.REPRODUCTION_PLAN, plan.model_dump(mode="json"), input_hash={"plan_id": test_plan.id}
+        )
+        self.update_summary(
+            inv.id,
+            reproduction_plan={
+                "plan_id": plan.plan_id,
+                "requires_approval": plan.requires_approval,
+                "approval_id": plan.approval_id,
+            },
+        )
+        return {"investigation": self.get(inv.id), "record": rec, "created": created}
+
+    # ------------------------------------------------------------------ stage: reproduction execution
+    def run_reproduction(
+        self, investigation_id: str, approval_id: str | None = None, *, tool: str = "run_bug_reproduction"
+    ) -> dict[str, Any]:
+        """Execute the planned reproduction through the existing ExecutionEngine. Gates, in order: execution
+        permission and test environment, approval for anything not demonstrably read-only, the URL guard and engine
+        checks inside ``start_run``. Never retried automatically; a second call resumes or returns the result."""
+        inv = self.get(investigation_id)
+        plan_rec = self.last_record(inv.id, RecordKind.REPRODUCTION_PLAN)
+        if plan_rec is None:
+            raise SafetyError("Plan the reproduction first.", code="no_reproduction_plan")
+        plan = ReproductionPlan.model_validate(plan_rec.payload)
+        if not plan.plan_id:
+            raise SafetyError("The reproduction plan was blocked and has nothing to run.", code="reproduction_blocked")
+        latest = self.last_record(inv.id, RecordKind.REPRODUCTION)
+        refused = latest is not None and latest.payload.get("stage") == "finished" and not latest.payload.get("run_id")
+        if latest is not None and latest.payload.get("plan_id") == plan.plan_id and not refused:
+            if latest.payload.get("stage") == "finished":
+                return {"investigation": inv, "record": latest, "finished": True, "created": False}
+            return self._finalise_reproduction(inv, plan, tool)  # interrupted or host still reporting: resume
+        if inv.state is S.BLOCKED and inv.resume_state is not None:
+            inv = self.resume(inv.id, tool=tool)  # nothing was executed when a gate refused, so this is safe
+        if inv.state not in (S.ANALYSING, S.AWAITING_APPROVAL, S.DIAGNOSING, S.REPRODUCING):
+            raise SafetyError(f"Cannot reproduce while the investigation is {inv.state.value}.", code="invalid_state")
+        try:
+            require_execution_permission(self.ctx.settings)
+            if plan.requires_approval:
+                if not approval_id:
+                    return self._await_approval(inv, plan, tool)
+                approval = self.repo.get_approval(approval_id)
+                if approval.status is ApprovalStatus.PENDING:
+                    return self._await_approval(inv, plan, tool)
+                self.execution._check_approval(approval_id, plan.plan_id, plan.content_hash)
+        except NotFound as exc:
+            raise SafetyError(f"Approval {approval_id} does not exist.", code="not_found") from exc
+        except SafetyError as exc:
+            self._refuse_reproduction(inv, plan, exc, tool)
+            raise
+        if inv.state is not S.REPRODUCING:
+            inv = self.transition(inv.id, S.REPRODUCING, tool=tool, outcome="reproduction starting")
+        self.add_record(
+            inv.id,
+            RecordKind.REPRODUCTION,
+            {"stage": "started", "plan_id": plan.plan_id, "test_case_id": plan.test_case_id},
+            input_hash={"started": plan.plan_id},
+        )
+        try:
+            self.execution.start_run(plan.plan_id, approval_id=approval_id)
+        except SafetyError as exc:
+            self._refuse_reproduction(self.get(inv.id), plan, exc, tool)
+            raise
+        except Exception as exc:
+            self.transition(
+                inv.id,
+                S.FAILED,
+                tool=tool,
+                error_code="reproduction_failed",
+                message=f"{type(exc).__name__}: {exc}"[:500],
+            )
+            raise
+        return self._finalise_reproduction(self.get(inv.id), plan, tool)
+
+    def _await_approval(self, inv: Investigation, plan: ReproductionPlan, tool: str) -> dict[str, Any]:
+        if inv.state in (S.ANALYSING, S.DIAGNOSING):
+            inv = self.transition(inv.id, S.AWAITING_APPROVAL, tool=tool, outcome="approval required")
+        return {"investigation": inv, "awaiting_approval": True, "approval_id": plan.approval_id, "plan": plan}
+
+    def _refuse_reproduction(self, inv: Investigation, plan: ReproductionPlan, exc: SafetyError, tool: str) -> None:
+        """A gate refused before anything executed: outcome ``blocked``, investigation blocked (resumable)."""
+        self.add_record(
+            inv.id,
+            RecordKind.REPRODUCTION,
+            {
+                "stage": "finished",
+                "plan_id": plan.plan_id,
+                "outcome": ReproductionOutcome.BLOCKED.value,
+                "error_code": exc.code,
+                "reason": str(exc)[:500],
+                "run_id": None,
+            },
+            input_hash={"refused": plan.plan_id, "code": exc.code, "at": inv.version},
+        )
+        if inv.state not in (S.BLOCKED, S.FAILED, S.COMPLETED, S.INCONCLUSIVE):
+            self.transition(inv.id, S.BLOCKED, tool=tool, error_code=exc.code, message=str(exc)[:500])
+
+    def _find_run(self, plan: ReproductionPlan) -> Any:
+        runs = [r for r in self.repo.list_runs(plan.app_id, limit=200) if r.plan_id == plan.plan_id]
+        return max(runs, key=lambda r: r.created_at) if runs else None
+
+    def _finalise_reproduction(self, inv: Investigation, plan: ReproductionPlan, tool: str) -> dict[str, Any]:
+        run = self._find_run(plan)
+        if run is None:
+            return self._finish_reproduction(
+                inv,
+                plan,
+                None,
+                {
+                    "outcome": "inconclusive",
+                    "reason": "the run was interrupted before it was created; it is not retried automatically",
+                },
+                tool,
+            )
+        direct = run.summary.get("engine_mode") == "direct"
+        if not direct and run.state.value != "executed":
+            return {"investigation": inv, "awaiting_host": True, "run_id": run.id, "plan": plan}
+        case = self.repo.get_test_case(plan.test_case_id)
+        results = [r for r in self.repo.list_step_results(run.id) if r.test_case_id == plan.test_case_id]
+        evaluation = evaluate_outcome(plan, results, [s.id for s in case.steps], run.state.value)
+        return self._finish_reproduction(inv, plan, run, evaluation, tool)
+
+    def _finish_reproduction(
+        self, inv: Investigation, plan: ReproductionPlan, run: Any, evaluation: dict[str, Any], tool: str
+    ) -> dict[str, Any]:
+        artifacts = self.repo.list_artifacts(run_id=run.id, test_case_id=plan.test_case_id) if run else []
+        if artifacts:  # protects the reproduction's evidence from cleanup exactly like the defect's own
+            self.repo.link_defect_artifacts(inv.defect_id, [a.id for a in artifacts])
+        completeness = (
+            case_completeness(self.ctx.settings, self.repo, self.ctx.artifacts, run.id, plan.test_case_id)
+            if run
+            else {}
+        )
+        payload = {
+            "stage": "finished",
+            "plan_id": plan.plan_id,
+            "run_id": run.id if run else None,
+            "test_case_id": plan.test_case_id,
+            "engine": plan.engine,
+            "engine_mode": run.summary.get("engine_mode") if run else None,
+            "original": {
+                "run_id": plan.source_run_id,
+                "test_case_id": plan.source_test_case_id,
+                "failing_step_id": plan.source_failing_step_id,
+                "error": plan.source_failing_error,
+            },
+            "evidence": {
+                "artifact_ids": [a.id for a in artifacts],
+                "kinds": sorted({a.kind.value for a in artifacts}),
+                "complete": completeness.get("complete"),
+                "incomplete_kinds": completeness.get("incomplete_kinds", []),
+            },
+            **evaluation,
+        }
+        rec, created = self.add_record(
+            inv.id, RecordKind.REPRODUCTION, payload, input_hash={"finished": plan.plan_id, "run": payload["run_id"]}
+        )
+        inv = self.update_summary(inv.id, reproduction={"outcome": payload["outcome"], "run_id": payload["run_id"]})
+        if payload["outcome"] == ReproductionOutcome.BLOCKED.value:
+            inv = self.transition(
+                inv.id, S.BLOCKED, tool=tool, error_code="reproduction_blocked", message=payload["reason"][:500]
+            )
+        elif inv.state is not S.DIAGNOSING:
+            inv = self.transition(inv.id, S.DIAGNOSING, tool=tool, outcome=f"reproduction {payload['outcome']}")
+        return {"investigation": inv, "record": rec, "finished": True, "created": created}

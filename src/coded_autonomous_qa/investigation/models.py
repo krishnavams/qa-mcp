@@ -137,3 +137,51 @@ class MissingEvidence(Strict):
     reason: str = ""
     impact: str
     affects_conclusions: bool
+
+
+class StepAssessment(Strict):
+    """Whether replaying one step could change business state. ``unknown`` is treated as state-changing."""
+
+    index: int
+    step_id: str
+    action: str
+    description: str
+    classification: str = Field(pattern="^(read_only|state_changing|unknown)$")
+    reason: str
+
+
+class ReproductionPlan(Strict):
+    investigation_id: str
+    defect_id: str
+    source_run_id: str
+    source_test_case_id: str
+    source_failing_step_id: str | None = None
+    source_failing_error: str | None = None
+    app_id: str
+    environment: str
+    engine: str
+    base_url: str
+    preconditions: list[str] = Field(default_factory=list)
+    environment_requirements: list[str] = Field(default_factory=list)
+    test_data_requirements: dict[str, Any] = Field(default_factory=dict)
+    actions: list[dict[str, Any]] = Field(default_factory=list)
+    expected_result: str = ""
+    failure_indicators: list[str] = Field(default_factory=list)
+    evidence_to_collect: list[str] = Field(default_factory=list)
+    assessments: list[StepAssessment] = Field(default_factory=list)
+    requires_approval: bool = False
+    approval_reason: str = ""
+    blockers: list[str] = Field(default_factory=list)
+    plan_id: str | None = Field(default=None, description="The TestPlan the reproduction executes (own run id).")
+    test_case_id: str | None = None
+    content_hash: str | None = None
+    approval_id: str | None = None
+    failing_index: int | None = Field(default=None, description="Position of the original failing step in the plan.")
+
+
+class ReproductionOutcome(StrEnum):
+    REPRODUCED = "reproduced"
+    NOT_REPRODUCED = "not_reproduced"
+    INCONCLUSIVE = "inconclusive"
+    BLOCKED = "blocked"
+    SETUP_FAILED = "setup_failed"

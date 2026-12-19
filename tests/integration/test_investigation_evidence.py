@@ -115,3 +115,122 @@ async def test_investigation_tools_over_mcp(tmp_path, workspace):
         assert bad.is_error  # schema bound
     audited = [a for a in svc.repo.list_audit(50) if a["tool"].endswith("investigation")]
     assert audited
+
+
+# ----------------------------------------------------------------------------- stage 4: reproduction
+@needs_browser
+def test_real_reproduction_is_a_separate_execution_with_its_own_evidence(tmp_path, workspace, site):
+    svc = make_services(tmp_path, workspace)
+    out = run_cases(svc, site, ("Login is denied", login_steps("pw-1234", DENIED)))
+    defect = svc.bugs.create_defect_report(out["run_id"])["defect"]
+    original = {a.id: a.sha256 for a in svc.repo.list_artifacts(run_id=out["run_id"])}
+    inv, _ = svc.investigator.start(defect["id"])
+    plan = svc.investigator.plan_reproduction(inv.id)["record"].payload
+    assert plan["requires_approval"] is False and plan["blockers"] == []
+
+    done = svc.investigator.run_reproduction(inv.id)
+    rec = done["record"].payload
+    assert rec["outcome"] == "reproduced" and rec["same_failure"] is True
+    assert rec["run_id"] not in (None, out["run_id"]) and rec["engine_mode"] == "direct"
+    assert "independently_verified" in rec["verification_levels"]  # the server itself drove the browser
+    assert {"video", "playwright_trace", "har", "console_log", "screenshot"} <= set(rec["evidence"]["kinds"])
+    assert rec["evidence"]["complete"] is True
+    assert done["investigation"].state.value == "diagnosing"
+
+    repro_arts = svc.repo.list_artifacts(run_id=rec["run_id"])
+    assert repro_arts and all(a.run_id == rec["run_id"] for a in repro_arts)
+    linked = {a.id for a in svc.repo.list_defect_artifacts(defect["id"])}
+    assert {a.id for a in repro_arts} <= linked  # protected like the defect's own evidence
+    assert svc.evidence.cleanup(dry_run=False)["removed"] == []
+    assert {a.id: a.sha256 for a in svc.repo.list_artifacts(run_id=out["run_id"])} == original  # history intact
+    after = svc.repo.get_defect(defect["id"])
+    assert len(after.occurrences) == 1 and after.run_ids == [out["run_id"]]
+    runs = [r for r in svc.repo.list_runs(limit=50) if r.plan_id == plan["plan_id"]]
+    assert len(runs) == 1  # never retried
+
+
+@needs_browser
+def test_real_state_changing_reproduction_needs_the_approval_before_any_browser_starts(tmp_path, workspace, site):
+    from coded_autonomous_qa.knowledge.models import StepAction as A
+    from tests.integration.evidence_support import step
+
+    svc = make_services(tmp_path, workspace)
+    steps = [step(A.FILL, "Username", "qa@bank.test"), step(A.CLICK, "Submit")]  # no such control: fails the same way
+    out = run_cases(svc, site, ("Submit fails", steps))
+    defect = svc.bugs.create_defect_report(out["run_id"])["defect"]
+    inv, _ = svc.investigator.start(defect["id"])
+    plan = svc.investigator.plan_reproduction(inv.id)["record"].payload
+    assert plan["requires_approval"] and plan["assessments"][-1]["classification"] == "state_changing"
+    waiting = svc.investigator.run_reproduction(inv.id)
+    assert waiting["awaiting_approval"] and not [
+        r for r in svc.repo.list_runs(limit=50) if r.plan_id == plan["plan_id"]
+    ]
+    svc.execution.decide_approval(plan["approval_id"], True, "tester")
+    done = svc.investigator.run_reproduction(inv.id, plan["approval_id"])
+    assert done["record"].payload["outcome"] in ("reproduced", "inconclusive")
+    assert done["record"].payload["run_id"] != out["run_id"]
+
+
+async def test_reproduction_tools_over_mcp(tmp_path, workspace):
+    from coded_autonomous_qa.config import PermissionMode
+    from tests.unit.investigation_support import failed_defect, host_report, risky_steps_for_tests
+
+    settings = make_settings(tmp_path, workspace)
+    mcp, svc = create_server(settings, SQLiteKnowledgeRepository(settings.db_path))
+    defect = failed_defect(svc, risky_steps_for_tests())
+    async with Client(mcp) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        assert tools["plan_bug_reproduction"].annotations.read_only_hint is False
+        assert tools["run_bug_reproduction"].annotations.destructive_hint is True
+        started = data(await c.call_tool("start_bug_investigation", {"defect_id": defect["id"]}))
+        inv_id = started["investigation_id"]
+        planned = data(await c.call_tool("plan_bug_reproduction", {"investigation_id": inv_id}))
+        assert planned["execution_state"] == "requires_approval" and planned["approval_id"]
+        assert planned["reproduction_plan"]["requires_approval"] is True
+        assert "qa@bank.test" not in str(planned)  # literal inputs are never echoed
+
+        gated = data(await c.call_tool("run_bug_reproduction", {"investigation_id": inv_id}))
+        assert gated["execution_state"] == "requires_approval" and gated["approval_id"] == planned["approval_id"]
+        assert "approve" in gated["message"]
+        pending = data(await c.call_tool("list_pending_approvals", {}))
+        assert any(a["id"] == planned["approval_id"] for a in pending["approvals"])
+
+        svc.execution.decide_approval(planned["approval_id"], True, "tester")  # the human, out of band
+        running = data(
+            await c.call_tool(
+                "run_bug_reproduction", {"investigation_id": inv_id, "approval_id": planned["approval_id"]}
+            )
+        )
+        assert (
+            running["execution_state"] == "awaiting_host_execution" and running["investigation_state"] == "reproducing"
+        )
+
+        host_report(svc, planned["reproduction_plan"]["plan_id"], _errors(planned))
+        finished = data(
+            await c.call_tool(
+                "run_bug_reproduction", {"investigation_id": inv_id, "approval_id": planned["approval_id"]}
+            )
+        )
+        assert finished["reproduction"]["outcome"] == "reproduced" and finished["investigation_state"] == "diagnosing"
+
+        other = failed_defect(svc, risky_steps_for_tests())
+        started2 = data(await c.call_tool("start_bug_investigation", {"defect_id": other["id"]}))
+        data(await c.call_tool("plan_bug_reproduction", {"investigation_id": started2["investigation_id"]}))
+        svc.settings.permission_mode = PermissionMode.DISCOVERY
+        blocked = data(await c.call_tool("run_bug_reproduction", {"investigation_id": started2["investigation_id"]}))
+        assert blocked["execution_state"] == "blocked" and blocked["error_code"] == "discovery_only"
+        assert (
+            data(await c.call_tool("run_bug_reproduction", {"investigation_id": "inv_nope"}))["error_code"]
+            == "not_found"
+        )
+        none = data(await c.call_tool("run_bug_reproduction", {"investigation_id": inv_id}))
+        assert none["execution_state"] != "failed"  # finished result is returned idempotently, even in discovery
+    assert [a for a in svc.repo.list_audit(100) if a["tool"] == "run_bug_reproduction"]
+
+
+def _errors(planned: dict) -> list:
+    from coded_autonomous_qa.knowledge.models import StepStatus
+    from tests.unit.investigation_support import ERROR
+
+    n = len(planned["reproduction_plan"]["actions"])
+    return [*([(StepStatus.PASSED, None)] * (n - 1)), (StepStatus.FAILED, ERROR)]

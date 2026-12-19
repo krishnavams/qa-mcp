@@ -29,7 +29,7 @@ from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.explorer import ExplorerEngine
 from coded_autonomous_qa.engines.nl_testing import NaturalLanguageTestingEngine
 from coded_autonomous_qa.engines.regression import RegressionEngine
-from coded_autonomous_qa.investigation.models import RecordKind
+from coded_autonomous_qa.investigation.models import RecordKind, ReproductionPlan
 from coded_autonomous_qa.investigation.orchestrator import InvestigationEngine
 from coded_autonomous_qa.knowledge import KnowledgeRepository, NotFound, SQLiteKnowledgeRepository
 from coded_autonomous_qa.knowledge.models import (
@@ -104,7 +104,7 @@ class Services:
         self.rules = BusinessRuleEngine(self.ctx, self.execution)
         self.bugs = BugHunterEngine(self.ctx, self.execution)
         self.evidence = EvidenceEngine(self.ctx, self.bugs)
-        self.investigator = InvestigationEngine(self.ctx)
+        self.investigator = InvestigationEngine(self.ctx, self.execution)
         self.nl = NaturalLanguageTestingEngine(self.ctx, self.execution)
         self.regression = RegressionEngine(self.ctx, self.execution)
 
@@ -668,6 +668,66 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             f"{len(out['entries'])} of {out['total']} timeline entries.",
             investigation_id=investigation_id,
             **{k: v for k, v in out.items() if k != "investigation"},
+        )
+
+    @tool("discovery", RECORDING)
+    def plan_bug_reproduction(investigation_id: str, new_attempt: bool = False) -> dict[str, Any]:
+        """Plan a safe reproduction of the defect (nothing runs): preconditions, environment and test-data
+        requirements, ordered actions, expected result, failure indicators, evidence to collect, and a per-step
+        assessment of whether it could change business state. Anything not demonstrably read-only requires a
+        person's approval (`coded-qa approve <id>`); there is no tool that approves."""
+        out = svc.investigator.plan_reproduction(investigation_id, new_attempt=new_attempt)
+        inv, rec = out["investigation"], out["record"]
+        plan = ReproductionPlan.model_validate(rec.payload)
+        if plan.blockers:
+            state, note = ExecutionState.BLOCKED, "The reproduction is blocked: " + "; ".join(plan.blockers)
+        elif plan.requires_approval:
+            state = ExecutionState.REQUIRES_APPROVAL
+            note = (
+                f"Planned. {sum(a.classification != 'read_only' for a in plan.assessments)} step(s) may change "
+                f"state; a person must run `coded-qa approve {plan.approval_id}` before run_bug_reproduction."
+            )
+        else:
+            state, note = ExecutionState.PLANNED, "Planned. Every step is read-only; no approval is needed."
+        return result(
+            state,
+            note,
+            **_investigation_view(inv),
+            plan_record_id=rec.id,
+            reproduction_plan=rec.payload,
+            approval_id=plan.approval_id,
+        )
+
+    @tool("execution", EXECUTION)
+    def run_bug_reproduction(investigation_id: str, approval_id: str | None = None) -> dict[str, Any]:
+        """Execute the planned reproduction (execution mode, test environments only) as a separate run with a
+        fresh browser context and its own evidence package. Steps that are not demonstrably read-only need
+        `approval_id`. Outcome: reproduced | not_reproduced | inconclusive | blocked | setup_failed. Never retried
+        automatically; calling again resumes or returns the recorded result."""
+        out = svc.investigator.run_reproduction(investigation_id, approval_id)
+        inv = out["investigation"]
+        if out.get("awaiting_approval"):
+            return result(
+                ExecutionState.REQUIRES_APPROVAL,
+                f"Nothing was executed. A person must approve locally: `coded-qa approve {out['approval_id']}`, then "
+                "call run_bug_reproduction again with approval_id.",
+                **_investigation_view(inv),
+                approval_id=out["approval_id"],
+            )
+        if out.get("awaiting_host"):
+            return result(
+                ExecutionState.AWAITING_HOST_EXECUTION,
+                f"Reproduction run {out['run_id']} awaits the host's step reports (record_step_result); call "
+                "run_bug_reproduction again once every step is reported.",
+                **_investigation_view(inv),
+                reproduction_run_id=out["run_id"],
+            )
+        rec = out["record"]
+        return result(
+            ExecutionState.EXECUTED if rec.payload["outcome"] != "blocked" else ExecutionState.BLOCKED,
+            f"Reproduction outcome: {rec.payload['outcome']}. {rec.payload.get('reason', '')}",
+            **_investigation_view(inv),
+            reproduction=rec.payload,
         )
 
     @tool("discovery", READ_ONLY)
