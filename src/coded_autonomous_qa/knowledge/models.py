@@ -409,6 +409,9 @@ class AssertionKind(StrEnum):
     URL_CONTAINS = "url_contains"
     TITLE_CONTAINS = "title_contains"
     NO_CONSOLE_ERRORS = "no_console_errors"
+    # A whole-form outcome: accepted = no field or page error AND positive evidence (left the form, success text).
+    FORM_ACCEPTED = "form_accepted"
+    FORM_REJECTED = "form_rejected"
 
 
 class Assertion(Strict):
@@ -454,6 +457,10 @@ class TestCase(Strict):
         default_factory=dict, description="rule_id -> id of the assertion step that decides that rule."
     )
     tags: list[str] = Field(default_factory=list)
+    context: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Engine metadata, e.g. the screen, variant and filled fields of a submission case.",
+    )
 
 
 class TestPlan(Strict):

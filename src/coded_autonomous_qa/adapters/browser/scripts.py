@@ -120,4 +120,28 @@ FIELD_STATE_JS = (
 """
 )
 
+# The outcome of a form submission as the user sees it: every visible field's rejection signals, page-level
+# alerts and banners, headings and URL. Judged in Python (BrowserAdapter._evaluate_submission).
+SUBMISSION_STATE_JS = (
+    r"""
+(() => {"""
+    + _HELPERS
+    + r"""
+  const fields = [];
+  for (const el of document.querySelectorAll(FIELD_SEL)) {
+    if (!vis(el) && el.type !== 'radio' && el.type !== 'checkbox') continue;
+    const errors = fieldErrors(el);
+    const label = (el.labels && el.labels.length) ? txt(el.labels[0]).replace(/\s*\*\s*$/, '') : (el.getAttribute('aria-label') || null);
+    fields.push({ name: el.name || el.id || label || '', label, invalid: el.validity ? !el.validity.valid : false,
+      validation_message: el.validationMessage || '', aria_invalid: el.getAttribute('aria-invalid') === 'true', errors });
+  }
+  const alerts = Array.from(document.querySelectorAll('[role=alert], [role=status], [aria-live], .alert, .toast, .notification, .banner, .message, .error-summary'))
+    .filter(e => vis(e) && !e.querySelector(FIELD_SEL)).map(txt).filter(Boolean);
+  return { url: location.href, title: document.title, fields, alerts: Array.from(new Set(alerts)).slice(0, 20),
+    headings: Array.from(document.querySelectorAll('h1,h2,h3')).filter(vis).map(txt).filter(Boolean).slice(0, 10),
+    text: txt(document.body).slice(0, 4000) };
+})()
+"""
+)
+
 BODY_TEXT_JS = "(() => (document.body ? document.body.innerText : '') )()"

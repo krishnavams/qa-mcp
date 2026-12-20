@@ -435,6 +435,8 @@ class BrowserAdapter(abc.ABC):
                 "observed": "; ".join(self._console[:5]) or "no console errors",
                 "details": {"console_errors": list(self._console)},
             }
+        if kind in (AssertionKind.FORM_ACCEPTED, AssertionKind.FORM_REJECTED):
+            return self._evaluate_submission(assertion)
         if assertion.target is None:
             raise AdapterError(f"Assertion '{kind.value}' needs a target element.")
         if kind in (AssertionKind.INPUT_REJECTED, AssertionKind.INPUT_ACCEPTED):
@@ -530,6 +532,57 @@ class BrowserAdapter(abc.ABC):
         passed = rejected if kind is AssertionKind.INPUT_REJECTED else not rejected
         return {"passed": passed, "observed": observed, "details": state}
 
+    #: How long a submission assertion waits for the outcome (navigation, server response) to show, in ms.
+    submission_settle_ms = 3000
+
+    def _submission_state(self) -> dict[str, Any]:
+        from coded_autonomous_qa.adapters.browser.scripts import SUBMISSION_STATE_JS
+
+        return self._eval_page(SUBMISSION_STATE_JS) or {}
+
+    @staticmethod
+    def _judge_submission(state: dict[str, Any], form_url: str | None) -> dict[str, Any]:
+        field_errors = []
+        for f in state.get("fields", []):
+            why = list(f.get("errors") or [])
+            if f.get("aria_invalid"):
+                why.append("aria-invalid=true")
+            if f.get("invalid"):
+                why.append(f"browser constraint: {f.get('validation_message') or 'invalid'}")
+            if why:
+                field_errors.append({"field": f.get("name"), "label": f.get("label"), "messages": why})
+        errors_in_page = [a for a in state.get("alerts", []) if _ERROR_WORDS.search(a)]
+        success = [a for a in state.get("alerts", []) if _SUCCESS_WORDS.search(a) and not _ERROR_WORDS.search(a)]
+        success += [h for h in state.get("headings", []) if _SUCCESS_STRICT.search(h)]
+        if not success and (m := _SUCCESS_STRICT.search(state.get("text", ""))):
+            success = [m.group(0)]
+        left = bool(form_url) and _page_key(state.get("url", "")) != _page_key(form_url or "")
+        return {
+            "url": state.get("url"),
+            "left_form": left,
+            "success_text": success[:5],
+            "field_errors": field_errors[:30],
+            "page_errors": errors_in_page[:10],
+        }
+
+    def _evaluate_submission(self, assertion: Assertion) -> dict[str, Any]:
+        """Was the submitted form accepted? Waits for an outcome (rejection, navigation or success text).
+
+        *Accepted* needs no field error, no error banner, and positive evidence: the page left the form's URL or
+        shows success text. A submit that changes nothing visible is not accepted (nothing proves it worked)."""
+        deadline = time.monotonic() + min(max(self.timeout_ms, 1000), self.submission_settle_ms) / 1000
+        while True:
+            judged = self._judge_submission(self._submission_state(), assertion.value)
+            decided = judged["field_errors"] or judged["page_errors"] or judged["left_form"] or judged["success_text"]
+            if decided or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
+        rejected = bool(judged["field_errors"] or judged["page_errors"])
+        accepted = not rejected and bool(judged["left_form"] or judged["success_text"])
+        judged["verdict"] = "accepted" if accepted else "rejected" if rejected else "no visible outcome"
+        passed = accepted if assertion.kind is AssertionKind.FORM_ACCEPTED else rejected
+        return {"passed": passed, "observed": judged, "details": {}}
+
     def _assert(self, assertion: Assertion, resolve_value: Callable[[str], str]) -> StepOutcome:
         try:
             res = self.evaluate(assertion, resolve_value)
@@ -551,3 +604,29 @@ class BrowserAdapter(abc.ABC):
 
 
 _BODY = "(() => (document.body ? document.body.innerText : ''))()"
+_ERROR_WORDS = re.compile(
+    r"\b(errors?|invalid|required|failed|failures?|correct the|fix the|already|must|cannot|can't|unable|"
+    r"incorrect|denied|rejected|"
+    r"not (valid|allowed|available|permitted|match)|do(es)? not match|problem|try again)\b",
+    re.I,
+)
+# Alerts/toasts/status regions appear because of the submit, so ordinary success words count there. Headings and
+# body text exist before the submit too ("Complete your profile"), so only unmistakable phrases count there.
+_SUCCESS_WORDS = re.compile(
+    r"\b(thank you|thanks|success(fully)?|received|submitted|saved|created|registered|confirmed|"
+    r"has been (sent|added|updated|placed))\b",
+    re.I,
+)
+_SUCCESS_STRICT = re.compile(
+    r"\b(thank you|successfully|has been (received|submitted|saved|created|sent|registered|updated|placed)|"
+    r"(request|application|order|form|registration) (received|submitted|complete))\b",
+    re.I,
+)
+
+
+def _page_key(url: str) -> str:
+    """Scheme, host and path: a query or fragment change is not leaving the page."""
+    from urllib.parse import urlsplit
+
+    p = urlsplit(url or "")
+    return f"{p.scheme}://{p.netloc}{p.path.rstrip('/')}"

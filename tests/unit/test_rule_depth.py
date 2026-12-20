@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from coded_autonomous_qa.engines.bug_hunter import ERROR_TEXT, GENERATED_PASSWORD
+from coded_autonomous_qa.engines.bug_hunter import ERROR_TEXT
 from coded_autonomous_qa.engines.business_rules import BusinessRuleEngine, classify_message
-from coded_autonomous_qa.engines.forms import find_submit, message_limits, pattern_from_example, value_step
+from coded_autonomous_qa.engines.forms import (
+    GENERATED_PASSWORD,
+    find_submit,
+    message_limits,
+    pattern_from_example,
+    value_step,
+)
 from coded_autonomous_qa.knowledge.models import (
     AssertionKind,
     BusinessRule,
@@ -63,6 +69,11 @@ def setup(svc, obs=None):
     svc.rules.discover_business_rules(app)
     screen = svc.repo.list_screens(app)[0]
     return app, screen
+
+
+def step_for(tc, target: str):
+    """The step that sets ``target`` (by label or field name); probes pre-fill the other fields first."""
+    return next(s for s in tc.steps if s.target == target or (s.element is not None and s.element.field_name == target))
 
 
 def rules_by(svc, app, rule_type: RuleType, field: str) -> list[BusinessRule]:
@@ -144,19 +155,19 @@ class TestRuleSemanticProbes:
     def test_length_rule_is_probed_with_a_length_value_not_an_empty_one(self, services):
         app, _ = setup(services)
         tc = self.probe(services, app, RuleType.LENGTH, "full_name")
-        fill = tc.steps[0]
+        fill = step_for(tc, "full_name")
         assert fill.action is StepAction.FILL and fill.value == "A" * 61
         assert tc.steps[-1].assertion.kind is AssertionKind.INPUT_REJECTED
 
     def test_format_rule_is_probed_with_a_format_value(self, services):
         app, _ = setup(services)
         (rule,) = [r for r in rules_by(services, app, RuleType.FORMAT, "email") if r.condition.get("type")]
-        assert services.rules._probe_case(rule).steps[0].value == "not-an-email"
+        assert step_for(services.rules._probe_case(rule), "email").value == "not-an-email"
 
     def test_marker_only_mandatory_rule_gets_an_empty_probe(self, services):
         app, _ = setup(services)
         tc = self.probe(services, app, RuleType.MANDATORY, "loan_amount")
-        assert tc.steps[0].value == "" and tc.steps[1].target == "Submit application"
+        assert step_for(tc, "loan_amount").value == "" and tc.steps[-2].target == "Submit application"
 
     def test_submit_is_a_button_never_a_link(self, services):
         assert find_submit(application_observation()).label == "Submit application"
@@ -165,12 +176,13 @@ class TestRuleSemanticProbes:
 
     def test_range_from_hint_is_probed_below_the_minimum(self, services):
         app, _ = setup(services)
-        assert self.probe(services, app, RuleType.RANGE, "loan_amount").steps[0].value == "9999"
+        assert step_for(self.probe(services, app, RuleType.RANGE, "loan_amount"), "loan_amount").value == "9999"
 
     def test_unchecked_mandatory_checkbox_probe(self, services):
         app, _ = setup(services)
         tc = self.probe(services, app, RuleType.MANDATORY, "terms")
-        assert [s.action for s in tc.steps] == [StepAction.CLICK, StepAction.ASSERT]
+        assert [s.action for s in tc.steps[-2:]] == [StepAction.CLICK, StepAction.ASSERT]
+        assert not any(s.target == "I accept the terms" for s in tc.steps[:-2])  # left unchecked
         assert tc.steps[-1].assertion.value is None
 
     def test_type_rules_the_browser_enforces_get_no_probe(self, services):
@@ -186,7 +198,7 @@ class TestRuleSemanticProbes:
             if r.rule_type is RuleType.INPUT_COMBINATION and r.condition["relation"] == "after"
         ]
         tc = services.rules._probe_case(rule)
-        assert [s.value for s in tc.steps[:2]] == ["2025-06-15", "2025-06-10"]
+        assert [step_for(tc, n).value for n in ("start_date", "end_date")] == ["2025-06-15", "2025-06-10"]
         assert tc.steps[-1].assertion.target.field_name == "end_date"
 
     def test_conditional_mandatory_is_probed_by_submitting(self, services):
@@ -197,7 +209,9 @@ class TestRuleSemanticProbes:
         cond = [r for r in out["rules"] if r["type"] == "conditional_validation"]
         assert cond and "mandatory when 'employment' = 'Self-employed'" in cond[0]["statement"]
         tc = services.rules._probe_case(services.repo.get_rule(cond[0]["id"]))
-        assert tc.steps[0].action is StepAction.CHECK and tc.steps[0].target == "Self-employed"
+        choice = step_for(tc, "Self-employed")
+        assert choice.action is StepAction.CHECK
+        assert not any(s.target == "Business name" for s in tc.steps if s.action is StepAction.FILL)
         assert tc.steps[-1].assertion.kind is AssertionKind.INPUT_REJECTED
 
     def test_rule_probe_helper_refuses_unrelated_probes(self):

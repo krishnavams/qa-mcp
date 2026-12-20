@@ -41,6 +41,7 @@ ENGINES = [
         [
             "generate_exploratory_scenarios",
             "generate_negative_scenarios",
+            "generate_valid_submission_tests",
             "detect_ui_anomalies",
             "analyze_test_failures",
             "create_defect_report",

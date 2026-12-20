@@ -15,7 +15,15 @@ from typing import Any
 from coded_autonomous_qa.engines.business_rules import classify_message
 from coded_autonomous_qa.engines.context import EngineContext, result
 from coded_autonomous_qa.engines.execution import ExecutionEngine
-from coded_autonomous_qa.engines.forms import click_step, field_target, find_submit, value_step
+from coded_autonomous_qa.engines.forms import (
+    build_form_values,
+    click_step,
+    field_specs,
+    field_target,
+    find_submit,
+    truncated_by_browser,
+    value_step,
+)
 from coded_autonomous_qa.engines.values import probes_for, valid_value
 from coded_autonomous_qa.evidence.completeness import case_completeness
 from coded_autonomous_qa.evidence.formats import EvidenceError
@@ -42,6 +50,7 @@ from coded_autonomous_qa.knowledge.models import (
     StepStatus,
     TestCase,
     TestStep,
+    new_id,
 )
 from coded_autonomous_qa.safety.guards import SafetyError, data_path
 from coded_autonomous_qa.safety.masking import mask_text
@@ -55,8 +64,6 @@ ERROR_TEXT = re.compile(
     r"something went wrong|unexpected error|syntaxerror|typeerror|referenceerror)",
     re.I,
 )
-# A made-up password for forms that create one (registration, applications). Never used on a login form.
-GENERATED_PASSWORD = "QaGen#2025-pass"
 I18N_KEY = re.compile(r"^[a-z0-9_]+(\.[a-z0-9_]+){2,}$", re.I)
 
 FAILURE_CLASSES = [
@@ -259,17 +266,12 @@ class BugHunterEngine:
         fields = [f for f in obs.fields if f.visible and f.enabled]
         if not fields:
             return result(ExecutionState.ANALYZED, "No editable fields observed on this screen.", scenarios=[])
-        specs = self._field_specs(app_id, screen.id, fields)
+        rules = self.ctx.repo.list_rules(app_id)
+        specs = field_specs(rules, screen.id, fields)
+        # every other field holds a valid value (rule-aware, cross-field consistent, generated password unless this
+        # is a login form), so each case changes exactly one variable
         baseline = {f.name: valid_value(specs[f.name]) for f in fields}
-        # On a login form the password is a credential and must come from the secret store. On a registration or
-        # application form it is new data the test makes up: a secret reference there only blocks every case.
-        passwords = [f for f in fields if f.type == "password"]
-        login_like = bool(submit and re.search(r"sign ?in|log ?in|login", submit.label, re.I)) or (
-            len(passwords) == 1 and len([f for f in fields if f.type not in ("checkbox", "radio")]) <= 2
-        )
-        if not login_like:
-            for f in passwords:
-                baseline[f.name] = GENERATED_PASSWORD
+        baseline.update({f.name: v for f, v in build_form_values(rules, screen, token=new_id("t")[-6:])})
         cases: list[TestCase] = []
         for f in fields:
             if f.type == "radio":
@@ -289,7 +291,7 @@ class BugHunterEngine:
                     st = value_step(g, value)
                     if st is not None:
                         steps.append(st)
-                if submit:
+                if submit and not truncated_by_browser(f, p.value):  # the browser decides a cut value at once
                     steps.append(click_step(submit))
                 expectation = (
                     "The value is accepted without a validation error for this field."
@@ -343,23 +345,6 @@ class BugHunterEngine:
             requires_approval=plan.destructive,
             scenarios=summary,
         )
-
-    def _field_specs(self, app_id: str, screen_id: str, fields: list) -> dict[str, dict[str, Any]]:
-        """Each field's constraints: its attributes plus what discovered rules add (a mandatory marker, limits read
-        from a hint or a message, a pattern guessed from an example). Refuted rules add nothing."""
-        specs = {f.name: f.model_dump() for f in fields}
-        for r in self.ctx.repo.list_rules(app_id):
-            if r.screen_id != screen_id or not r.fields or r.status is RuleStatus.REFUTED or r.fields[0] not in specs:
-                continue
-            spec, cond = specs[r.fields[0]], r.condition or {}
-            if r.rule_type is RuleType.MANDATORY and r.status in (RuleStatus.OBSERVED, RuleStatus.VERIFIED):
-                spec["required"] = True
-            for k in ("min_length", "max_length", "min", "max"):
-                if r.rule_type in (RuleType.LENGTH, RuleType.RANGE) and spec.get(k) is None and cond.get(k) is not None:
-                    spec[k] = cond[k]
-            if r.rule_type is RuleType.FORMAT and not spec.get("pattern") and cond.get("pattern_guess"):
-                spec["pattern"] = cond["pattern_guess"]
-        return specs
 
     # ------------------------------------------------------------------
     # anomaly detection

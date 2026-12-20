@@ -19,11 +19,15 @@ from urllib.parse import urlsplit
 from coded_autonomous_qa.engines.context import EngineContext, file_evidence, result
 from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.forms import (
+    build_form_values,
     click_step,
     field_target,
     find_submit,
+    form_steps,
+    is_login_like,
     message_limits,
     pattern_from_example,
+    truncated_by_browser,
     value_step,
 )
 from coded_autonomous_qa.engines.values import Probe, probes_for, valid_value
@@ -43,6 +47,7 @@ from coded_autonomous_qa.knowledge.models import (
     StepAction,
     TestCase,
     TestStep,
+    new_id,
 )
 from coded_autonomous_qa.safety.guards import SafetyError, destructive_terms
 from coded_autonomous_qa.safety.masking import mask_text
@@ -825,11 +830,31 @@ class BusinessRuleEngine:
         return None
 
     def _submit_probe(
-        self, rule: BusinessRule, setup: list[TestStep], target: ElementTarget, value: str | None, expected: str
+        self,
+        rule: BusinessRule,
+        setup: list[TestStep],
+        target: ElementTarget,
+        value: str | None,
+        expected: str,
+        probed: set[str] | None = None,
+        choice: dict[str, str] | None = None,
     ) -> tuple[list[TestStep], Assertion, str]:
-        obs = self.ctx.repo.get_screen(rule.screen_id).last_observation  # type: ignore[arg-type]
+        """Submit with the probed field(s) set by ``setup`` and every other field valid.
+
+        Filling the rest makes the probe change one variable: without it, a confirmation field left empty next to
+        an empty password is "accepted" only because the two still match. ``choice`` sets a controlling field first
+        (and fills what it reveals) for conditional rules. Login forms are not pre-filled: their password is a
+        credential the secret store may not hold, and a blocked probe decides nothing."""
+        screen = self.ctx.repo.get_screen(rule.screen_id)  # type: ignore[arg-type]
+        obs = screen.last_observation
         submit = find_submit(obs)
-        steps = [*setup, click_step(submit)] if submit else list(setup)
+        baseline: list[TestStep] = []
+        if not is_login_like(obs):
+            values = build_form_values(
+                self.ctx.repo.list_rules(rule.app_id), screen, token=new_id("t")[-6:], choice=choice
+            )
+            baseline = form_steps(values, skip=probed or set())
+        steps = [*baseline, *setup] + ([click_step(submit)] if submit else [])
         return steps, Assertion(kind=AssertionKind.INPUT_REJECTED, target=target, value=value), expected
 
     def _probe_case(self, rule: BusinessRule) -> TestCase | None:
@@ -858,21 +883,32 @@ class BusinessRuleEngine:
                 if rule.rule_type is not RuleType.MANDATORY:
                     return None
                 steps, assertion, expected = self._submit_probe(
-                    rule, [], target, None, f"Submitting with '{f.label or f.name}' unchecked is rejected for it."
+                    rule,
+                    [],
+                    target,
+                    None,
+                    f"Submitting with '{f.label or f.name}' unchecked is rejected for it.",
+                    probed={f.name},
                 )
             else:
                 bad = self.rule_probe(rule, f)
                 if bad is None:
                     return None
                 fill = value_step(f, bad.value)
-                steps, assertion, expected = self._submit_probe(
-                    rule,
-                    [fill] if fill else [],
-                    target,
-                    bad.value,
-                    f"The input is rejected ({bad.reason}) for '{f.label or f.name}': a browser constraint, "
-                    "aria-invalid, an error shown next to the field, or a value the page changed.",
-                )
+                if truncated_by_browser(f, bad.value) and fill is not None:
+                    steps = [fill]
+                    expected = f"'{f.label or f.name}' keeps at most {f.max_length} characters ({bad.reason})."
+                    assertion = Assertion(kind=AssertionKind.INPUT_REJECTED, target=target, value=bad.value)
+                else:
+                    steps, assertion, expected = self._submit_probe(
+                        rule,
+                        [fill] if fill else [],
+                        target,
+                        bad.value,
+                        f"The input is rejected ({bad.reason}) for '{f.label or f.name}': a browser constraint, "
+                        "aria-invalid, an error shown next to the field, or a value the page changed.",
+                        probed={f.name},
+                    )
         elif rule.rule_type is RuleType.INPUT_COMBINATION and rule.condition.get("relation") and submit:
             a_name, b_name = (rule.condition.get("fields") or rule.fields)[:2]
             a, b = fields.get(a_name), fields.get(b_name)
@@ -896,7 +932,7 @@ class BusinessRuleEngine:
                 return None
             setup = [s for s in (value_step(a, va), value_step(b, vb)) if s]
             steps, assertion, expected = self._submit_probe(
-                rule, setup, field_target(b, b.name), None, f"The pair is rejected: {why}."
+                rule, setup, field_target(b, b.name), None, f"The pair is rejected: {why}.", probed={a.name, b.name}
             )
         elif rule.rule_type in (RuleType.DEPENDENCY, RuleType.CONDITIONAL_VALIDATION) and rule.condition.get("when"):
             ((ctrl, val),) = rule.condition["when"].items()
@@ -925,12 +961,15 @@ class BusinessRuleEngine:
             dep_target = field_target(fields.get(dependent), dependent)
             if then.get("required") is True and submit is not None:
                 # Server-side apps rarely toggle the required attribute: submit with the dependent left empty.
+                screen_obs = self.ctx.repo.get_screen(rule.screen_id).last_observation
                 steps, assertion, expected = self._submit_probe(
                     rule,
-                    [set_ctrl],
+                    [] if not is_login_like(screen_obs) else [set_ctrl],  # the baseline sets the choice itself
                     dep_target,
                     None,
                     f"With '{ctrl}' = '{val}', submitting with '{dependent}' empty is rejected for it.",
+                    probed={dependent},
+                    choice={ctrl: val},
                 )
             else:
                 kind = None
@@ -944,7 +983,7 @@ class BusinessRuleEngine:
                     return None
                 steps.append(set_ctrl)
                 assertion = Assertion(kind=kind, target=dep_target)
-        elif rule.rule_type is RuleType.WORKFLOW_TRANSITION:
+        elif rule.rule_type is RuleType.WORKFLOW_TRANSITION and rule.condition.get("to"):
             dest = self.ctx.repo.get_screen(rule.condition["to"])
             label = re.sub(r"^click '|'$", "", rule.condition.get("action", ""))
             steps.append(TestStep(action=StepAction.CLICK, target=label))

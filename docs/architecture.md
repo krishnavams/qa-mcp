@@ -111,6 +111,28 @@ Most applications validate in JavaScript or on the server, with few HTML attribu
 
 Negative and boundary scenarios use the same constraints, attributes plus discovered rules, and every case ends with a structured assertion, so a direct engine verifies each one itself.
 
+**Probes are isolated.** Before a probe sets its one bad value, it fills every other field with a value that satisfies everything known (`forms.build_form_values`). A rejection then points at the probed field, not at an empty neighbour. When the field's own `maxlength` already cuts a too-long value, the probe is judged right after typing, because a valid form would navigate away on submit and take the evidence with it. Login forms are not pre-filled, so a probe never spends the stored credential.
+
+### Full valid submissions
+
+Negative probes show what a form refuses. `generate_valid_submission_tests` shows what it **accepts**, and it tests the knowledge itself: if the application rejects a form that satisfies every known rule, the rejection reveals a rule nobody had seen. Variants:
+
+| Variant | Fills | Proves |
+|---|---|---|
+| `full` | every visible field | the form is accepted, and where it leads |
+| `minimal` | only fields known to be mandatory (dropped when it equals `full`) | the known mandatory set is sufficient, or reveals a missing one |
+| `choice` | one case per observed dependency choice, plus the fields it reveals | each branch of the form submits |
+| `boundary` | every field at its largest allowed value | limits are accepted at their edge |
+
+Values respect patterns (a small generator, checked with `re.fullmatch`), ranges, lengths, options (placeholders skipped) and cross-field relations (equals, after, not_below). Emails and names are unique per case, so a second submission never collides with the first.
+
+Each case clicks the submit button and ends with a `form_accepted` assertion. The direct engine waits up to 3 s for an outcome. *Accepted* means no field error, no error banner, and positive evidence: the page left the form's URL (a query or fragment change does not count) or shows success text. A submit that changes nothing visible is **not** accepted. When the run finishes, a hook in the execution engine learns from each outcome:
+
+- accepted: a **verified** `workflow_transition` rule (from the screen, to the URL reached);
+- rejected: each message becomes an **observed** rule with the execution as evidence. An error on a field the case left empty becomes a mandatory rule, which merges with any marker-derived rule for that field. "Already exists" becomes `custom {constraint: unique}`.
+
+The next generation uses what was learned: after Phone was found mandatory, the minimal submission includes Phone. Submit buttons whose labels are on the destructive list (such as "Submit application") still need human approval before a run.
+
 ## Results and provenance
 
 Every `StepResult` has `verification` (`independently_verified`, `engine_confirmed`, `host_reported`, `unverified`), `provenance` (reporter, engine, browser session, URL, duration) and, for evaluated assertions, `assertion_result` (assertion, observed value, evaluator). Host reports are accepted only for host-mediated runs; a host `PASSED` on an assertion step must include `actual`, and for text-visible/URL/title assertions `actual` must contain the expected value and for text-absent it must not (`assertion_evidence_required` / `assertion_evidence_mismatch`). A run's `pass_basis` states what its pass rests on.
