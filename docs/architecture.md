@@ -92,6 +92,25 @@ Every probe test case maps each rule to the one assertion step that decides it (
 
 `BusinessRule.verification` keeps the latest provenance (level, run, step, assertion, engine, reporter, observed value, verdict). Validation enforces it: `verified`/`refuted` require `execution` evidence whose `verification` is `independently_verified`; `observed` requires non-AI evidence; AI proposals are stored `inferred` with confidence ≤ 0.6. Re-discovery merges evidence and never downgrades a status.
 
+### Where rules come from, and how each one is probed
+
+Most applications validate in JavaScript or on the server, with few HTML attributes. So discovery reads more than attributes:
+
+| Source | Example | Rule (condition) |
+|---|---|---|
+| HTML attributes | `required`, `maxlength=60`, `min/max`, `pattern`, input type | mandatory / length / range / format |
+| Visible required marker | `Loan amount *` | mandatory |
+| Help text (`aria-describedby`) | "Between 10,000 and 50,00,000", "Format: ABCDE1234F" | range `{min, max}`, format `{example, pattern_guess}` (source `hint`) |
+| Validation messages | "must be at most 60 characters", "Passwords do not match", "already exists" | length `{max_length}`, input_combination, custom `{constraint: unique}` |
+| Field pairs (heuristic, `inferred`) | `password`/`confirm_password`, `start_date`/`end_date`, `min_x`/`max_x` | input_combination `{relation: equals / after / not_below}` |
+| Dependency probes (run directly by Playwright/Selenium) | choosing "Self-employed" reveals `Business name *` | dependency `{when, then: visible}` and conditional_validation `{then: required}` |
+
+**A probe must test what its rule states.** A length rule is decided by a length + 1 (or − 1) value, a range rule by a value outside the range, a format rule by a value of the wrong format, a mandatory rule by an empty value (an unchecked box for a checkbox). A rule with no probe of its own kind gets no probe: an empty value that only proves a field is mandatory never verifies a length or format rule. Format rules on `number`/`date` inputs get no probe, because the browser won't let those values be typed. Probes click the form's submit **button**, never a link.
+
+**Rejection is judged from what the user sees.** `input_rejected` / `input_accepted` look at the browser constraint state, `aria-invalid`, a value the page changed, and the error text the app renders for that field: an `aria-errormessage`/error `aria-describedby` element, or an error-styled sibling of the field or of the `<label>` that wraps it. Errors that arrive asynchronously (a server round-trip) are waited for, up to 1.5 s. When the field has disappeared after submit (the form was left), the input was accepted. So a field marked `*` that the app doesn't enforce ends **refuted**, and the anomaly report raises it as `required_not_enforced`. Until a probe has decided, a marker without the attribute is only a low-severity `required_unconfirmed`.
+
+Negative and boundary scenarios use the same constraints, attributes plus discovered rules, and every case ends with a structured assertion, so a direct engine verifies each one itself.
+
 ## Results and provenance
 
 Every `StepResult` has `verification` (`independently_verified`, `engine_confirmed`, `host_reported`, `unverified`), `provenance` (reporter, engine, browser session, URL, duration) and, for evaluated assertions, `assertion_result` (assertion, observed value, evaluator). Host reports are accepted only for host-mediated runs; a host `PASSED` on an assertion step must include `actual`, and for text-visible/URL/title assertions `actual` must contain the expected value and for text-absent it must not (`assertion_evidence_required` / `assertion_evidence_mismatch`). A run's `pass_basis` states what its pass rests on.

@@ -437,6 +437,8 @@ class BrowserAdapter(abc.ABC):
             }
         if assertion.target is None:
             raise AdapterError(f"Assertion '{kind.value}' needs a target element.")
+        if kind in (AssertionKind.INPUT_REJECTED, AssertionKind.INPUT_ACCEPTED):
+            return self._evaluate_input(assertion, resolved)
         if kind is AssertionKind.ELEMENT_HIDDEN and self._count(assertion.target, StepAction.ASSERT) == 0:
             return {"passed": True, "observed": "absent", "details": {}}
         state = self._field_state(assertion.target)
@@ -474,16 +476,58 @@ class BrowserAdapter(abc.ABC):
             passed = not state["required"]
         elif kind is AssertionKind.FIELD_VALUE_EQUALS:
             passed = (state.get("value") or "") == resolved
-        elif kind in (AssertionKind.INPUT_REJECTED, AssertionKind.INPUT_ACCEPTED):
-            rejected = (
-                state.get("valid") is False
-                or state.get("aria_invalid") == "true"
-                or (assertion.value is not None and (state.get("value") or "") != resolved)
-            )
-            passed = rejected if kind is AssertionKind.INPUT_REJECTED else not rejected
-            observed["entered"] = resolved if "${secret:" not in value else "(secret)"
         else:  # pragma: no cover - exhaustive
             raise AdapterError(f"Unsupported assertion {kind}")
+        return {"passed": passed, "observed": observed, "details": state}
+
+    #: How long an input assertion waits for asynchronous (JavaScript / server) validation to render, in ms.
+    input_settle_ms = 1500
+
+    @staticmethod
+    def _rejection(state: dict[str, Any], value: str | None, resolved: str) -> list[str]:
+        """Every signal that the application rejected the input. Empty list: no rejection seen."""
+        why = []
+        if state.get("valid") is False:
+            why.append(f"browser constraint: {state.get('validation_message') or 'invalid'}")
+        if state.get("aria_invalid") == "true":
+            why.append("aria-invalid=true")
+        if state.get("error_text"):
+            why.append("error shown: " + " | ".join(state["error_text"]))
+        if value is not None and state.get("value") is not None and state["value"] != resolved:
+            why.append(f"value changed by the page ({len(resolved)} -> {len(state['value'])} chars)")
+        return why
+
+    def _evaluate_input(self, assertion: Assertion, resolved: str) -> dict[str, Any]:
+        """Was the input rejected? Native constraints, aria-invalid, app-rendered error text next to the field
+        (client- or server-side validation) or a value the page changed all count.
+
+        Validation that arrives asynchronously (a fetch to the server) is waited for, up to ``input_settle_ms``.
+        When the field is gone after the submit (the form was left, e.g. a success page), the input was accepted:
+        the steps that filled it already proved the locator."""
+        kind = assertion.kind
+        deadline = time.monotonic() + min(self.timeout_ms, self.input_settle_ms) / 1000
+        while True:
+            state = self._field_state(assertion.target)  # type: ignore[arg-type]
+            why = self._rejection(state, assertion.value, resolved) if state is not None else []
+            if state is None or why or time.monotonic() >= deadline:
+                break
+            time.sleep(0.15)
+        entered = resolved if "${secret:" not in (assertion.value or "") else "(secret)"
+        if state is None:
+            observed: dict[str, Any] = {"field": "no longer on the page (form left after submit)", "entered": entered}
+            rejected = False
+            try:
+                observed["url"] = self.current_url()
+            except Exception:  # pragma: no cover - diagnostics only
+                pass
+            state = {}
+        else:
+            keys = ("value", "valid", "value_missing", "validation_message", "aria_invalid", "error_text", "checked")
+            observed = {k: state.get(k) for k in keys}
+            observed["entered"] = entered
+            rejected = bool(why)
+        observed["rejected_because"] = why
+        passed = rejected if kind is AssertionKind.INPUT_REJECTED else not rejected
         return {"passed": passed, "observed": observed, "details": state}
 
     def _assert(self, assertion: Assertion, resolve_value: Callable[[str], str]) -> StepOutcome:

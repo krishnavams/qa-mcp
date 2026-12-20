@@ -18,8 +18,15 @@ from urllib.parse import urlsplit
 
 from coded_autonomous_qa.engines.context import EngineContext, file_evidence, result
 from coded_autonomous_qa.engines.execution import ExecutionEngine
-from coded_autonomous_qa.engines.explorer import SUBMIT_WORDS
-from coded_autonomous_qa.engines.values import probes_for, valid_value
+from coded_autonomous_qa.engines.forms import (
+    click_step,
+    field_target,
+    find_submit,
+    message_limits,
+    pattern_from_example,
+    value_step,
+)
+from coded_autonomous_qa.engines.values import Probe, probes_for, valid_value
 from coded_autonomous_qa.knowledge.models import (
     Assertion,
     AssertionKind,
@@ -40,14 +47,20 @@ from coded_autonomous_qa.knowledge.models import (
 from coded_autonomous_qa.safety.guards import SafetyError, destructive_terms
 from coded_autonomous_qa.safety.masking import mask_text
 
+# Order matters: the most specific wording first. "Please enter a valid email" is a format rule, not a mandatory
+# one, and "Please enter a number between 1 and 10" is a range rule — so MANDATORY is checked last.
 MESSAGE_KINDS = [
     (
-        RuleType.MANDATORY,
+        RuleType.INPUT_COMBINATION,
         re.compile(
-            r"required|mandatory|cannot be (empty|blank)|must not be empty|please (enter|"
-            r"provide|select|fill)",
+            r"(do(es)?n'?t|do(es)? not|must) match|must be (the same|identical)|"
+            r"must (be|come|fall) (after|before|later than|earlier than|on or after|on or before)",
             re.I,
         ),
+    ),
+    (
+        RuleType.CUSTOM,
+        re.compile(r"already (exists|registered|taken|in use|used)|is (already )?taken|not available|duplicate", re.I),
     ),
     (
         RuleType.LENGTH,
@@ -64,8 +77,16 @@ MESSAGE_KINDS = [
     (
         RuleType.FORMAT,
         re.compile(
-            r"invalid|not valid|format|must (be|contain) (a |an )?(valid|number|digit|letter)|"
-            r"only (numbers|digits|letters)",
+            r"\binvalid\b|not valid|\bvalid\b|format|must (be|contain) (a |an )?(valid|number|digit|letter)|"
+            r"only (numbers|digits|letters|alphabets?)|numeric|alphanumeric",
+            re.I,
+        ),
+    ),
+    (
+        RuleType.MANDATORY,
+        re.compile(
+            r"required|mandatory|cannot be (empty|blank)|must not be (empty|blank)|can'?t be (empty|blank)|"
+            r"please (enter|provide|select|fill|choose)|must (accept|agree|select|choose|provide|enter)",
             re.I,
         ),
     ),
@@ -215,22 +236,36 @@ class BusinessRuleEngine:
                     f.name,
                 )
             )
-        for msg in f.validation_messages:
+        texts = [(msg, "message") for msg in f.validation_messages] + ([(f.hint, "hint")] if f.hint else [])
+        for msg, origin in texts:
             kind = classify_message(msg)
+            if kind is None and origin == "hint" and pattern_from_example(msg):
+                kind = RuleType.FORMAT
             if kind is None:
                 continue
+            masked = mask_text(msg)
+            condition: dict[str, Any] = {origin: masked}
+            if kind is RuleType.LENGTH:
+                condition.update(message_limits(msg, "length"))
+            elif kind is RuleType.RANGE:
+                condition.update(message_limits(msg, "range"))
+            elif kind is RuleType.FORMAT and (ex := pattern_from_example(msg)):
+                condition.update(example=ex[0], pattern_guess=ex[1])
+            elif kind is RuleType.CUSTOM:
+                condition["constraint"] = "unique"
+            seen = "Validation message seen" if origin == "message" else "Help text shown for the field"
             rules.append(
                 self._rule(
                     screen,
                     kind,
-                    f"'{label}': {mask_text(msg)}",
+                    f"'{label}': {masked}",
                     [f.name],
-                    {"message": mask_text(msg)},
+                    condition,
                     RuleStatus.OBSERVED,
-                    0.7,
-                    "observation",
-                    obs(f"Validation message seen: {mask_text(msg)!r}"),
-                    f.name if kind in (RuleType.MANDATORY, RuleType.LENGTH, RuleType.RANGE) else f"{f.name}:msg",
+                    0.7 if origin == "message" else 0.6,
+                    "observation" if origin == "message" else "hint",
+                    obs(f"{seen}: {masked!r}"),
+                    f.name if kind in (RuleType.MANDATORY, RuleType.LENGTH, RuleType.RANGE) else f"{f.name}:{origin}",
                 )
             )
         if not f.visible or not f.enabled:
@@ -262,6 +297,90 @@ class BusinessRuleEngine:
             )
         return rules
 
+    def _cross_field_rules(self, screen: Screen) -> list[BusinessRule]:
+        """Rules that relate two fields, inferred from field pairs every form designer uses.
+
+        * a confirmation field (``confirm_password``, ``email_confirmation``, ``repeat …``) must equal its base;
+        * an end/to date must come after its start/from date (fields sharing a prefix, or the only pair);
+        * a max/to number must not be below its min/from number.
+
+        These are guesses from names, so they are ``inferred``; a probe that submits a violating pair decides."""
+        fields = [f for f in screen.last_observation.fields if f.visible and f.enabled]
+        rules: list[BusinessRule] = []
+
+        def key(f: FieldObservation) -> str:
+            return re.sub(r"[^a-z0-9]", "", f"{f.name} {f.label or ''}".lower())
+
+        def add(relation: str, a: FieldObservation, b: FieldObservation, statement: str, why: str) -> None:
+            rules.append(
+                self._rule(
+                    screen,
+                    RuleType.INPUT_COMBINATION,
+                    statement,
+                    [a.name, b.name],
+                    {"relation": relation, "fields": [a.name, b.name], "field_types": [a.type, b.type]},
+                    RuleStatus.INFERRED,
+                    0.5,
+                    "heuristic",
+                    [
+                        self._obs_evidence(screen, f"Fields '{a.label or a.name}' and '{b.label or b.name}' observed."),
+                        Evidence(kind=EvidenceKind.AI_INFERENCE, summary=why),
+                    ],
+                    f"{relation}:{a.name}:{b.name}",
+                )
+            )
+
+        confirm = re.compile(r"confirm|repeat|retype|reenter|again|verify|confirmation")
+        for b in fields:
+            if not confirm.search(key(b)):
+                continue
+            stem = confirm.sub("", re.sub(r"[^a-z]", "", b.name.lower()))
+            base = next(
+                (
+                    a
+                    for a in fields
+                    if a is not b
+                    and a.type == b.type
+                    and not confirm.search(key(a))
+                    and (stem and stem in re.sub(r"[^a-z]", "", a.name.lower()))
+                ),
+                None,
+            ) or next((a for a in fields if a is not b and a.type == b.type and not confirm.search(key(a))), None)
+            if base is not None:
+                add(
+                    "equals",
+                    base,
+                    b,
+                    f"'{b.label or b.name}' must equal '{base.label or base.name}'.",
+                    "Heuristic: a confirmation field must repeat its base field exactly.",
+                )
+
+        start = re.compile(r"start|from|begin|checkin|validfrom|issue|departure|open")
+        end = re.compile(r"end|to(date)?$|until|till|finish|checkout|expir|validto|return|close|due")
+        for kind, relation in (("date", "after"), ("number", "not_below")):
+            group = [f for f in fields if f.type == kind or (kind == "date" and f.type in ("datetime-local", "month"))]
+            if kind == "number":
+                lows = [f for f in group if re.search(r"min|from|low|start", key(f))]
+                highs = [f for f in group if re.search(r"max|to$|high|end", key(f))]
+            else:
+                lows = [f for f in group if start.search(key(f))]
+                highs = [f for f in group if end.search(key(f)) and f not in lows]
+            for hi in highs:
+                prefix = re.split(r"_?(end|to|until|max|high|expir|checkout|return)", hi.name.lower())[0]
+                lo = next((f for f in lows if prefix and f.name.lower().startswith(prefix)), None)
+                if lo is None and len(lows) == 1 and len(highs) == 1:
+                    lo = lows[0]
+                if lo is not None and lo is not hi:
+                    verb = "must be after" if relation == "after" else "must not be below"
+                    add(
+                        relation,
+                        lo,
+                        hi,
+                        f"'{hi.label or hi.name}' {verb} '{lo.label or lo.name}'.",
+                        f"Heuristic: a {kind} range's upper field {verb.replace('must ', '')} its lower field.",
+                    )
+        return rules
+
     def discover_business_rules(self, app_id: str, screen_id: str | None = None) -> dict[str, Any]:
         app = self.ctx.repo.get_application(app_id)
         screens = [self.ctx.repo.get_screen(screen_id)] if screen_id else self.ctx.repo.list_screens(app.id)
@@ -273,6 +392,7 @@ class BusinessRuleEngine:
         out = []
         for s in screens:
             candidates = [r for f in s.last_observation.fields for r in self._field_rules(s, f)]
+            candidates += self._cross_field_rules(s)
             for rule in candidates:
                 saved, is_new = self.ctx.repo.upsert_rule(rule)
                 created += is_new
@@ -351,25 +471,36 @@ class BusinessRuleEngine:
             raise SafetyError("Screen belongs to another application.", code="foreign_screen")
         probes = []
         for f in screen.last_observation.fields:
+            if not f.visible or not f.enabled:
+                continue
             if f.type == "checkbox":
                 values = ["checked"]
             elif f.type in ("select", "radio") and f.options:
-                values = f.options[:5]
+                # every choice but the one already shown: re-selecting the default changes nothing
+                values = [o for o in f.options if o != f.default_value][:5]
             else:
                 continue
             for v in values:
                 probes.append((f, v))
         probes = probes[:max_probes]
-        actions = []
+        planned: list[tuple[FieldObservation, str, TestStep]] = []
         for f, v in probes:
             if destructive_terms(f"{f.label or f.name} {v}", self.ctx.settings):
                 continue
-            step = TestStep(
-                action=StepAction.CHECK if f.type == "checkbox" else StepAction.SELECT,
-                target=f.label or f.name,
-                value=None if f.type == "checkbox" else v,
-                selector=f.selector,
-            )
+            if f.type == "radio":
+                step = TestStep(action=StepAction.CHECK, target=v)
+            else:
+                step = TestStep(
+                    action=StepAction.CHECK if f.type == "checkbox" else StepAction.SELECT,
+                    target=f.label or f.name,
+                    value=None if f.type == "checkbox" else v,
+                    selector=f.selector,
+                )
+            planned.append((f, v, step))
+        if planned and self.ctx.engine().mode == "direct":
+            return self._dependencies_direct(app_id, screen, planned)
+        actions = []
+        for f, v, step in planned:
             hint = {"app_id": app_id, "screen_id": screen.id, "field": f.name, "value": v}
             actions += [
                 r.model_dump()
@@ -400,6 +531,56 @@ class BusinessRuleEngine:
             known_dependency_rules=dependency_rules,
         )
 
+    def _dependencies_direct(
+        self, app_id: str, screen: Screen, planned: list[tuple[FieldObservation, str, TestStep]]
+    ) -> dict[str, Any]:
+        """Run dependency probes with the direct engine: fresh page, change one controlling field, observe, diff.
+
+        Nothing is submitted. Each probe's observation goes through :meth:`record_dependency_probe`, exactly as a
+        host report would."""
+        from coded_autonomous_qa.knowledge.models import ControlObservation, StepStatus, new_id
+
+        engine = self.ctx.engine().name
+        adapter = self.ctx.direct_adapter(new_id("deps"))
+        rules: list[dict[str, Any]] = []
+        problems: list[dict[str, str]] = []
+        with adapter.session():
+            for i, (f, v, step) in enumerate(planned):
+                try:
+                    adapter.reset()
+                    adapter.navigate(screen.url)
+                    out = adapter.run_step(
+                        step,
+                        base_url=screen.url,
+                        resolve_url=lambda t: self.ctx.resolve_url(t, screen.url),
+                        shot_name=f"deps_{i:02d}",
+                    )
+                    if out.status is not StepStatus.PASSED:
+                        problems.append({"field": f.name, "value": v, "reason": out.error or out.status.value})
+                        continue
+                    data = adapter.observe()
+                except Exception as exc:  # one failed probe never stops the others
+                    problems.append({"field": f.name, "value": v, "reason": str(exc).splitlines()[0][:300]})
+                    continue
+                observation = ScreenObservation(
+                    url=data["url"],
+                    title=data.get("title") or None,
+                    headings=data.get("headings", []),
+                    fields=[FieldObservation(**x) for x in data.get("fields", [])],
+                    controls=[ControlObservation(**c) for c in data.get("controls", [])],
+                    messages=data.get("messages", []),
+                    screenshot_path=out.screenshot_path,
+                    source_tool=engine,
+                )
+                rules += self.record_dependency_probe(app_id, screen.id, f.name, v, observation)["rules"]
+        return result(
+            ExecutionState.RECORDED,
+            f"{len(planned) - len(problems)} of {len(planned)} dependency probe(s) executed by {engine} "
+            f"(nothing submitted); {len(rules)} rule(s) observed from before/after diffs.",
+            rules=rules,
+            problems=problems,
+        )
+
     def record_dependency_probe(
         self, app_id: str, screen_id: str, field: str, value: str, observation: ScreenObservation
     ) -> dict[str, Any]:
@@ -419,6 +600,7 @@ class BusinessRuleEngine:
         for name, f in after.items():
             b = base.get(name)
             label = f.label or name
+            appeared = (b is None or not b.visible) and f.visible
             if b is None:
                 changes.append(
                     (
@@ -428,8 +610,7 @@ class BusinessRuleEngine:
                         {"then": {"visible": True}},
                     )
                 )
-                continue
-            if b.visible != f.visible:
+            elif b.visible != f.visible:
                 changes.append(
                     (
                         RuleType.DEPENDENCY,
@@ -438,6 +619,18 @@ class BusinessRuleEngine:
                         {"then": {"visible": f.visible}},
                     )
                 )
+            if appeared and (f.required or f.required_marker):
+                # A field that only shows up for this choice and is marked mandatory is mandatory *for this choice*.
+                changes.append(
+                    (
+                        RuleType.CONDITIONAL_VALIDATION,
+                        name,
+                        f"'{label}' is mandatory when '{field}' = '{value}'.",
+                        {"then": {"required": True}},
+                    )
+                )
+            if b is None:
+                continue
             if b.enabled != f.enabled:
                 changes.append(
                     (
@@ -447,7 +640,7 @@ class BusinessRuleEngine:
                         {"then": {"enabled": f.enabled}},
                     )
                 )
-            if bool(b.required or b.required_marker) != bool(f.required or f.required_marker):
+            if not appeared and bool(b.required or b.required_marker) != bool(f.required or f.required_marker):
                 req = bool(f.required or f.required_marker)
                 changes.append(
                     (
@@ -596,87 +789,161 @@ class BusinessRuleEngine:
 
     @staticmethod
     def _field_target(f: FieldObservation | None, fallback: str) -> ElementTarget:
-        if f is None:
-            return ElementTarget(
-                field_name=fallback if re.fullmatch(r"[A-Za-z_][\w.\-]*", fallback) else None, label=fallback
-            )
-        return ElementTarget(
-            css=f.selector,
-            field_name=f.name if re.fullmatch(r"[A-Za-z_][\w.\-]*", f.name) else None,
-            label=f.label,
-            description=f.vision_description,
-        )
+        return field_target(f, fallback)
+
+    @staticmethod
+    def rule_probe(rule: BusinessRule, f: FieldObservation) -> Probe | None:
+        """The one invalid value that tests *this* rule, or None.
+
+        A probe must exercise the constraint the rule states: a length rule is decided by a length - 1 / + 1 value,
+        never by an empty value that only proves the field is mandatory. Limits come from the rule's condition
+        (attributes, or numbers read from its message/hint), so message-only rules get a real probe too."""
+        cond = rule.condition or {}
+        spec = {"type": f.type, **{k: v for k, v in cond.items() if v is not None}}
+        if rule.rule_type is RuleType.MANDATORY:
+            return Probe("", "empty_required", False, "mandatory field left empty")
+        wanted = {
+            RuleType.LENGTH: ("boundary_invalid",),
+            RuleType.RANGE: ("range_invalid",),
+            RuleType.FORMAT: ("format_invalid",),
+        }.get(rule.rule_type)
+        if wanted is None:
+            return None
+        if rule.rule_type is RuleType.FORMAT:
+            # A rule about the input *type* is probed with that type's invalid values; a pattern rule with the
+            # pattern probe; a rule seen only in text with a value no format accepts.
+            spec = {"type": cond.get("type") or f.type, "pattern": cond.get("pattern") or cond.get("pattern_guess")}
+            if cond.get("type") == "number" or (not cond.get("type") and f.type == "number"):
+                return None  # browsers refuse non-numeric typing into number inputs: not decidable by typing
+            if cond.get("type") == "date" or (not spec["pattern"] and f.type == "date"):
+                return None  # date inputs refuse malformed values the same way
+        for p in probes_for(spec, include_security=False):
+            if p.category in wanted and not p.expect_accept:
+                return p
+        if rule.rule_type is RuleType.FORMAT and (cond.get("message") or cond.get("hint")):
+            return Probe("@@invalid@@", "format_invalid", False, "value no format accepts")
+        return None
+
+    def _submit_probe(
+        self, rule: BusinessRule, setup: list[TestStep], target: ElementTarget, value: str | None, expected: str
+    ) -> tuple[list[TestStep], Assertion, str]:
+        obs = self.ctx.repo.get_screen(rule.screen_id).last_observation  # type: ignore[arg-type]
+        submit = find_submit(obs)
+        steps = [*setup, click_step(submit)] if submit else list(setup)
+        return steps, Assertion(kind=AssertionKind.INPUT_REJECTED, target=target, value=value), expected
 
     def _probe_case(self, rule: BusinessRule) -> TestCase | None:
         """A probe whose decisive step carries a structured assertion mapped to the rule (rule_assertions).
 
         Rules whose expectation cannot be expressed as a machine-checkable assertion get no probe: they can be
-        confirmed only by a person or a host report, never verified automatically."""
+        confirmed only by a person or a host report, never verified automatically. Field-level rejection is judged
+        from native constraints *and* the error text the application renders next to the field, so rules enforced
+        in JavaScript or on the server are decided as well."""
         if not rule.screen_id:
             return None
         screen = self.ctx.repo.get_screen(rule.screen_id)
         obs = screen.last_observation
         fields = {f.name: f for f in obs.fields}
-        submit = next((c for c in obs.controls if SUBMIT_WORDS.search(c.label)), None)
+        submit = find_submit(obs)
         title = f"Probe: {rule.statement}"[:300]
         steps: list[TestStep] = []
         assertion: Assertion | None = None
         expected = rule.statement
         if rule.rule_type in (RuleType.MANDATORY, RuleType.LENGTH, RuleType.RANGE, RuleType.FORMAT) and rule.fields:
             f = fields.get(rule.fields[0])
-            if f is None or submit is None or f.type in ("select", "radio", "checkbox"):
+            if f is None or submit is None or not f.visible or not f.enabled or f.type in ("select", "radio"):
                 return None
-            bad = next((p for p in probes_for(f.model_dump(), include_security=False) if not p.expect_accept), None)
-            if bad is None:
+            target = field_target(f, f.name)
+            if f.type == "checkbox":
+                if rule.rule_type is not RuleType.MANDATORY:
+                    return None
+                steps, assertion, expected = self._submit_probe(
+                    rule, [], target, None, f"Submitting with '{f.label or f.name}' unchecked is rejected for it."
+                )
+            else:
+                bad = self.rule_probe(rule, f)
+                if bad is None:
+                    return None
+                fill = value_step(f, bad.value)
+                steps, assertion, expected = self._submit_probe(
+                    rule,
+                    [fill] if fill else [],
+                    target,
+                    bad.value,
+                    f"The input is rejected ({bad.reason}) for '{f.label or f.name}': a browser constraint, "
+                    "aria-invalid, an error shown next to the field, or a value the page changed.",
+                )
+        elif rule.rule_type is RuleType.INPUT_COMBINATION and rule.condition.get("relation") and submit:
+            a_name, b_name = (rule.condition.get("fields") or rule.fields)[:2]
+            a, b = fields.get(a_name), fields.get(b_name)
+            if a is None or b is None:
                 return None
-            target = self._field_target(f, f.name)
-            steps.append(
-                TestStep(
-                    action=StepAction.FILL,
-                    target=f.label or f.name,
-                    value=bad.value,
-                    selector=f.selector,
-                    element=target,
+            relation = rule.condition["relation"]
+            if relation == "equals":
+                va, vb = (
+                    ("QaValue#2025a", "QaValue#2025b")
+                    if a.type != "email"
+                    else ("qa.a@example.test", "qa.b@example.test")
                 )
+                why = f"'{b.label or b.name}' differs from '{a.label or a.name}'"
+            elif relation == "after":
+                va, vb = "2025-06-15", "2025-06-10"
+                why = f"'{b.label or b.name}' is before '{a.label or a.name}'"
+            elif relation == "not_below":
+                va, vb = "100", "10"
+                why = f"'{b.label or b.name}' is below '{a.label or a.name}'"
+            else:
+                return None
+            setup = [s for s in (value_step(a, va), value_step(b, vb)) if s]
+            steps, assertion, expected = self._submit_probe(
+                rule, setup, field_target(b, b.name), None, f"The pair is rejected: {why}."
             )
-            steps.append(
-                TestStep(
-                    action=StepAction.CLICK,
-                    target=submit.label,
-                    selector=submit.selector,
-                    element=ElementTarget(css=submit.selector, name=submit.label, role="button"),
-                )
-            )
-            expected = (
-                f"The input is rejected ({bad.reason}): '{f.label or f.name}' is invalid, its value is "
-                "changed/truncated, or it is flagged aria-invalid."
-            )
-            assertion = Assertion(kind=AssertionKind.INPUT_REJECTED, target=target, value=bad.value)
         elif rule.rule_type in (RuleType.DEPENDENCY, RuleType.CONDITIONAL_VALIDATION) and rule.condition.get("when"):
             ((ctrl, val),) = rule.condition["when"].items()
             cf = fields.get(ctrl)
             dependent = next((x for x in rule.fields if x != ctrl), None)
             then = rule.condition.get("then", {})
-            kind = None
-            if "visible" in then:
-                kind = AssertionKind.ELEMENT_VISIBLE if then["visible"] else AssertionKind.ELEMENT_HIDDEN
-            elif "enabled" in then:
-                kind = AssertionKind.ELEMENT_ENABLED if then["enabled"] else AssertionKind.ELEMENT_DISABLED
-            elif "required" in then:
-                kind = AssertionKind.FIELD_REQUIRED if then["required"] else AssertionKind.FIELD_OPTIONAL
-            if kind is None or dependent is None:
+            if dependent is None:
                 return None
-            is_box = cf is not None and cf.type == "checkbox"
-            steps.append(
-                TestStep(
-                    action=StepAction.CHECK if is_box else StepAction.SELECT,
-                    target=(cf.label if cf else None) or ctrl,
-                    value=None if is_box else val,
-                    selector=cf.selector if cf else None,
-                    element=self._field_target(cf, ctrl),
+            if cf is not None and cf.type == "radio":
+                set_ctrl = TestStep(action=StepAction.CHECK, target=val)
+            elif cf is not None and cf.type == "checkbox":
+                set_ctrl = TestStep(
+                    action=StepAction.CHECK,
+                    target=cf.label or ctrl,
+                    selector=cf.selector,
+                    element=field_target(cf, ctrl),
                 )
-            )
-            assertion = Assertion(kind=kind, target=self._field_target(fields.get(dependent), dependent))
+            else:
+                set_ctrl = TestStep(
+                    action=StepAction.SELECT,
+                    target=(cf.label if cf else None) or ctrl,
+                    value=val,
+                    selector=cf.selector if cf else None,
+                    element=field_target(cf, ctrl),
+                )
+            dep_target = field_target(fields.get(dependent), dependent)
+            if then.get("required") is True and submit is not None:
+                # Server-side apps rarely toggle the required attribute: submit with the dependent left empty.
+                steps, assertion, expected = self._submit_probe(
+                    rule,
+                    [set_ctrl],
+                    dep_target,
+                    None,
+                    f"With '{ctrl}' = '{val}', submitting with '{dependent}' empty is rejected for it.",
+                )
+            else:
+                kind = None
+                if "visible" in then:
+                    kind = AssertionKind.ELEMENT_VISIBLE if then["visible"] else AssertionKind.ELEMENT_HIDDEN
+                elif "enabled" in then:
+                    kind = AssertionKind.ELEMENT_ENABLED if then["enabled"] else AssertionKind.ELEMENT_DISABLED
+                elif "required" in then:
+                    kind = AssertionKind.FIELD_REQUIRED if then["required"] else AssertionKind.FIELD_OPTIONAL
+                if kind is None:
+                    return None
+                steps.append(set_ctrl)
+                assertion = Assertion(kind=kind, target=dep_target)
         elif rule.rule_type is RuleType.WORKFLOW_TRANSITION:
             dest = self.ctx.repo.get_screen(rule.condition["to"])
             label = re.sub(r"^click '|'$", "", rule.condition.get("action", ""))

@@ -15,7 +15,7 @@ from typing import Any
 from coded_autonomous_qa.engines.business_rules import classify_message
 from coded_autonomous_qa.engines.context import EngineContext, result
 from coded_autonomous_qa.engines.execution import ExecutionEngine
-from coded_autonomous_qa.engines.explorer import SUBMIT_WORDS
+from coded_autonomous_qa.engines.forms import click_step, field_target, find_submit, value_step
 from coded_autonomous_qa.engines.values import probes_for, valid_value
 from coded_autonomous_qa.evidence.completeness import case_completeness
 from coded_autonomous_qa.evidence.formats import EvidenceError
@@ -27,6 +27,8 @@ from coded_autonomous_qa.evidence.package import (
     render_evidence_section,
 )
 from coded_autonomous_qa.knowledge.models import (
+    Assertion,
+    AssertionKind,
     Defect,
     DefectOccurrence,
     DefectStatus,
@@ -34,6 +36,7 @@ from coded_autonomous_qa.knowledge.models import (
     EvidenceKind,
     ExecutionState,
     RuleStatus,
+    RuleType,
     ScreenObservation,
     StepAction,
     StepStatus,
@@ -43,12 +46,17 @@ from coded_autonomous_qa.knowledge.models import (
 from coded_autonomous_qa.safety.guards import SafetyError, data_path
 from coded_autonomous_qa.safety.masking import mask_text
 
+# A bare "500" is a price or a quantity far more often than an HTTP status: a status counts only next to words
+# that make it one ("Error 500", "HTTP 503", "502 Bad Gateway").
 ERROR_TEXT = re.compile(
-    r"(exception|stack ?trace|traceback|undefined|\bNaN\b|\[object object\]|null pointer|"
-    r"internal server error|\b50[0-4]\b|something went wrong|unexpected error|syntaxerror|"
-    r"typeerror|referenceerror)",
+    r"(exception|stack ?trace|traceback|\bundefined\b|\bNaN\b|\[object object\]|null pointer|"
+    r"internal server error|\b(error|http|status)\s*(code)?\s*:?\s*5\d\d\b|"
+    r"\b5\d\d\s+(internal|bad gateway|service unavailable|gateway time-?out)|"
+    r"something went wrong|unexpected error|syntaxerror|typeerror|referenceerror)",
     re.I,
 )
+# A made-up password for forms that create one (registration, applications). Never used on a login form.
+GENERATED_PASSWORD = "QaGen#2025-pass"
 I18N_KEY = re.compile(r"^[a-z0-9_]+(\.[a-z0-9_]+){2,}$", re.I)
 
 FAILURE_CLASSES = [
@@ -127,7 +135,7 @@ class BugHunterEngine:
                 r for r in rules if r.screen_id == s.id and r.status in (RuleStatus.INFERRED, RuleStatus.OBSERVED)
             ]
             past = sum(1 for d in defects if s.url in " ".join(d.steps_to_reproduce))
-            submit = next((c for c in obs.controls if SUBMIT_WORDS.search(c.label)), None)
+            submit = find_submit(obs)
             risk = 1 + len(unverified) * 0.3 + past * 1.0 + len(obs.console_errors) * 0.5
             if obs.fields and submit:
                 values = {f.name: valid_value(f.model_dump()) for f in obs.fields if f.visible and f.enabled}
@@ -247,36 +255,60 @@ class BugHunterEngine:
         if screen.app_id != self.ctx.repo.get_application(app_id).id:
             raise SafetyError("Screen belongs to another application.", code="foreign_screen")
         obs = screen.last_observation
-        submit = next((c for c in obs.controls if SUBMIT_WORDS.search(c.label)), None)
+        submit = find_submit(obs)
         fields = [f for f in obs.fields if f.visible and f.enabled]
         if not fields:
             return result(ExecutionState.ANALYZED, "No editable fields observed on this screen.", scenarios=[])
-        baseline = {f.name: valid_value(f.model_dump()) for f in fields}
+        specs = self._field_specs(app_id, screen.id, fields)
+        baseline = {f.name: valid_value(specs[f.name]) for f in fields}
+        # On a login form the password is a credential and must come from the secret store. On a registration or
+        # application form it is new data the test makes up: a secret reference there only blocks every case.
+        passwords = [f for f in fields if f.type == "password"]
+        login_like = bool(submit and re.search(r"sign ?in|log ?in|login", submit.label, re.I)) or (
+            len(passwords) == 1 and len([f for f in fields if f.type not in ("checkbox", "radio")]) <= 2
+        )
+        if not login_like:
+            for f in passwords:
+                baseline[f.name] = GENERATED_PASSWORD
         cases: list[TestCase] = []
         for f in fields:
-            for p in probes_for(f.model_dump(), include_security=include_security):
+            if f.type == "radio":
+                continue  # a radio group cannot hold an empty or foreign value through the UI
+            for p in probes_for(specs[f.name], include_security=include_security):
                 if len(cases) >= limit:
                     break
+                if f.type == "select" and p.category == "allowed_values_invalid":
+                    continue  # a select offers only its options; this is a host/API-level probe
+                if f.type in ("number", "date") and p.category == "format_invalid":
+                    continue  # the browser refuses to type these into the input: it tests the browser, not the app
                 steps = []
                 for g in fields:
                     value = p.value if g.name == f.name else baseline[g.name]
-                    if g.type == "checkbox":
-                        if g.name != f.name:
-                            steps.append(
-                                TestStep(action=StepAction.CHECK, target=g.label or g.name, selector=g.selector)
-                            )
-                        continue
-                    action = StepAction.SELECT if g.type in ("select", "radio") else StepAction.FILL
-                    steps.append(TestStep(action=action, target=g.label or g.name, value=value, selector=g.selector))
+                    if g.type == "checkbox" and g.name == f.name:
+                        continue  # the probe for a checkbox is "left unchecked"
+                    st = value_step(g, value)
+                    if st is not None:
+                        steps.append(st)
                 if submit:
-                    steps.append(TestStep(action=StepAction.CLICK, target=submit.label, selector=submit.selector))
+                    steps.append(click_step(submit))
                 expectation = (
                     "The value is accepted without a validation error for this field."
                     if p.expect_accept
                     else f"The value is rejected for '{f.label or f.name}' ({p.reason}) with a clear, "
                     "field-specific message; no success state and no server error."
                 )
-                steps.append(TestStep(action=StepAction.ASSERT, target=f.label or f.name, expected=expectation))
+                # A structured assertion makes the case machine-verifiable by the direct engines: the field's own
+                # constraint state, aria-invalid, or the error text the app renders next to it.
+                assertion = Assertion(
+                    kind=AssertionKind.INPUT_ACCEPTED if p.expect_accept else AssertionKind.INPUT_REJECTED,
+                    target=field_target(f, f.name),
+                    value=None if f.type in ("checkbox", "select") else p.value,
+                )
+                steps.append(
+                    TestStep(
+                        action=StepAction.ASSERT, target=f.label or f.name, expected=expectation, assertion=assertion
+                    )
+                )
                 cases.append(
                     TestCase(
                         app_id=app_id,
@@ -290,6 +322,13 @@ class BugHunterEngine:
                         tags=[p.category],
                     )
                 )
+        if not cases:
+            return result(
+                ExecutionState.ANALYZED,
+                "No negative or boundary case could be derived: no constraint is known for these fields yet. "
+                "Run discover_business_rules (and verify_business_rules) first.",
+                scenarios=[],
+            )
         plan = self.execution.create_plan(app_id, f"Negative and boundary tests for {screen.name}", cases)
         summary = [{"test_case_id": c.id, "title": c.title, "kind": c.kind} for c in cases]
         note = "" if submit else " No submit control was observed, so validations are checked on field level only."
@@ -304,6 +343,23 @@ class BugHunterEngine:
             requires_approval=plan.destructive,
             scenarios=summary,
         )
+
+    def _field_specs(self, app_id: str, screen_id: str, fields: list) -> dict[str, dict[str, Any]]:
+        """Each field's constraints: its attributes plus what discovered rules add (a mandatory marker, limits read
+        from a hint or a message, a pattern guessed from an example). Refuted rules add nothing."""
+        specs = {f.name: f.model_dump() for f in fields}
+        for r in self.ctx.repo.list_rules(app_id):
+            if r.screen_id != screen_id or not r.fields or r.status is RuleStatus.REFUTED or r.fields[0] not in specs:
+                continue
+            spec, cond = specs[r.fields[0]], r.condition or {}
+            if r.rule_type is RuleType.MANDATORY and r.status in (RuleStatus.OBSERVED, RuleStatus.VERIFIED):
+                spec["required"] = True
+            for k in ("min_length", "max_length", "min", "max"):
+                if r.rule_type in (RuleType.LENGTH, RuleType.RANGE) and spec.get(k) is None and cond.get(k) is not None:
+                    spec[k] = cond[k]
+            if r.rule_type is RuleType.FORMAT and not spec.get("pattern") and cond.get("pattern_guess"):
+                spec["pattern"] = cond["pattern_guess"]
+        return specs
 
     # ------------------------------------------------------------------
     # anomaly detection
@@ -324,8 +380,14 @@ class BugHunterEngine:
         else:
             targets = [(s.id, s.name, s.last_observation) for s in self.ctx.repo.list_screens(app.id)]
         anomalies: list[dict[str, Any]] = []
+        refuted = frozenset(
+            (r.screen_id or "", f)
+            for r in self.ctx.repo.list_rules(app.id)
+            if r.rule_type is RuleType.MANDATORY and r.status is RuleStatus.REFUTED
+            for f in r.fields[:1]
+        )
         for sid, name, obs in targets:
-            anomalies += self._screen_anomalies(sid, name, obs)
+            anomalies += self._screen_anomalies(sid, name, obs, refuted)
         anomalies += self._inconsistent_messages(targets)
         recorded = []
         if record_defects:
@@ -359,7 +421,9 @@ class BugHunterEngine:
             defects=[d["id"] for d in recorded],
         )
 
-    def _screen_anomalies(self, sid: str, name: str, obs: ScreenObservation) -> list[dict[str, Any]]:
+    def _screen_anomalies(
+        self, sid: str, name: str, obs: ScreenObservation, refuted_mandatory: frozenset[tuple[str, str]] = frozenset()
+    ) -> list[dict[str, Any]]:
         out = []
 
         def add(kind: str, severity: str, title: str, detail: str, expected: str = "") -> None:
@@ -405,14 +469,25 @@ class BugHunterEngine:
                 add("placeholder_as_label", "low", f"Field '{f.name}' relies on placeholder text", f.placeholder)
             if f.label:
                 labels[f.label.strip().lower()].append(f.name)
-            if f.required_marker and f.required is False:
-                add(
-                    "required_mismatch",
-                    "medium",
-                    f"'{f.label or f.name}' shows a required marker but is not required",
-                    f"marker shown, required={f.required}",
-                    "Marker and validation agree",
-                )
+            if f.required_marker and not f.required:
+                # Most apps enforce mandatory fields in JavaScript or on the server, without the HTML attribute:
+                # the mismatch is a defect only once a probe showed an empty value is accepted.
+                if (sid, f.name) in refuted_mandatory:
+                    add(
+                        "required_not_enforced",
+                        "medium",
+                        f"'{f.label or f.name}' is marked required but an empty value is accepted",
+                        "A rule probe submitted it empty and no rejection was shown (rule refuted).",
+                        "Marked fields are enforced",
+                    )
+                else:
+                    add(
+                        "required_unconfirmed",
+                        "low",
+                        f"'{f.label or f.name}' shows a required marker without the required attribute",
+                        "Enforcement may be client- or server-side; run verify_business_rules to decide.",
+                        "Marker and validation agree",
+                    )
             for msg in f.validation_messages:
                 if (
                     f.label

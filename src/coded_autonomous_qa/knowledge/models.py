@@ -206,6 +206,11 @@ class FieldObservation(Strict):
     selector: str | None = Field(default=None, description="CSS/Playwright selector if the host knows one.")
     vision_description: str | None = Field(default=None, description="Natural-language locator for vision tools.")
     validation_messages: list[str] = Field(default_factory=list)
+    hint: str | None = Field(
+        default=None,
+        max_length=1000,
+        description="Help text shown for the field (aria-describedby), e.g. 'Between 8 and 20 characters'.",
+    )
 
 
 class ControlObservation(Strict):
