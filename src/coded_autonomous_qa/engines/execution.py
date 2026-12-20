@@ -8,8 +8,10 @@ step with ``record_step_result``; when every step is reported the run becomes
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shlex
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -48,6 +50,8 @@ from coded_autonomous_qa.safety.guards import (
 from coded_autonomous_qa.safety.masking import mask_text, mask_value
 from coded_autonomous_qa.safety.secrets import SecretUnavailable, resolve_secrets
 
+log = logging.getLogger("coded_autonomous_qa.execution")
+
 STEP_REPORT_TOOL = "record_step_result"
 _SAFE_TEST_ID = re.compile(r"^[\w./:\-\[\]=,@ ]{1,300}$")
 ASSERTION_ERROR = re.compile(r"assert|expected|mismatch|not (shown|displayed|visible)|did not|should", re.I)
@@ -56,6 +60,9 @@ ASSERTION_ERROR = re.compile(r"assert|expected|mismatch|not (shown|displayed|vis
 class ExecutionEngine:
     def __init__(self, ctx: EngineContext) -> None:
         self.ctx = ctx
+        #: Called for every finished test case with (case, its step results, run id); each returns knowledge updates
+        #: reported with the run (e.g. the submission engine learning rules from a rejected valid submission).
+        self.case_hooks: list[Callable[[TestCase, list[StepResult], str], list[dict[str, Any]]]] = []
 
     # ------------------------------------------------------------------
     # plans
@@ -560,6 +567,12 @@ class ExecutionEngine:
             failed = any(r.status in (StepStatus.FAILED, StepStatus.BLOCKED) for r in rs)
             self._update_history(tc_id, "failed" if failed else "passed", 0.0)
             rule_updates += self._update_rules(tc, rs, run.id)
+            for hook in self.case_hooks:
+                try:
+                    rule_updates += hook(tc, rs, run.id)
+                except Exception as exc:  # learning must never change or lose the run's outcome
+                    log.warning("case hook failed", extra={"ctx": {"run": run.id, "case": tc_id, "error": str(exc)}})
+                    rule_updates.append({"test_case_id": tc_id, "verdict": f"not learned: {exc}"})
         assertion_steps = [
             r
             for r in results

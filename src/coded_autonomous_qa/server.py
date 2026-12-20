@@ -12,7 +12,7 @@ import inspect
 import json
 import time
 from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field, ValidationError
 
@@ -29,6 +29,7 @@ from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.explorer import ExplorerEngine
 from coded_autonomous_qa.engines.nl_testing import NaturalLanguageTestingEngine
 from coded_autonomous_qa.engines.regression import RegressionEngine
+from coded_autonomous_qa.engines.submission import SubmissionEngine
 from coded_autonomous_qa.investigation.models import RecordKind, ReproductionPlan
 from coded_autonomous_qa.investigation.orchestrator import InvestigationEngine
 from coded_autonomous_qa.knowledge import KnowledgeRepository, NotFound, SQLiteKnowledgeRepository
@@ -103,6 +104,7 @@ class Services:
         self.explorer = ExplorerEngine(self.ctx)
         self.rules = BusinessRuleEngine(self.ctx, self.execution)
         self.bugs = BugHunterEngine(self.ctx, self.execution)
+        self.submissions = SubmissionEngine(self.ctx, self.execution)
         self.evidence = EvidenceEngine(self.ctx, self.bugs)
         self.investigator = InvestigationEngine(self.ctx, self.execution)
         self.nl = NaturalLanguageTestingEngine(self.ctx, self.execution)
@@ -386,6 +388,25 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         """Negative and boundary test cases from observed field constraints. execute=true also starts a run
         (requires execution mode)."""
         return svc.bugs.generate_negative_scenarios(app_id, screen_id, include_security, limit, execute, approval_id)
+
+    @tool("discovery", RECORDING)
+    def generate_valid_submission_tests(
+        app_id: AppId,
+        screen_id: str,
+        variants: list[Literal["full", "minimal", "choice", "boundary"]] | None = None,
+        max_cases: Annotated[int, Field(ge=1, le=50)] = 8,
+        execute: bool = False,
+        approval_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Full valid-form submissions built from everything known about the screen (attributes, discovered
+        rules, cross-field and dependency rules), asserting the form is accepted. Variants: full (every field),
+        minimal (mandatory only), choice (one per dependency choice, revealed fields filled), boundary (largest
+        allowed values). When the run finishes, an accepted form verifies the submit transition; a rejected one
+        turns its messages into observed rules (e.g. an unmarked mandatory field, a uniqueness check).
+        execute=true also starts a run (execution mode; destructive submits need approval)."""
+        return svc.submissions.generate_valid_submission_tests(
+            app_id, screen_id, variants, max_cases, execute, approval_id
+        )
 
     @tool("discovery", READ_ONLY)
     def detect_ui_anomalies(

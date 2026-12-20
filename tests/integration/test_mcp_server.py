@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -38,6 +39,7 @@ REQUIRED_TOOLS = {
     # Engine 18
     "generate_exploratory_scenarios",
     "generate_negative_scenarios",
+    "generate_valid_submission_tests",
     "detect_ui_anomalies",
     "analyze_test_failures",
     "create_defect_report",
@@ -212,7 +214,8 @@ async def test_action_requests_are_not_masked_but_results_are(server):
         )
         assert out["execution_state"] == "awaiting_host_execution"
         typed = [s.get("value") for a in out["action_requests"] for s in a["arguments"]["steps"]]
-        assert "qa.user@example.test" in typed  # the exact value the host must type
+        # the exact (unmasked) value the host must type; generated emails are unique per case
+        assert any(re.fullmatch(r"qa\.\w+@example\.test", v or "") for v in typed), typed
         plan = data(
             await c.call_tool(
                 "generate_test_plan",
