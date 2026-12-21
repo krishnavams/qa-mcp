@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -186,6 +186,11 @@ class OutcomeCheck(Strict):
     log: LogMatch | None = None
     expect: Expectation | None = None
     required: bool = True
+    when: Literal["end_of_run", "after_case"] = Field(
+        default="end_of_run",
+        description="Database checks only: 'after_case' reads the state right after the case that performs the step "
+        "(e.g. 'Pending Approval' before a later case approves it). Decided only when the server ran the case itself.",
+    )
     step_id: str | None = Field(default=None, description="Set by the server: the UI assertion step of this check.")
     process_step_id: str | None = Field(default=None, description="Set by the server: the step this check decides.")
 
@@ -205,6 +210,8 @@ class OutcomeCheck(Strict):
             optional = (name == "expect" and self.source is OutcomeSource.HOST) or name in ("db_path", "database")
             if not present and name in allowed and not optional:
                 raise ValueError(f"A {self.source.value} check needs '{name}'.")
+        if self.when == "after_case" and self.source is not OutcomeSource.DATABASE:
+            raise ValueError("Only a database check reads state that later cases change; 'after_case' is for those.")
         if self.source is OutcomeSource.DATABASE and (self.db_path is None) == (self.database is None):
             raise ValueError("A database check names exactly one of 'db_path' (SQLite) or 'database' (PostgreSQL).")
         if self.params and self.source is not OutcomeSource.DATABASE:

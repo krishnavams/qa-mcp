@@ -89,6 +89,10 @@ def case_checks(tc: TestCase) -> list[OutcomeCheck]:
     return [OutcomeCheck.model_validate(c) for c in tc.context.get("outcome_checks") or []]
 
 
+def _json_safe(found: dict[str, Any]) -> dict[str, Any]:
+    return {k: (v.value if isinstance(v, (A, VerificationLevel)) else v) for k, v in found.items()}
+
+
 def _shown(value: Any) -> str:
     return mask_text("NULL" if value is None else str(value))[:_SHOWN]
 
@@ -98,6 +102,24 @@ class OutcomeValidator:
         self.ctx = ctx
         self.execution = execution
         execution.finish_hooks.append(self.on_run_finished)
+        execution.case_done_hooks.append(self.on_case_done)
+
+    def on_case_done(self, run: TestRun, tc: TestCase, results: list[StepResult], server_timed: bool) -> None:
+        """Read the case's 'after_case' checks now, before a later case can change what they observe. The reading is
+        kept in the run (``business_case_checks``) and used when the run's business outcome is decided."""
+        try:
+            checks = [c for c in case_checks(tc) if c.when == "after_case"]
+        except ValidationError:
+            return  # reported when the case is decided
+        if not checks:
+            return
+        readings = run.summary.setdefault("business_case_checks", {}).setdefault(tc.id, {})
+        for c in checks:
+            readings[c.id] = {
+                "result": _json_safe(self._database(c)),
+                "read_at": utcnow(),
+                "server_timed": server_timed,
+            }
 
     # ------------------------------------------------------------------ hook and tools
     def on_run_finished(self, run: TestRun, results: list[StepResult]) -> dict[str, Any]:
@@ -305,6 +327,8 @@ class OutcomeValidator:
         try:
             if c.source is OutcomeSource.UI:
                 return CheckResult(**common, **self._ui(c, by_step))
+            if c.source is OutcomeSource.DATABASE and c.when == "after_case":
+                return CheckResult(**common, **self._after_case(run, tc, c))
             if c.source is OutcomeSource.DATABASE:
                 return CheckResult(**common, **self._database(c))
             if c.source is OutcomeSource.API_HAR:
@@ -364,6 +388,38 @@ class OutcomeValidator:
             "observed": observed,
             "reason": "the direct engine evaluated the assertion",
             "evidence_refs": refs,
+        }
+
+    @staticmethod
+    def _after_case(run: TestRun, tc: TestCase, c: OutcomeCheck) -> dict[str, Any]:
+        """The reading taken when the case finished; never read again later, when a later case may have changed it."""
+        expected = c.expect.describe() if c.expect else ""
+        reading = (run.summary.get("business_case_checks") or {}).get(tc.id, {}).get(c.id)
+        if reading is None:
+            return {
+                "verdict": A.UNVERIFIED,
+                "expected": expected,
+                "reason": "not read when the case finished (the case did not complete), and it is not read later "
+                "because a later case may have changed it",
+                "reason_code": "not_read_after_case",
+            }
+        found = dict(reading["result"])
+        found["verdict"] = A(found["verdict"])
+        if "verification" in found:
+            found["verification"] = VerificationLevel(found["verification"])
+        if reading["server_timed"]:
+            found["reason"] = f"{found.get('reason', '')}; read right after the case, before any later case ran"
+            return found
+        seen = found.get("observed")
+        return {
+            "verdict": A.UNVERIFIED,
+            "expected": expected,
+            "observed": seen,
+            "reason": (
+                f"read when the host reported the case's last step (it would have been {found['verdict'].value}); the "
+                "server can't establish that no later case had acted by then, so this is not decided"
+            )[:2000],
+            "reason_code": "timing_not_established",
         }
 
     def _database(self, c: OutcomeCheck) -> dict[str, Any]:

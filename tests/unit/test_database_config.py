@@ -144,6 +144,6 @@ class TestStableVersions:
         process = services.repo.get_process(first["process"]["id"])
         content = BusinessProcessEngine._content(process)
         checks = [c["check"] for st in content["steps"] for c in st["postconditions"] if c["check"]]
-        assert len(checks) == 3 and all("db_path" in c and "database" not in c for c in checks)
+        assert len(checks) == 3 and all("db_path" in c and "database" not in c and "when" not in c for c in checks)
         again = services.processes.propose_process(ids["app"], proposal, HUMAN, 0.8, "r")
         assert again["created"] is False and again["process"]["version"] == 1

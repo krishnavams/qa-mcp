@@ -67,6 +67,11 @@ class ExecutionEngine:
         #: (e.g. ``business_acceptance``); ``message_note`` is appended to the message. A failing hook is reported in
         #: ``finish_hook_errors`` and never changes the run's outcome.
         self.finish_hooks: list[Callable[[TestRun, list[StepResult]], dict[str, Any]]] = []
+        #: Called as soon as one case of a run has a final result for every step, with (run, case, its results,
+        #: server_timed). ``server_timed`` is True only when the server ran the case itself and no later case had
+        #: started; host reports can't establish when an action happened. A hook may update ``run.summary`` in
+        #: place (the engine saves the run); a failing hook is logged and never changes the run.
+        self.case_done_hooks: list[Callable[[TestRun, TestCase, list[StepResult], bool], None]] = []
 
     # ------------------------------------------------------------------
     # plans
@@ -376,6 +381,7 @@ class ExecutionEngine:
                     completed = True
                     if failed_at is None:
                         passed_cases.add(tc.id)
+                    self._case_done(run, tc, server_timed=True)
                 finally:
                     # Never raises; an exception above (not a failed step) also keeps all evidence.
                     run.summary.setdefault("evidence", {})[tc.id] = case.finish(
@@ -511,9 +517,13 @@ class ExecutionEngine:
                 "provenance": provenance,
             }
         )
+        case_was_pending = self._case_state(list(pending.values()), rec.test_case_id) == "pending"
         self.ctx.repo.save_step_result(rec)
         self._block_unmet_dependents(run_id)
         results = self.ctx.repo.list_step_results(run_id)
+        if case_was_pending and self._case_state(results, rec.test_case_id) != "pending":
+            self._case_done(run, self.ctx.repo.get_test_case(rec.test_case_id), server_timed=False)
+            self.ctx.repo.save_run(run)
         remaining = sum(r.status is StepStatus.PENDING for r in results)
         if remaining:
             run = run.model_copy(update={"state": ExecutionState.IN_PROGRESS})
@@ -525,6 +535,14 @@ class ExecutionEngine:
                 remaining=remaining,
             )
         return self._finish_run(run, results)
+
+    def _case_done(self, run: TestRun, tc: TestCase, *, server_timed: bool) -> None:
+        results = [r for r in self.ctx.repo.list_step_results(run.id) if r.test_case_id == tc.id]
+        for hook in self.case_done_hooks:
+            try:
+                hook(run, tc, results, server_timed)
+            except Exception as exc:  # must never change or lose the run
+                log.warning("case-done hook failed", extra={"ctx": {"run": run.id, "case": tc.id, "error": str(exc)}})
 
     def _case_state(self, results: list[StepResult], test_case_id: str) -> str:
         """``passed``, ``not_passed`` or ``pending`` for one case of a run."""

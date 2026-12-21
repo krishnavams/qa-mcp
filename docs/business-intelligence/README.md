@@ -153,6 +153,8 @@ run, into each generated case that performs the step:
 | `ui` | a structured `Assertion` added to the case as its own assert step | Only a direct engine's own evaluation counts; a host-reported pass leaves it `unverified` |
 | `host` | `record_business_check_result` | For what the server cannot observe (an email, a letter). It can reject; it never accepts |
 
+`when` (database checks only): `end_of_run` (default) or `after_case` — see Limits.
+
 `expect.op`: `equals`, `not_equals`, `equals_number`, `matches`, `not_matches` (on the value), `exists`, `absent`,
 `count_equals` (on rows, requests or lines). Placeholders `{field:NAME}`, `{token}` and `{marker}` in `params`,
 `expect.value`, `har.url_contains`, `log.contains` and `ui.value` are filled from the scenario's own generated data;
@@ -193,9 +195,14 @@ Each change adds `execution` evidence (run id, outcome ids). Confidence caps (`h
 
 ### Limits
 
-* Checks are evaluated once, after the whole run. A check on an intermediate state that a later case changes
-  (e.g. "status is Pending Approval" after the submit step, when the checker approves later in the same run) would
-  be rejected; check what persists instead (the record exists, the request was made).
+* A check is read once. By default (`when: "end_of_run"`) that is after the whole run, so a check on an
+  intermediate state that a later case changes (e.g. "status is Pending Approval" after the submit step, when the
+  checker approves later in the same run) would be rejected. Mark such a database check `when: "after_case"`: it is
+  read as soon as the case that performs the step finishes. It is decided only when the server ran the case itself
+  (a direct engine runs cases one after another). In a host-reported run the reading is kept, with what it would have
+  decided, but the check stays `unverified` (`timing_not_established`): the host receives every step at once, so the
+  server can't establish that a later case hadn't already acted. Deciding a run again (`verify_business_outcome`)
+  reuses the reading and never reads the database again for such a check.
 * SQLite files and PostgreSQL databases are queried (decision Q1, extended to PostgreSQL). Other databases, APIs
   called directly (Q2) and message queues are not sources; such checks must be `host` checks and can never accept.
 * PostgreSQL values are compared as text: a `numeric` is its exact decimal text (`250000.50`), a date or timestamp

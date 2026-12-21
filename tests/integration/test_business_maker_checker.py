@@ -273,7 +273,7 @@ def _knowledge(svc, base: str) -> dict[str, str]:
     return {"app": app, **ids}
 
 
-def _process(svc, db: Path, base: str) -> str:
+def _process(svc, db: Path, base: str, pending_when: str | None = None) -> str:
     ids = _knowledge(svc, base)
     register_actors(svc, ids["app"])
     proposal = maker_checker_proposal(svc, ids)
@@ -307,9 +307,17 @@ def _process(svc, db: Path, base: str) -> str:
         ),
     ]
     stored = check("Application is stored", "SELECT id FROM applications WHERE customer = ?", Expectation(op="exists"))
+    submit_checks = [stored]
+    if pending_when:  # an intermediate state: the checker approves it later in the same run
+        pending = check(
+            "Application awaits approval",
+            "SELECT status FROM applications WHERE customer = ?",
+            Expectation(op="equals", value="Pending Approval"),
+        )
+        submit_checks.append(pending.model_copy(update={"when": pending_when}))
     steps = []
     for st in proposal.steps:
-        extra = {"submit": [stored], "approve": approve_checks}.get(st.key, [])
+        extra = {"submit": submit_checks, "approve": approve_checks}.get(st.key, [])
         conds = [Condition(description=c.description, kind="record", check=c) for c in extra]
         steps.append(st.model_copy(update={"postconditions": [*st.postconditions, *conds]}))
     proposal = proposal.model_copy(update={"steps": steps})
@@ -411,3 +419,27 @@ def test_business_defect_is_investigated_and_reproduced(svc, loan_app):
     rc = svc.investigator.analyse_root_cause(inv.id)["record"].payload
     assert rc["classification"] == "probable_defect", rc["hypotheses"]
     assert rc["root_cause_established"] is False  # one independent source (the database) is not a confirmation
+
+
+def test_intermediate_state_is_checked_right_after_the_case(svc, loan_app):
+    pid = _process(svc, loan_app.db, loan_app.base, pending_when="after_case")
+    scenario, done = _run(svc, pid, ScenarioKind.POSITIVE)
+    maker, checker = _outcomes(svc, done["run_id"], scenario)
+    pending = next(c for c in maker.checks if c.description == "Application awaits approval")
+    assert pending.verdict is AcceptanceVerdict.ACCEPTED and pending.observed == "Pending Approval"
+    assert pending.verification.value == "independently_verified"
+    assert "read right after the case, before any later case ran" in pending.reason
+    assert maker.verdict is checker.verdict is AcceptanceVerdict.ACCEPTED
+    with sqlite3.connect(loan_app.db) as con:  # the checker did approve it afterwards
+        assert con.execute("SELECT status FROM applications").fetchone()[0] == "Approved"
+    again = svc.outcomes.verify(done["run_id"])  # deciding again uses the reading; it does not read the DB again
+    assert again["business_acceptance"]["verdict"] == "accepted"
+
+
+def test_the_same_intermediate_check_at_end_of_run_is_rejected(svc, loan_app):
+    """Why 'after_case' exists: read at the end, the state the checker changed no longer holds."""
+    pid = _process(svc, loan_app.db, loan_app.base, pending_when="end_of_run")
+    scenario, done = _run(svc, pid, ScenarioKind.POSITIVE)
+    maker, _checker = _outcomes(svc, done["run_id"], scenario)
+    pending = next(c for c in maker.checks if c.description == "Application awaits approval")
+    assert pending.verdict is AcceptanceVerdict.REJECTED and pending.observed == "Approved"

@@ -415,7 +415,7 @@ class BusinessProcessEngine:
         """What a version is: the definition, without ids, timestamps or evidence wording."""
         order = {s.id: s.order for s in process.steps}
         steps = [
-            _without_unset_database(s.model_dump(exclude={"id", "evidence", "depends_on"}))
+            _without_new_defaults(s.model_dump(exclude={"id", "evidence", "depends_on"}))
             | {"depends_on": sorted(order[d] for d in s.depends_on)}
             for s in process.ordered_steps()
         ]
@@ -494,13 +494,20 @@ class BusinessProcessEngine:
         return "\n".join(lines)
 
 
-def _without_unset_database(step: dict[str, Any]) -> dict[str, Any]:
-    """Drop the outcome checks' ``database`` key when unset, so that adding the field (PostgreSQL support) does not
-    change the content hash of processes stored before it, which would make re-proposing them a new version."""
+#: Outcome-check fields added after processes were first stored, with their defaults. A check at its default is hashed
+#: without the key, so adding a field does not change the content hash of earlier processes (re-proposing an unchanged
+#: process would otherwise make a new version).
+_LATER_CHECK_DEFAULTS: dict[str, Any] = {"database": None, "when": "end_of_run"}
+
+
+def _without_new_defaults(step: dict[str, Any]) -> dict[str, Any]:
     for cond in [*step.get("preconditions", []), *step.get("postconditions", [])]:
         check = cond.get("check")
-        if check is not None and check.get("database") is None:
-            check.pop("database", None)
+        if check is None:
+            continue
+        for key, default in _LATER_CHECK_DEFAULTS.items():
+            if key in check and check[key] == default:
+                del check[key]
     return step
 
 
