@@ -63,6 +63,10 @@ class ExecutionEngine:
         #: Called for every finished test case with (case, its step results, run id); each returns knowledge updates
         #: reported with the run (e.g. the submission engine learning rules from a rejected valid submission).
         self.case_hooks: list[Callable[[TestCase, list[StepResult], str], list[dict[str, Any]]]] = []
+        #: Called once a run is finished and saved, with (run, all step results). Each returns extra result keys
+        #: (e.g. ``business_acceptance``); ``message_note`` is appended to the message. A failing hook is reported in
+        #: ``finish_hook_errors`` and never changes the run's outcome.
+        self.finish_hooks: list[Callable[[TestRun, list[StepResult]], dict[str, Any]]] = []
 
     # ------------------------------------------------------------------
     # plans
@@ -712,7 +716,7 @@ class ExecutionEngine:
         self.ctx.repo.save_run(run)
         who = f"executed by the server with {run.summary.get('engine')}" if direct else "reported by the host"
         basis = f" Pass basis: {pass_basis}." if pass_basis else ""
-        return result(
+        out = result(
             ExecutionState.EXECUTED,
             f"All steps {who}. Outcome: {outcome}.{basis}",
             run_id=run.id,
@@ -722,6 +726,17 @@ class ExecutionEngine:
             verification_counts=verification,
             rule_updates=rule_updates,
         )
+        for finish_hook in self.finish_hooks:
+            try:
+                extra = dict(finish_hook(run, results) or {})
+            except Exception as exc:  # the run's outcome is already decided and saved
+                log.warning("finish hook failed", extra={"ctx": {"run": run.id, "error": str(exc)}})
+                out.setdefault("finish_hook_errors", []).append(f"{type(exc).__name__}: {exc}")
+                continue
+            if note := extra.pop("message_note", None):
+                out["message"] = f"{out['message']} {note}"
+            out.update(extra)
+        return out
 
     def _update_rules(self, tc: TestCase, results: list[StepResult], run_id: str) -> list[dict[str, Any]]:
         """Decide rules from their *mapped assertion step* only (finding E).

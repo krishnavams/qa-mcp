@@ -110,6 +110,10 @@ ENGINES = [
         ],
     ),
     ("Business scenario intelligence", ["generate_business_scenarios"]),
+    (
+        "Business outcome validation",
+        ["verify_business_outcome", "record_business_check_result", "get_business_acceptance"],
+    ),
     ("Administration", ["get_server_status", "list_pending_approvals", "get_audit_log", "query_application_data"]),
 ]
 TIER = {

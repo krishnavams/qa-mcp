@@ -20,7 +20,8 @@ from coded_autonomous_qa import __version__
 from coded_autonomous_qa.adapters.browser import engine_names, get_engine
 from coded_autonomous_qa.adapters.framework import ReadOnlyQueryError, locate_skill, run_readonly_query
 from coded_autonomous_qa.adapters.host_tools import ProfileError, load_profile
-from coded_autonomous_qa.business.models import KnowledgeOrigin, ProcessProposal, ScenarioKind
+from coded_autonomous_qa.business.models import AcceptanceVerdict, KnowledgeOrigin, ProcessProposal, ScenarioKind
+from coded_autonomous_qa.business.outcomes import OutcomeValidator
 from coded_autonomous_qa.business.process import BusinessProcessEngine
 from coded_autonomous_qa.business.scenarios import ScenarioPlanner
 from coded_autonomous_qa.config import PermissionMode, Settings, get_settings
@@ -122,6 +123,7 @@ class Services:
         self.regression = RegressionEngine(self.ctx, self.execution)
         self.processes = BusinessProcessEngine(self.ctx)
         self.scenarios = ScenarioPlanner(self.ctx, self.execution, self.bugs)
+        self.outcomes = OutcomeValidator(self.ctx, self.execution)
 
 
 def _mask_output(out: dict[str, Any]) -> dict[str, Any]:
@@ -983,6 +985,37 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         actors, preconditions, test data needs by secret name, expected outcomes, verification points, evidence, risk,
         limitations) plus the kinds that could not be built and why. Nothing is executed."""
         return svc.scenarios.generate(process_id, kinds, max_per_kind, version)
+
+    @tool("discovery", RECORDING)
+    def verify_business_outcome(run_id: str) -> dict[str, Any]:
+        """Decide (again) the business outcome of a finished run from its outcome checks: read-only queries of an
+        allow-listed SQLite database, the captured HAR and backend log, UI assertions and host checks. Each case is
+        accepted (every required check independently verified), rejected, unverified (no check, source not
+        configured, evidence missing, only host-reported) or blocked (the step under test was never reached). The
+        execution outcome is reported separately and is never taken as acceptance. Updates the process, step and
+        transition status from independently verified evidence only."""
+        return svc.outcomes.verify(run_id)
+
+    @tool("discovery", RECORDING)
+    def record_business_check_result(
+        run_id: str,
+        test_case_id: str,
+        check_id: Annotated[str, Field(description="An outcome check with source 'host'.")],
+        verdict: Annotated[Literal["accepted", "rejected"], Field(description="What the host observed.")],
+        observed: Annotated[str | None, Field(max_length=1000)] = None,
+        note: Annotated[str, Field(max_length=1000)] = "",
+    ) -> dict[str, Any]:
+        """Report the result of a 'host' outcome check (one the server cannot observe itself). Stored as
+        host_reported: a rejection rejects the case; an acceptance leaves it unverified, never accepted."""
+        return svc.outcomes.record_host_check(
+            run_id, test_case_id, check_id, AcceptanceVerdict(verdict), observed, note
+        )
+
+    @tool("discovery", READ_ONLY)
+    def get_business_acceptance(run_id: str) -> dict[str, Any]:
+        """The execution outcome and the business acceptance of a run, side by side, with every check's expected and
+        observed value, verification level, reason and evidence."""
+        return svc.outcomes.acceptance(run_id)
 
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:

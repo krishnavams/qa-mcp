@@ -111,6 +111,14 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 |---|---|---|---|
 | `generate_business_scenarios` | discovery | `process_id`*, `kinds`, `max_per_kind`, `version` | Plan business test scenarios from a stored process: positive, negative, boundary, role-based, maker-checker, state transition, cross-module, duplicate submission, failure/recovery and authorization. Each actor segment is its own test case, and later segments depend on earlier ones. State-changing steps are flagged, so running the plan needs a person's approval. Returns a planned plan id and the scenarios (objective, actors, preconditions, test data needs by secret name, expected outcomes, verification points, evidence, risk, limitations) plus the kinds that could not be built and why. Nothing is executed. |
 
+## Business outcome validation
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `verify_business_outcome` | discovery | `run_id`* | Decide (again) the business outcome of a finished run from its outcome checks: read-only queries of an allow-listed SQLite database, the captured HAR and backend log, UI assertions and host checks. Each case is accepted (every required check independently verified), rejected, unverified (no check, source not configured, evidence missing, only host-reported) or blocked (the step under test was never reached). The execution outcome is reported separately and is never taken as acceptance. Updates the process, step and transition status from independently verified evidence only. |
+| `record_business_check_result` | discovery | `run_id`*, `test_case_id`*, `check_id`*, `verdict`*, `observed`, `note` | Report the result of a 'host' outcome check (one the server cannot observe itself). Stored as host_reported: a rejection rejects the case; an acceptance leaves it unverified, never accepted. |
+| `get_business_acceptance` | discovery | `run_id`* | The execution outcome and the business acceptance of a run, side by side, with every check's expected and observed value, verification level, reason and evidence. |
+
 ## Administration
 
 | Tool | Tier | Parameters | Description |

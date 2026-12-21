@@ -1,6 +1,6 @@
 # Business Intelligence & Business Outcome Validation: Phase 0 design
 
-Status: **Phase 0 approved (decisions Q1–Q6 as recommended). Phases 1 and 2 implemented**, see [README.md](README.md). Phases 3–5 not started.
+Status: **Phase 0 approved (decisions Q1–Q6 as recommended). Phases 1–3 implemented**, see [README.md](README.md). Phases 4–5 not started.
 
 Phase 1 differences from this design: the actor's login is `login_ref` (a secret *name*), because a field named `credential_ref` is masked by the output masking; the process content hash excludes ids, timestamps and evidence wording so that re-proposing the same definition is idempotent; `Condition.check` waits for Phase 3 (`OutcomeCheck`).
 
@@ -249,6 +249,25 @@ As implemented, Phase 2 differs from this plan in these points:
 | `server.py` | `verify_business_outcome(run_id)` (RECORDING: re-evaluates, for example after a DB became reachable), `record_business_check_result` (RECORDING, host-reported, always `host_reported`), `get_business_acceptance(run_id)` (READ_ONLY) |
 | `tests/unit/test_business_outcomes.py` | Each required case below |
 | `tests/integration/test_business_maker_checker.py` | Synthetic maker-checker app (`http.server` + SQLite file, inside `tests/`) driven by Playwright |
+
+As implemented, Phase 3 differs from this plan in these points:
+
+* Checks live in `TestCase.context["outcome_checks"]`, not in a new `TestCase` field: a new field would change the
+  content hash of every stored plan, and `knowledge.models` would have to import `business.models`.
+* Checks are declared once, on the process steps' postconditions (`Condition.check`), filled with the scenario's own
+  data (`{field:NAME}`, `{token}`, `{marker}`) and inverted for steps a scenario expects to be refused.
+* `OutcomeValidator` is a new `ExecutionEngine.finish_hooks` entry, not a `case_hooks` entry: scenario and run
+  verdicts need every case. It runs after the run is saved as executed and cannot change its outcome; a failing hook is
+  reported in `finish_hook_errors`.
+* An unavailable source makes a check `unverified` (`source_not_configured`, `artifact_missing`, `artifact_corrupt`,
+  `query_failed`, `awaiting_host`, `not_independently_verified`); `blocked` is kept for a case that was not reached.
+* The schema stays version 4: `business_outcomes` is created when the database is opened (`CREATE TABLE IF NOT
+  EXISTS`), with no data migration.
+* The evidence recorder keeps a passing case's HAR / backend log when one of its checks needs them.
+* To let the direct-engine end-to-end test find the maker's item, Q3's "then search" is implemented: an observed
+  search field on the entry screen plus the observed control of the navigation edge. `forms.click_step` now targets a
+  link control by role `link` (it always used `button`).
+* Checks are evaluated once, after the run, so intermediate states a later case changes can't be checked (documented).
 
 Required tests (from your brief): all steps passed but no business assertion → `unverified`; UI passed but the
 expected record is missing in the DB → `rejected`; wrong status transition → `rejected`; wrong financial amount

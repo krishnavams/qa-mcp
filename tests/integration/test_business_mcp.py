@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 from mcp import Client
 
-from coded_autonomous_qa.business.models import KnowledgeOrigin, ScenarioKind
+from coded_autonomous_qa.business.models import Condition, KnowledgeOrigin, OutcomeCheck, ScenarioKind
 from coded_autonomous_qa.knowledge import SQLiteKnowledgeRepository
+from coded_autonomous_qa.knowledge.models import StepStatus
 from coded_autonomous_qa.server import create_server
 from tests.conftest import make_settings
 from tests.unit.business_support import build_app, maker_checker_proposal, register_actors
@@ -19,7 +20,13 @@ BUSINESS_TOOLS = {
     "get_business_process": False,
     "list_business_processes": False,
     "generate_business_scenarios": True,
+    "verify_business_outcome": True,
+    "record_business_check_result": True,
+    "get_business_acceptance": False,
 }
+
+
+OUTCOME_TOOLS = {"verify_business_outcome", "record_business_check_result", "get_business_acceptance"}
 
 
 def data(result) -> dict:
@@ -113,7 +120,7 @@ async def test_process_lifecycle_over_mcp_is_audited_and_never_verified(server):
         resources = await c.read_resource(f"qa://applications/{ids['app']}/processes")
         assert "Loan application approval" in resources.contents[0].text
     audited = {e["tool"] for e in svc.repo.list_audit(100)}
-    assert set(BUSINESS_TOOLS) - {"generate_business_scenarios"} <= audited  # audited in the scenario test
+    assert set(BUSINESS_TOOLS) - {"generate_business_scenarios", *OUTCOME_TOOLS} <= audited  # audited elsewhere
 
 
 async def test_business_scenarios_over_mcp_are_planned_audited_and_gated(server):
@@ -150,3 +157,51 @@ async def test_business_scenarios_over_mcp_are_planned_audited_and_gated(server)
         assert bad.is_error or bad.structured_content.get("error_code") == "validation_error"
     assert svc.repo.list_runs(ids["app"]) == []
     assert "generate_business_scenarios" in {e["tool"] for e in svc.repo.list_audit(100)}
+
+
+async def test_business_outcome_tools_over_mcp(server):
+    mcp, svc = server
+    ids = build_app(svc)
+    register_actors(svc, ids["app"])
+    proposal = maker_checker_proposal(svc, ids)
+    letter = OutcomeCheck(description="The customer is sent an approval letter", source="host")
+    steps = [
+        st.model_copy(
+            update={"postconditions": [*st.postconditions, Condition(description=letter.description, check=letter)]}
+        )
+        if st.key == "approve"
+        else st
+        for st in proposal.steps
+    ]
+    pid = svc.processes.propose_process(
+        ids["app"], proposal.model_copy(update={"steps": steps}), KnowledgeOrigin.HUMAN_DECLARED, 0.8, "REQ"
+    )["process"]["id"]
+    out = svc.scenarios.generate(pid, [ScenarioKind.POSITIVE])
+    first = svc.execution.start_run(out["plan_id"])
+    svc.execution.decide_approval(first["approval_id"], True, "tester")
+    rid = svc.execution.start_run(out["plan_id"], approval_id=first["approval_id"])["run_id"]
+    checker = svc.repo.get_test_case(out["scenarios"][0]["test_case_ids"][-1])
+    check_id = checker.context["outcome_checks"][0]["id"]
+    async with Client(mcp) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        record = tools["record_business_check_result"].input_schema
+        assert set(record["required"]) == {"run_id", "test_case_id", "check_id", "verdict"}
+        assert set(record["properties"]["verdict"]["enum"]) == {"accepted", "rejected"}
+        early = data(await c.call_tool("verify_business_outcome", {"run_id": rid}))
+        assert early["execution_state"] == "blocked" and early["error_code"] == "run_not_finished"
+        for r in svc.repo.list_step_results(rid):
+            svc.execution.record_step_result(rid, r.step_id, StepStatus.PASSED, "browser", actual="ok")
+        acc = data(await c.call_tool("get_business_acceptance", {"run_id": rid}))
+        assert acc["execution_outcome"] == "passed" and acc["business_acceptance"]["verdict"] == "unverified"
+        args = {"run_id": rid, "test_case_id": checker.id, "check_id": check_id}
+        held = data(await c.call_tool("record_business_check_result", {**args, "verdict": "accepted", "note": "seen"}))
+        assert held["business_acceptance"]["verdict"] == "unverified"  # the host's word never accepts
+        no = data(await c.call_tool("record_business_check_result", {**args, "verdict": "rejected"}))
+        assert no["business_acceptance"]["verdict"] == "rejected"
+        bad = await c.call_tool("record_business_check_result", {**args, "verdict": "blocked"})
+        assert bad.is_error or bad.structured_content.get("error_code") == "validation_error"
+        again = data(await c.call_tool("verify_business_outcome", {"run_id": rid}))
+        assert again["business_acceptance"]["verdict"] == "rejected"
+        missing = data(await c.call_tool("get_business_acceptance", {"run_id": "run_nope"}))
+        assert missing["error_code"] == "not_found"
+    assert {e["tool"] for e in svc.repo.list_audit(200)} >= OUTCOME_TOOLS

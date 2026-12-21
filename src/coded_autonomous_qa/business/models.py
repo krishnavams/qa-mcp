@@ -14,11 +14,15 @@ A business process is a claim about *why* and *by whom* screens are used, not a 
 
 from __future__ import annotations
 
+import re
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from typing import Any
 
 from pydantic import Field, model_validator
 
 from coded_autonomous_qa.knowledge.models import (
+    Assertion,
     Evidence,
     EvidenceKind,
     RuleStatus,
@@ -67,6 +71,198 @@ def check_truthful(
         raise ValueError(f"A declared {what} has confidence of at most {DECLARED_CONFIDENCE_CAP} until executed.")
 
 
+# ----------------------------------------------------------------------------- outcome checks (phase 3)
+class OutcomeSource(StrEnum):
+    UI = "ui"  # a structured UI assertion step added to the case (independently verified only by direct engines)
+    DATABASE = "database"  # a read-only SELECT on an allow-listed SQLite file (CODED_QA_APP_DB_PATHS)
+    API_HAR = "api_har"  # requests in the case's HAR, as captured by the server
+    BACKEND_LOG = "backend_log"  # lines in the case's backend-log window, as collected by the server
+    HOST = "host"  # reported by the host with record_business_check_result: never more than host_reported
+
+
+class ExpectOp(StrEnum):
+    EQUALS = "equals"  # first column of the single row (text) equals value
+    NOT_EQUALS = "not_equals"
+    EQUALS_NUMBER = "equals_number"  # Decimal comparison within tolerance (never float, never eval)
+    MATCHES = "matches"  # regular expression search on the text
+    NOT_MATCHES = "not_matches"
+    EXISTS = "exists"  # at least one row / request / log line
+    ABSENT = "absent"  # none
+    COUNT_EQUALS = "count_equals"  # exactly ``value`` rows / requests / lines
+
+
+_NEEDS_VALUE = {
+    ExpectOp.EQUALS,
+    ExpectOp.NOT_EQUALS,
+    ExpectOp.EQUALS_NUMBER,
+    ExpectOp.MATCHES,
+    ExpectOp.NOT_MATCHES,
+    ExpectOp.COUNT_EQUALS,
+}
+#: Ops that count matches; the only ones that make sense for HAR entries and log lines.
+COUNT_OPS = frozenset({ExpectOp.EXISTS, ExpectOp.ABSENT, ExpectOp.COUNT_EQUALS})
+#: The opposite of each op, used for scenarios that expect a refusal ("the postcondition must not hold").
+INVERSE_OP = {
+    ExpectOp.EQUALS: ExpectOp.NOT_EQUALS,
+    ExpectOp.NOT_EQUALS: ExpectOp.EQUALS,
+    ExpectOp.MATCHES: ExpectOp.NOT_MATCHES,
+    ExpectOp.NOT_MATCHES: ExpectOp.MATCHES,
+    ExpectOp.EXISTS: ExpectOp.ABSENT,
+    ExpectOp.ABSENT: ExpectOp.EXISTS,
+}
+
+
+def decimal_of(value: Any) -> Decimal | None:
+    try:
+        d = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() else None
+
+
+class Expectation(Strict):
+    op: ExpectOp
+    value: str | None = Field(default=None, max_length=2000)
+    tolerance: str | None = Field(default=None, description="Absolute tolerance for equals_number, e.g. '0.01'.")
+
+    @model_validator(mode="after")
+    def _valid(self) -> Expectation:
+        if self.op in _NEEDS_VALUE and self.value is None:
+            raise ValueError(f"'{self.op.value}' needs a value.")
+        if self.op in (ExpectOp.EXISTS, ExpectOp.ABSENT) and self.value is not None:
+            raise ValueError(f"'{self.op.value}' takes no value.")
+        if self.op is ExpectOp.EQUALS_NUMBER and decimal_of(self.value) is None and "{" not in (self.value or ""):
+            raise ValueError("equals_number needs a decimal value (or a placeholder).")
+        if self.op is ExpectOp.COUNT_EQUALS and not str(self.value).isdigit():
+            raise ValueError("count_equals needs a non-negative integer.")
+        if self.op in (ExpectOp.MATCHES, ExpectOp.NOT_MATCHES):
+            if len(self.value or "") > 500:
+                raise ValueError("A pattern may have at most 500 characters.")
+            try:
+                re.compile(self.value or "")
+            except re.error as exc:
+                raise ValueError(f"Invalid pattern: {exc}") from exc
+        if self.tolerance is not None:
+            tol = decimal_of(self.tolerance)
+            if self.op is not ExpectOp.EQUALS_NUMBER or tol is None or tol < 0:
+                raise ValueError("tolerance is a non-negative decimal and only applies to equals_number.")
+        return self
+
+    def describe(self) -> str:
+        tol = f" (±{self.tolerance})" if self.tolerance else ""
+        return f"{self.op.value} {self.value!r}{tol}" if self.value is not None else self.op.value
+
+
+class HarMatch(Strict):
+    url_contains: str = Field(min_length=1, max_length=500)
+    method: str | None = Field(default=None, pattern="^(GET|POST|PUT|PATCH|DELETE)$")
+    status: int | None = Field(default=None, ge=100, le=599, description="Only responses with this status count.")
+
+
+class LogMatch(Strict):
+    contains: str = Field(min_length=1, max_length=500, description="Literal text a log line must contain.")
+
+
+class OutcomeCheck(Strict):
+    """A machine-checkable business expectation, decided by the server after the case ran.
+
+    Placeholders, replaced when scenarios are planned: ``{marker}`` (the scenario's unique generated value),
+    ``{token}`` (its test data token) and ``{field:<name>}`` (the value the scenario typed into that field). They are
+    whole query parameters or literal text, never SQL."""
+
+    id: str = Field(default_factory=lambda: new_id("chk"))
+    description: str = Field(min_length=3, max_length=1000)
+    source: OutcomeSource
+    ui: Assertion | None = None
+    query: str | None = Field(default=None, max_length=4000)
+    params: list[str | int | float] = Field(default_factory=list, max_length=20)
+    db_path: str | None = Field(default=None, max_length=1000)
+    har: HarMatch | None = None
+    log: LogMatch | None = None
+    expect: Expectation | None = None
+    required: bool = True
+    step_id: str | None = Field(default=None, description="Set by the server: the UI assertion step of this check.")
+    process_step_id: str | None = Field(default=None, description="Set by the server: the step this check decides.")
+
+    @model_validator(mode="after")
+    def _shape(self) -> OutcomeCheck:
+        allowed = {
+            OutcomeSource.UI: {"ui"},
+            OutcomeSource.DATABASE: {"query", "db_path", "expect"},
+            OutcomeSource.API_HAR: {"har", "expect"},
+            OutcomeSource.BACKEND_LOG: {"log", "expect"},
+            OutcomeSource.HOST: {"expect"},
+        }[self.source]
+        for name in ("ui", "query", "db_path", "har", "log", "expect"):
+            present = getattr(self, name) is not None
+            if present and name not in allowed:
+                raise ValueError(f"A {self.source.value} check takes no '{name}'.")
+            optional = name == "expect" and self.source is OutcomeSource.HOST
+            if not present and name in allowed and not optional:
+                raise ValueError(f"A {self.source.value} check needs '{name}'.")
+        if self.params and self.source is not OutcomeSource.DATABASE:
+            raise ValueError("Only database checks take params.")
+        if self.source is OutcomeSource.DATABASE and not re.match(r"^\s*(select|with)\b", self.query or "", re.I):
+            raise ValueError("A database check runs a single read-only SELECT.")
+        if self.source in (OutcomeSource.API_HAR, OutcomeSource.BACKEND_LOG) and self.expect.op not in COUNT_OPS:
+            raise ValueError(f"A {self.source.value} check counts matches: use exists, absent or count_equals.")
+        return self
+
+
+class AcceptanceVerdict(StrEnum):
+    ACCEPTED = "accepted"  # every required check held, verified by the server itself
+    REJECTED = "rejected"  # a required check did not hold
+    UNVERIFIED = "unverified"  # no business assertion, or no trustworthy source for one
+    BLOCKED = "blocked"  # the case did not get far enough for its business outcome to mean anything
+
+
+class CheckResult(Strict):
+    check_id: str
+    description: str
+    source: OutcomeSource
+    required: bool = True
+    process_step_id: str | None = None
+    verdict: AcceptanceVerdict
+    verification: VerificationLevel = VerificationLevel.UNVERIFIED
+    expected: str = ""
+    observed: str | None = Field(default=None, max_length=1000, description="Masked.")
+    reason: str = Field(default="", max_length=2000)
+    reason_code: str | None = None
+    evidence_refs: list[str] = Field(default_factory=list)
+
+
+class BusinessOutcome(Strict):
+    """The business verdict for one executed test case, kept apart from its execution outcome."""
+
+    id: str = Field(default_factory=lambda: new_id("bout"))
+    run_id: str
+    test_case_id: str
+    scenario_id: str | None = None
+    scenario_kind: str | None = None
+    process_id: str | None = None
+    process_version: int | None = None
+    expects_refusal: bool = False
+    attempted_step_id: str | None = Field(default=None, description="The process step a refusal scenario attempted.")
+    execution_outcome: str = Field(description="passed | failed | incomplete, from the case's step results.")
+    verdict: AcceptanceVerdict
+    checks: list[CheckResult] = Field(default_factory=list)
+    reason: str = Field(max_length=4000)
+    evaluated_at: str = Field(default_factory=utcnow)
+
+    @model_validator(mode="after")
+    def _honest(self) -> BusinessOutcome:
+        required = [c for c in self.checks if c.required]
+        if self.verdict is AcceptanceVerdict.ACCEPTED and not (
+            required
+            and all(
+                c.verdict is AcceptanceVerdict.ACCEPTED and c.verification is VerificationLevel.INDEPENDENTLY_VERIFIED
+                for c in required
+            )
+        ):
+            raise ValueError("A business outcome is accepted only when every required check is independently verified.")
+        return self
+
+
 class BusinessActor(Strict):
     """Someone who takes part in business processes, with the business actions they may and may not take."""
 
@@ -104,6 +300,9 @@ class Condition(Strict):
     kind: str = Field(default="free_text", pattern="^(state|data|role|record|free_text)$")
     entity: str | None = Field(default=None, max_length=120, description="Business entity, e.g. 'application'.")
     state: str | None = Field(default=None, max_length=120, description="Business state, for kind 'state'.")
+    check: OutcomeCheck | None = Field(
+        default=None, description="How the server decides this condition after a run (postconditions only)."
+    )
 
 
 class BusinessState(Strict):
@@ -282,9 +481,9 @@ class BusinessScenario(Strict):
     """A business test scenario: why it exists, who takes part, what it needs and what must be true afterwards.
 
     Its steps are ordinary test cases in one plan (one case per actor segment, in order). ``expected_outcomes`` and
-    ``verification_points`` are expectations stated in business terms. They are not assertions: nothing here is
-    checked automatically until outcome checks decide it (a later phase), so a run whose steps pass is never, by
-    itself, a business acceptance."""
+    ``verification_points`` are expectations stated in business terms. They are not assertions: only the outcome
+    checks declared on the process steps' postconditions are checked automatically, so a run whose steps pass is
+    never, by itself, a business acceptance."""
 
     id: str = Field(default_factory=lambda: new_id("scn"))
     process_id: str
@@ -308,6 +507,7 @@ class BusinessScenario(Strict):
     verification_points: list[str] = Field(default_factory=list)
     required_evidence: list[str] = Field(default_factory=list)
     state_changing: bool = False
+    outcome_check_count: int = Field(default=0, ge=0, description="Machine-checkable outcome checks in its cases.")
     risk: RiskLevel
     risk_reasons: list[str] = Field(min_length=1)
     limitations: list[str] = Field(default_factory=list)

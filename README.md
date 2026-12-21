@@ -40,6 +40,7 @@ Screens and rules say *what* the application does; business processes say *why* 
 - **Claims stay claims.** A navigation path or a stated requirement is stored `inferred`; facts and claims are reported separately, and nothing is `verified` until an executed scenario's business outcome is checked by the server.
 - **Versioned.** Every changed definition is kept as a new version.
 - **Business scenarios.** `generate_business_scenarios` plans positive, negative, boundary, role-based, maker-checker, state-transition, cross-module, duplicate-submission, failure/recovery and authorization scenarios from a process: one test case per actor, later cases blocked when an earlier one fails, and any state-changing step gated by a person's approval.
+- **Business outcome validation.** Passing steps are not an acceptance. After a run, each business case gets its own verdict — `accepted`, `rejected`, `unverified` or `blocked` — from outcome checks the server evaluates itself: a read-only query of the application's SQLite database (amounts compared as decimals with a tolerance), requests in the captured HAR, backend log lines, structured UI assertions. A check the server cannot make (source not configured, evidence missing, reported only by the host) leaves the case `unverified`, never `accepted`. Reports show the execution outcome and the business acceptance side by side.
 
 ## How it works (one paragraph)
 
@@ -89,7 +90,7 @@ Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-inte
 | [docs/tools.md](docs/tools.md) | Every MCP tool, resource and prompt (generated from the server) |
 | [docs/workflows.md](docs/workflows.md) | Example QA workflows, step by step |
 | [docs/evidence.md](docs/evidence.md) | Defect evidence and video capture: engines, storage, retention, redaction, backend logs, tools |
-| [docs/business-intelligence/README.md](docs/business-intelligence/README.md) | Business process and scenario intelligence: actors, processes, states, transitions, scenarios (design in `design.md`) |
+| [docs/business-intelligence/README.md](docs/business-intelligence/README.md) | Business process, scenario and outcome intelligence: actors, processes, states, transitions, scenarios, business acceptance (design in `design.md`) |
 | [docs/autonomous-bug-investigator/README.md](docs/autonomous-bug-investigator/README.md) | Autonomous Bug Investigator: lifecycle, tools, safety gates, report (design in `design.md`) |
 | [docs/security.md](docs/security.md) | Threat model and every safety control |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |

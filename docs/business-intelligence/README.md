@@ -1,12 +1,12 @@
 # Business process intelligence
 
 QA-MCP learns screens, fields, navigation and business rules. This layer adds **why** and **by whom** those screens
-are used: business actors, end-to-end processes, business states and the transitions between them. It is the base
-for business scenarios and business outcome validation (later phases, see [design.md](design.md)).
+are used: business actors, end-to-end processes, business states and the transitions between them, the scenarios
+planned from them, and the business verdict of a run (design: [design.md](design.md)).
 
-Status: **Phases 1 and 2 implemented**: actors, processes, versioning and links to discovered knowledge (Phase 1), and
-business scenarios planned from a process (Phase 2). Nothing in this layer executes anything; scenario plans run
-through `execute_test_plan` with the usual approval and safety gates.
+Status: **Phases 1–3 implemented**: actors, processes, versioning and links to discovered knowledge (Phase 1),
+business scenarios planned from a process (Phase 2), and business outcome validation (Phase 3). Nothing in this layer
+executes anything itself; scenario plans run through `execute_test_plan` with the usual approval and safety gates.
 
 ## The rule that matters
 
@@ -17,7 +17,7 @@ it. So every actor, process, step and transition has a status with the same mean
 |---|---|---|
 | `inferred` | A claim: derived from navigation, proposed by the host, or declared as a requirement | Every new actor, process, step and transition |
 | `observed` | Seen in the application (actors, steps, transitions only; **never a whole process**) | Needs non-claim evidence; a host-inferred item can't be observed |
-| `verified` / `refuted` | The business outcome was checked by the server in an executed scenario | Needs `independently_verified` execution evidence (Phase 3); the models refuse anything less |
+| `verified` / `refuted` | The business outcome was checked by the server in an executed scenario | Needs `independently_verified` execution evidence (see *Business outcome validation*); the models refuse anything less |
 
 `origin` records where a claim came from: `discovered` (the server derived it from observed knowledge),
 `host_inferred` (the host's own reasoning; confidence capped at 0.6) or `human_declared` (a requirement a person
@@ -96,14 +96,19 @@ How the steps are made:
   `${secret:<login_ref>_USERNAME}` / `${secret:<login_ref>_PASSWORD}`. No POM name or selector is invented.
 * Each actor segment is its own test case, so each actor gets a fresh browser context. A later case lists the earlier
   ones in `context.depends_on_case_ids`.
-* A later actor finds the earlier actor's item by the scenario's unique test data (decision Q3). That is a free-form
-  step: direct Playwright/Selenium engines report it blocked, and the scenario lists this as a limitation.
+* A later actor finds the earlier actor's item by the scenario's unique test data (decision Q3): when the screen that
+  leads to the item's screen has an observed search field (type `search`, or named/labelled search, find, filter,
+  query, `q`), the case types the unique value there, presses the observed submit control and clicks the observed
+  control of the navigation edge (e.g. `click 'Open'`). Otherwise it is a free-form step, which direct
+  Playwright/Selenium engines report blocked, and the scenario lists this as a limitation.
 * A process step with no observed component becomes a free-form step, with a limitation.
 * Clicks (and free-form steps) of a state-changing step are flagged `destructive`.
 
-What the scenarios do **not** do: expected business outcomes are expectations, not assertions. For a scenario that
-expects a refusal, steps that pass show only that the steps could be performed; whether the business refused is for
-outcome checks (Phase 3) to decide. Passing steps are never a business acceptance. Cleanup is documentation only.
+What the scenarios do **not** do: `expected_outcomes` are expectations in business terms, not assertions. Only the
+outcome checks declared on the process steps' postconditions are evaluated (next section); a scenario without any
+says so in its limitations (`outcome_check_count` 0) and its cases end `unverified`. For a scenario that expects a
+refusal, steps that pass show only that the steps could be performed. Passing steps are never a business
+acceptance. Cleanup is documentation only.
 
 ### Safety and dependency rules in the execution engine
 
@@ -118,11 +123,90 @@ outcome checks (Phase 3) to decide. Passing steps are never a business acceptanc
   (`dependency_pending`); once a dependency ends without passing, the server blocks the dependents' unreported steps
   (provenance `reporter: server, reason: dependency_not_met`) and refuses reports for them (`dependency_not_met`).
 
+## Business outcome validation
+
+A run's **execution outcome** (did the steps pass?) and its **business acceptance** (did the application produce the
+right business result?) are reported separately. When a run with business test cases finishes, the server decides,
+for every case, from the case's outcome checks:
+
+| Verdict | Means |
+|---|---|
+| `accepted` | Every required check held and was **independently verified** by the server. Nothing else is accepted. |
+| `rejected` | A required check did not hold (a missing record, a wrong status, an amount outside its tolerance, a request that was not made, a refusal that did not happen). |
+| `unverified` | Not decided: no check is defined, a source is not configured, evidence is missing or failed its hash check, a value check matched no or several rows, or a check held only by the host's word. |
+| `blocked` | The case did not get as far as its business outcome depends on (a step before it failed or was blocked). For a refusal, only the steps *before* the attempt must pass; the attempt itself may fail. |
+
+A scenario's verdict combines its cases (rejected > blocked > unverified > accepted).
+
+### Outcome checks
+
+Checks are declared on a process step's postconditions (`Condition.check`, an `OutcomeCheck`) and copied, ready to
+run, into each generated case that performs the step:
+
+| `source` | Evaluated by the server from | Notes |
+|---|---|---|
+| `database` | `query` (one SELECT/WITH) with `params` on `db_path`, which must be listed in `CODED_QA_APP_DB_PATHS`; opened read-only with an authorizer | Value ops compare the first column of exactly one row; `equals_number` uses decimals (never floats) within `tolerance` |
+| `api_har` | the case's HAR artifact, hash-verified: requests whose URL contains `url_contains`, optionally with `method` and response `status` | Counting ops only. A host-supplied HAR can reject, not accept |
+| `backend_log` | the case's backend-log window, hash-verified: lines containing `contains` | Counting ops only |
+| `ui` | a structured `Assertion` added to the case as its own assert step | Only a direct engine's own evaluation counts; a host-reported pass leaves it `unverified` |
+| `host` | `record_business_check_result` | For what the server cannot observe (an email, a letter). It can reject; it never accepts |
+
+`expect.op`: `equals`, `not_equals`, `equals_number`, `matches`, `not_matches` (on the value), `exists`, `absent`,
+`count_equals` (on rows, requests or lines). Placeholders `{field:NAME}`, `{token}` and `{marker}` in `params`,
+`expect.value`, `har.url_contains`, `log.contains` and `ui.value` are filled from the scenario's own generated data;
+a check that needs a value the scenario doesn't have is left out, with a limitation.
+
+For a step a scenario expects to be **refused**, its checks are inverted (`equals` → `not_equals`, `exists` →
+`absent`, `matches` → `not_matches`): the postcondition must *not* hold. A check with no opposite (`equals_number`,
+`count_equals`), a UI check, and a check an earlier case of the same scenario already established are not used for
+the refusal; each is listed as a limitation.
+
+The evidence recorder keeps the HAR and backend log of a passing case when one of its checks needs them
+(`context.outcome_evidence_kinds`); otherwise those heavy artifacts are still kept for failed cases only.
+
+### Tools
+
+| Tool | Does |
+|---|---|
+| `verify_business_outcome` | Decides a finished run again (for example after `CODED_QA_APP_DB_PATHS` was configured). Refuses an unfinished run (`run_not_finished`). |
+| `record_business_check_result` | The host's result for a `host` check: `accepted` (stays `unverified`) or `rejected`. Stored as `host_reported`; evaluated when the run finishes. |
+| `get_business_acceptance` | Execution outcome and business acceptance side by side, with each check's expected and observed value, verification, reason and evidence. |
+
+The last result of a run (`record_step_result` or a direct `execute_test_plan`) carries `business_acceptance` and says
+so in its message. `generate_execution_report` adds *Execution outcome* and *Business acceptance* sections, only for
+runs with business cases; other runs and reports are unchanged.
+
+### What it changes in the knowledge base
+
+Only `independently_verified` check results move statuses (business states are never inferred from a host's word):
+
+* a process **step** becomes `verified` when its own checks held in an accepted case, `refuted` when one did not hold;
+* the **process** becomes `verified` when every case of a positive (end-to-end) scenario was accepted, `refuted` when
+  one was rejected by an independently verified check;
+* a **transition** becomes `refuted` when its step is refuted or a refusal attempt of it was not refused, `verified`
+  when its step is verified and, if it forbids actors, a refusal attempt was accepted.
+
+Each change adds `execution` evidence (run id, outcome ids). Confidence caps (`host_inferred` 0.6, `human_declared`
+0.8) still apply; no new process version is created.
+
+### Limits
+
+* Checks are evaluated once, after the whole run. A check on an intermediate state that a later case changes
+  (e.g. "status is Pending Approval" after the submit step, when the checker approves later in the same run) would
+  be rejected; check what persists instead (the record exists, the request was made).
+* Only SQLite files are queried (decision Q1). Other databases, APIs called directly (Q2) and message queues are not
+  sources; such checks must be `host` checks and can never accept.
+* Cleanup is never run; reversing a transaction is not attempted.
+
 ## Storage
 
 Scenarios add no tables: their cases are ordinary test cases (origin `business_process`) whose `context` holds
-the scenario id, kind, process id and version, step ids, actor, test data token, `expects_refusal` and
-`depends_on_case_ids`.
+the scenario id, kind, process id and version, step ids, actor, test data token, `expects_refusal`,
+`depends_on_case_ids`, and for outcome validation `outcome_checks`, `outcome_evidence_kinds`, `attempt_step_ids` and
+`attempt_process_step_id`.
+
+`business_outcomes` holds one `BusinessOutcome` per run and case (re-deciding a run updates it in place). It is created
+when the database is opened; the schema version stays 4.
 
 Schema version 4 adds `business_actors` (unique name per application) and `business_processes` (one row per version,
 never overwritten). Older databases migrate in place when opened. Older versions of the server can't read records

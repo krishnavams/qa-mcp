@@ -17,9 +17,12 @@ Rules it keeps:
   (``context["depends_on_case_ids"]``): the execution engine blocks it when one of them did not pass.
 * Every click and free-form step of a process step that may change business state is flagged ``destructive``, so the
   plan needs a person's approval before it runs, whether or not its text matches a destructive keyword.
-* Business expectations ("the application is Pending Approval") are kept as scenario metadata. They are never turned
-  into invented UI assertions. For a scenario that expects a refusal, steps that pass mean only that the steps could
-  be performed; whether the business refused is decided by outcome checks, not here.
+* Business expectations ("the application is Pending Approval") are kept as scenario metadata and are never turned
+  into invented UI assertions. What is machine-checked is what the process declares: the ``check`` of each step's
+  postconditions, copied into the case that performs the step (placeholders filled in). For a scenario that expects a
+  refusal, the attempted step's checks are inverted ("must not hold"), and the business outcome validator decides.
+* A later actor finds the earlier actor's item through an observed search field on the screen the item is opened
+  from, using the scenario's unique value; without one, a free-form step is used and listed as a limitation.
 * A process step with no observed component becomes a free-form step (direct engines report it blocked), and every
   such gap is listed as a limitation. A kind that cannot be built is reported with its reason, never dropped silently.
 * Nothing loan-specific (or otherwise domain-specific) is assumed: kinds are derived from actors, states, transitions,
@@ -28,6 +31,7 @@ Rules it keeps:
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -35,9 +39,12 @@ from itertools import pairwise
 from typing import Any
 
 from coded_autonomous_qa.business.models import (
+    INVERSE_OP,
     BusinessActor,
     BusinessProcess,
     BusinessScenario,
+    OutcomeCheck,
+    OutcomeSource,
     ProcessStep,
     RiskLevel,
     ScenarioKind,
@@ -75,6 +82,9 @@ DEFAULT_MAX_PER_KIND = 5
 _SECRET_NAME_MAX = 64
 _LEVELS = list(RiskLevel)
 
+_PLACEHOLDER = re.compile(r"\{(marker|token|field:[A-Za-z0-9_.\-]+)\}")
+_SEARCH = re.compile(r"search|find|filter|query|^q$", re.I)
+_EVIDENCE_OF = {OutcomeSource.API_HAR: "har", OutcomeSource.BACKEND_LOG: "backend_log"}
 _ENVIRONMENT = "The target is UAT or another approved non-production environment (never production data)."
 _SCREENSHOTS = "Step screenshots and the run's evidence package (console, network, HAR where the engine records them)."
 _OUTCOME_EVIDENCE = (
@@ -590,6 +600,13 @@ class _Knowledge:
                 return e.to_screen_id
         return None
 
+    def edge_label(self, from_id: str, to_id: str) -> str | None:
+        """The control label in an observed edge's action (e.g. ``click 'Open'``)."""
+        for e in self.refs.edges.values():
+            if e.from_screen_id == from_id and e.to_screen_id == to_id and (m := re.search(r"'([^']+)'", e.action)):
+                return m.group(1)
+        return None
+
     def entry_to(self, screen_id: str) -> str | None:
         """A screen with an observed edge into ``screen_id`` (where its items are listed or opened from)."""
         return next(
@@ -602,6 +619,14 @@ class _Knowledge:
             ),
             None,
         )
+
+
+def _check_key(check: OutcomeCheck) -> str:
+    """What a check observes, without its identity or wording."""
+    return json.dumps(
+        check.model_dump(mode="json", include={"source", "ui", "query", "params", "db_path", "har", "log", "expect"}),
+        sort_keys=True,
+    )
 
 
 class _CaseBuilder:
@@ -623,6 +648,8 @@ class _CaseBuilder:
         self.state_changing = False
         self.values: dict[str, list[tuple[FieldObservation, str]]] = {}
         self.marker: str | None = None
+        self.check_count = 0
+        self.established: set[str] = set()  # checks an earlier case of this scenario already asserts
 
     def limit(self, text: str) -> None:
         if text not in self.limitations:
@@ -644,8 +671,11 @@ class _CaseBuilder:
                 steps += self._locate(seg.steps[0])
                 loc = seg.steps[0].screen_id
             first = len(steps)
+            attempt_from: int | None = None
             for j, pstep in enumerate(seg.steps):
                 final = last and j == len(seg.steps) - 1
+                if seg.attempt and j == len(seg.steps) - 1:
+                    attempt_from = len(steps)
                 if final and abandon_last:
                     steps += self._abandon(pstep, loc)
                     loc = None
@@ -663,7 +693,8 @@ class _CaseBuilder:
                     f"The attempted step '{seg.steps[-1].name}' has no state-changing control, so the attempt only "
                     "opens its screen and fills it; a refusal shows only if the application blocks the screen."
                 )
-            self._case(seg, steps, start_url)
+            attempt = [st.id for st in steps[attempt_from:]] if attempt_from is not None else []
+            self._case(seg, steps, start_url, attempt=attempt)
 
     def probe(self, pstep: ProcessStep, probe: TestCase, same_screen: list[ProcessStep]) -> None:
         """A negative/boundary probe from the bug hunter, signed in as the step's actor."""
@@ -734,6 +765,8 @@ class _CaseBuilder:
         if screen is None:
             return []
         entry = self.k.refs.screens.get(self.k.entry_to(screen.id) or "")  # never the login screen
+        if entry is not None and self.marker and (found := self._search(entry, screen)):
+            return found
         steps = [_navigate(entry)] if entry else []
         marker = f" (it carries '{self.marker}')" if self.marker else ""
         steps.append(
@@ -747,6 +780,35 @@ class _CaseBuilder:
         self.limit(_LOCATE_NOTE)
         if not self.marker:
             self.limit("No generated value carries the scenario's test data token, so the item is hard to find.")
+        return steps
+
+    def _search(self, entry: Screen, screen: Screen) -> list[TestStep] | None:
+        """Search the entry screen for the scenario's unique value, then open the item with the observed control
+        that leads to ``screen``. None when the entry screen has no search field or that control is unknown."""
+        obs = entry.last_observation
+        field_ = next(
+            (
+                f
+                for f in obs.fields
+                if f.visible
+                and f.enabled
+                and f.type not in ("password", "checkbox", "radio", "select")
+                and (f.type == "search" or _SEARCH.search(f.name) or _SEARCH.search(f.label or ""))
+            ),
+            None,
+        )
+        open_label = self.k.edge_label(entry.id, screen.id)
+        opener = next((c for c in obs.controls if open_label and c.label == open_label), None)
+        if field_ is None or opener is None or self.marker is None:
+            return None
+        steps = [_navigate(entry)]
+        if (typed := value_step(field_, self.marker)) is None:
+            return None
+        steps.append(typed)
+        submit = find_submit(obs)
+        if submit is not None and submit.label != opener.label:
+            steps.append(click_step(submit))
+        steps.append(click_step(opener))
         return steps
 
     def _actions(
@@ -820,10 +882,14 @@ class _CaseBuilder:
         *,
         title: str | None = None,
         tags: list[str] | None = None,
+        attempt: list[str] | None = None,
     ) -> None:
         if not steps:
             self.limit("A segment produced no steps.")
             return
+        checks = self._checks(seg, steps)
+        self.check_count += len(checks)
+        kinds = sorted({_EVIDENCE_OF[c.source] for c in checks if c.source in _EVIDENCE_OF})
         who = seg.actor.name if seg.actor else "anonymous"
         names = ", ".join(s.name for s in seg.steps)
         prefix = "[expects refusal] " if seg.attempt else ""
@@ -847,9 +913,94 @@ class _CaseBuilder:
                 "expects_refusal": seg.attempt,
                 "test_data_token": self.token,
                 "depends_on_case_ids": [c.id for c in self.cases],
+                "outcome_checks": [c.model_dump(mode="json") for c in checks],
+                "outcome_evidence_kinds": kinds,
+                "attempt_step_ids": list(attempt or []),
+                "attempt_process_step_id": seg.steps[-1].id if seg.attempt else None,
             },
         )
         self.cases.append(tc)
+
+    # ---------------------------------------------------------------- outcome checks
+    def _checks(self, seg: _Segment, steps: list[TestStep]) -> list[OutcomeCheck]:
+        """The declared postcondition checks of the segment's steps, ready to run: placeholders filled in, inverted
+        for a step the business expects to be refused, UI checks given their own assertion step."""
+        out: list[OutcomeCheck] = []
+        for pstep in seg.steps:
+            refused = seg.attempt and pstep is seg.steps[-1]
+            for cond in pstep.postconditions:
+                if cond.check is None:
+                    continue
+                check = self._fill(cond.check, pstep)
+                if check is not None:
+                    key = _check_key(check)
+                    if not refused:
+                        self.established.add(key)
+                    elif key in self.established:
+                        # An earlier case already makes it hold; its opposite would reject a correct refusal.
+                        self.limit(
+                            f"Check '{check.description}' of '{pstep.name}' is not used for the refusal: an earlier "
+                            "case of this scenario already establishes it."
+                        )
+                        check = None
+                    else:
+                        check = self._invert(check, pstep)
+                if check is None:
+                    continue
+                check = check.model_copy(update={"process_step_id": pstep.id})
+                if check.source is OutcomeSource.UI and check.ui is not None:
+                    assert_step = TestStep(
+                        action=StepAction.ASSERT, target=_clip(check.description, 500), assertion=check.ui
+                    )
+                    steps.append(assert_step)
+                    check = check.model_copy(update={"step_id": assert_step.id})
+                out.append(check)
+        return out
+
+    def _fill(self, check: OutcomeCheck, pstep: ProcessStep) -> OutcomeCheck | None:
+        values = {f.name: v for vals in self.values.values() for f, v in vals}
+
+        def sub(text: str) -> str:
+            def one(m: re.Match[str]) -> str:
+                key = m.group(1)
+                if key == "token":
+                    return self.token
+                if key == "marker":
+                    if self.marker is None:
+                        raise LookupError("{marker} (no generated value identifies the item)")
+                    return self.marker
+                name = key.split(":", 1)[1]
+                if name not in values:
+                    raise LookupError(f"{{field:{name}}} (the scenario fills no field '{name}')")
+                return values[name]
+
+            return _PLACEHOLDER.sub(one, text)
+
+        data = check.model_dump(mode="json")
+        try:
+            data["params"] = [sub(p) if isinstance(p, str) else p for p in data["params"]]
+            for outer, inner in (("har", "url_contains"), ("log", "contains"), ("ui", "value"), ("expect", "value")):
+                if data.get(outer) and isinstance(data[outer].get(inner), str):
+                    data[outer][inner] = sub(data[outer][inner])
+        except LookupError as missing:
+            self.limit(f"Check '{check.description}' of '{pstep.name}' is left out: it uses {missing}.")
+            return None
+        return OutcomeCheck.model_validate(data)
+
+    def _invert(self, check: OutcomeCheck, pstep: ProcessStep) -> OutcomeCheck | None:
+        """The check that holds when the attempted step was refused: its postcondition must not hold."""
+        why = None
+        if check.source is OutcomeSource.UI:
+            why = "UI checks are not inverted"
+        elif check.expect is not None and check.expect.op not in INVERSE_OP:
+            why = f"'{check.expect.op.value}' has no opposite"
+        if why:
+            self.limit(f"Check '{check.description}' of '{pstep.name}' is not used for the refusal: {why}.")
+            return None
+        update: dict[str, Any] = {"description": _clip(f"Not: {check.description}", 1000)}
+        if check.expect is not None:
+            update["expect"] = check.expect.model_copy(update={"op": INVERSE_OP[check.expect.op]})
+        return OutcomeCheck.model_validate(check.model_copy(update=update).model_dump())
 
     def finish(
         self,
@@ -864,6 +1015,11 @@ class _CaseBuilder:
     ) -> _Built:
         if not self.cases:
             raise _Skip(f"'{title}' produced no test case: " + "; ".join(self.limitations))
+        if not self.check_count:
+            self.limit(
+                "No outcome check is defined for these steps' postconditions, so the business outcome will be "
+                "'unverified' whatever the steps do. Add a check to the postconditions of the process steps."
+            )
         level, reasons = risk
         reasons = list(reasons)
         if self.state_changing:
@@ -901,6 +1057,7 @@ class _CaseBuilder:
                 verification_points=points,
                 required_evidence=evidence,
                 state_changing=self.state_changing,
+                outcome_check_count=self.check_count,
                 risk=level,
                 risk_reasons=reasons,
                 limitations=list(self.limitations),

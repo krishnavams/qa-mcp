@@ -18,7 +18,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from coded_autonomous_qa.business.models import BusinessActor, BusinessProcess
+from coded_autonomous_qa.business.models import BusinessActor, BusinessOutcome, BusinessProcess
 from coded_autonomous_qa.investigation.models import (
     Investigation,
     InvestigationEvent,
@@ -53,7 +53,7 @@ from coded_autonomous_qa.safety.masking import mask_value
 M = TypeVar("M", bound=BaseModel)
 
 # 2: artifact columns, defect_artifacts, capture_issues; 3: investigations (+events, records);
-# 4: business_actors, business_processes (every version kept)
+# 4: business_actors, business_processes (every version kept), business_outcomes (one per run and test case)
 SCHEMA_VERSION = 4
 
 SCHEMA = """
@@ -125,6 +125,9 @@ CREATE TABLE IF NOT EXISTS business_processes (
   id TEXT NOT NULL, version INTEGER NOT NULL, app_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL,
   content_hash TEXT NOT NULL, created_at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(id, version));
 CREATE INDEX IF NOT EXISTS ix_business_processes_app ON business_processes(app_id, name);
+CREATE TABLE IF NOT EXISTS business_outcomes (
+  id TEXT PRIMARY KEY, run_id TEXT NOT NULL, test_case_id TEXT NOT NULL, verdict TEXT NOT NULL, data TEXT NOT NULL,
+  UNIQUE(run_id, test_case_id));
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, tool TEXT NOT NULL, tier TEXT NOT NULL,
   arguments TEXT NOT NULL, outcome TEXT NOT NULL, execution_state TEXT, duration_ms INTEGER NOT NULL,
@@ -930,6 +933,48 @@ class SQLiteKnowledgeRepository:
             BusinessProcess, "SELECT data FROM business_processes WHERE id=? ORDER BY version", (process_id,)
         )
 
+    def update_process_status(self, process: BusinessProcess) -> BusinessProcess:
+        """Record an execution verdict on an existing version (statuses and evidence). The definition and its
+        content hash stay as stored; a changed definition is a new version (``save_process``)."""
+        BusinessProcess.model_validate(process.model_dump())
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT content_hash FROM business_processes WHERE id=? AND version=?", (process.id, process.version)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"process {process.id} v{process.version}")
+            stored = process.model_copy(update={"content_hash": row["content_hash"]})
+            c.execute(
+                "UPDATE business_processes SET status=?, data=? WHERE id=? AND version=?",
+                (stored.status.value, _dump(stored), process.id, process.version),
+            )
+            self._index_evidence(c, "process", f"{process.id}@{process.version}", stored.evidence)
+        return stored
+
+    # --- business outcomes --------------------------------------------------------
+    def save_business_outcome(self, outcome: BusinessOutcome) -> BusinessOutcome:
+        """One outcome per run and test case: a re-evaluation replaces the earlier one (keeping its id)."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT id FROM business_outcomes WHERE run_id=? AND test_case_id=?",
+                (outcome.run_id, outcome.test_case_id),
+            ).fetchone()
+            if row is not None:
+                outcome = outcome.model_copy(update={"id": row["id"]})
+            c.execute(
+                "INSERT OR REPLACE INTO business_outcomes(id, run_id, test_case_id, verdict, data) VALUES(?,?,?,?,?)",
+                (outcome.id, outcome.run_id, outcome.test_case_id, outcome.verdict.value, _dump(outcome)),
+            )
+        return outcome
+
+    def get_business_outcome(self, outcome_id: str) -> BusinessOutcome:
+        return self._one(BusinessOutcome, "SELECT data FROM business_outcomes WHERE id=?", (outcome_id,))
+
+    def list_business_outcomes(self, run_id: str) -> list[BusinessOutcome]:
+        return self._many(
+            BusinessOutcome, "SELECT data FROM business_outcomes WHERE run_id=? ORDER BY rowid", (run_id,)
+        )
+
     # --- evidence / audit ---------------------------------------------------------
     def list_evidence(self, owner_type: str, owner_id: str) -> list[dict[str, Any]]:
         return [
@@ -999,6 +1044,7 @@ class SQLiteKnowledgeRepository:
             "investigation_records",
             "business_actors",
             "business_processes",
+            "business_outcomes",
             "audit_log",
         ]
         return {t: self._rows(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"] for t in tables}
