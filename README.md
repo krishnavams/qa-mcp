@@ -116,6 +116,7 @@ Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-inte
 ```bash
 uv sync --all-extras         # Python 3.11+, dev tools + Playwright + Selenium
 uv run playwright install chromium
+# no `playwright install` possible (pre-installed browsers)? scripts/link_playwright_ffmpeg.sh, see troubleshooting
 uv run pytest                # unit, MCP integration and real-browser tests (browser tests skip if no browser)
 uv run ruff check . && uv run ruff format --check .
 CODED_REPO=~/coded uv run --with playwright --with rich --with prompt_toolkit --with openai \
