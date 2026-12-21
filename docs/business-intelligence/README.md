@@ -232,9 +232,25 @@ no tool was added.
 | Rule | Raised when | Classification it can earn |
 |---|---|---|
 | `business_outcome_mismatch` | an independently verified required check was rejected | `probable_defect`; `confirmed_defect` only when the hypothesis is `confirmed` |
-| `permission_signal` | 401/403 in the HAR, or refusal wording in the step's error/text (not when the step expects a refusal) | `permission` |
-| `test_data_signal` | duplicate / unique / validation wording | `test_data` |
-| `environment_signal` | connection errors, any 502/503/504 or two or more other 5xx, or a reproduction whose setup failed | `environmental` |
+| `permission_signal` | HTTP 401/403 in the HAR, refusal wording, or a declared permission signal (not when the step expects a refusal) | `permission` |
+| `test_data_signal` | HTTP 409/422 in the HAR, duplicate / unique / validation wording, or a declared test data signal | `test_data` |
+| `environment_signal` | connection errors, a request with no response (status 0), any 429/502/503/504, two or more other 5xx, a declared environmental signal, or a reproduction whose setup failed | `environmental` |
+
+HTTP statuses are read from the HAR as numbers (each HAR finding stores `http_status`; findings stored before that
+are read from their text), not from wording. Each signal hypothesis says why it fired, e.g. `[HTTP 409]`,
+`[built-in wording]` or `[declared code 'ERR_DUP_APP' (fsig_…)]`. Only server-captured evidence counts; host-supplied
+content never raises a signal.
+
+**Declared signals.** `declare_failure_signals(app_id, classification, phrases, codes, note, remove_ids)` stores, per
+application, the messages (any letter case, any spacing, whole words) and error codes (exact letter case, whole
+tokens) that mean `permission`, `test_data` or `environmental` there: other words, other languages, the application's
+own codes. Values are 3-200 printable characters, must not look like a secret or personal data (they would be
+masked), at most 200 per application, and declaring one again changes nothing. The declared signals are part of a
+root-cause analysis's input, so a change gives a new analysis the next time `analyse_root_cause` runs; an unchanged
+set reuses the stored one. A declared signal does not classify anything by itself: it only lets the server's rule
+fire on evidence that contains it, and the classifications it can lead to rank below `probable_defect` and
+`confirmed_defect`, so a business outcome that the server rejected still wins and the signal shows as a competing
+classification.
 
 Classification is derived only from the server's rule and the hypothesis status; it is never declared. A
 hypothesis must be at least `supported` to earn anything other than `unverified_hypothesis`, and `confirmed_defect`
@@ -255,8 +271,13 @@ classification, its basis and the competing classifications.
 
 ### Limits of the classification
 
-* The signal rules match wording and status codes. An application that reports a permission or data problem with
-  other words is not classified; it stays `unverified_hypothesis`.
+* Status codes are read as data, but messages are still matched as text: the built-in wording is English, and an
+  application that reports a problem with other words or codes is classified only once someone declares them. A badly
+  chosen declaration (a word that appears everywhere) makes the signal fire too often; it can never hide a defect
+  classification, but it can make a non-defect failure look like a permission, data or environment problem.
+* HTTP 409 and 422 point at test data, but an application can also send them for a real defect (a wrong conflict
+  check, a validation bug); the classification is a signal, not a root cause, and `root_cause_established` stays
+  false.
 * Evidence from the database alone gives `probable_defect`; a `confirmed_defect` needs a second independent source
   (e.g. the HAR) and a reproduction.
 
@@ -304,7 +325,8 @@ existing JSON column; older defects load unchanged.
 when the database is opened; the schema version stays 4.
 
 `scenario_plannings` holds one `ScenarioPlanning` per call of the scenario planner, blocked calls included, created the
-same way (schema version 4 unchanged).
+same way (schema version 4 unchanged). `failure_signals` holds the declared signals, one row per application,
+classification, kind and value, created the same way.
 
 Schema version 4 adds `business_actors` (unique name per application) and `business_processes` (one row per version,
 never overwritten). Older databases migrate in place when opened. Older versions of the server can't read records

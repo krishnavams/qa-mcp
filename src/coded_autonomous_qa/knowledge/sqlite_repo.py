@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from coded_autonomous_qa.business.models import BusinessActor, BusinessOutcome, BusinessProcess, ScenarioPlanning
 from coded_autonomous_qa.investigation.models import (
+    FailureSignal,
     Investigation,
     InvestigationEvent,
     InvestigationRecord,
@@ -54,7 +55,7 @@ M = TypeVar("M", bound=BaseModel)
 
 # 2: artifact columns, defect_artifacts, capture_issues; 3: investigations (+events, records);
 # 4: business_actors, business_processes (every version kept), business_outcomes (one per run and test case);
-#    scenario_plannings was added later with CREATE TABLE IF NOT EXISTS, so it needs no version change
+#    scenario_plannings and failure_signals were added later with CREATE TABLE IF NOT EXISTS (no version change)
 SCHEMA_VERSION = 4
 
 SCHEMA = """
@@ -132,6 +133,9 @@ CREATE TABLE IF NOT EXISTS business_outcomes (
 CREATE TABLE IF NOT EXISTS scenario_plannings (
   id TEXT PRIMARY KEY, process_id TEXT NOT NULL, created_at TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_scenario_plannings_process ON scenario_plannings(process_id, created_at);
+CREATE TABLE IF NOT EXISTS failure_signals (
+  id TEXT PRIMARY KEY, app_id TEXT NOT NULL, classification TEXT NOT NULL, match TEXT NOT NULL, value TEXT NOT NULL,
+  data TEXT NOT NULL, UNIQUE(app_id, classification, match, value));
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, tool TEXT NOT NULL, tier TEXT NOT NULL,
   arguments TEXT NOT NULL, outcome TEXT NOT NULL, execution_state TEXT, duration_ms INTEGER NOT NULL,
@@ -996,6 +1000,29 @@ class SQLiteKnowledgeRepository:
             (process_id,),
         )
 
+    # --- declared failure signals --------------------------------------------------
+    def save_failure_signal(self, signal: FailureSignal) -> FailureSignal:
+        """Declaring the same signal again returns the stored one unchanged."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT data FROM failure_signals WHERE app_id=? AND classification=? AND match=? AND value=?",
+                (signal.app_id, signal.classification, signal.match, signal.value),
+            ).fetchone()
+            if row is not None:
+                return FailureSignal.model_validate_json(row["data"])
+            c.execute(
+                "INSERT INTO failure_signals(id, app_id, classification, match, value, data) VALUES(?,?,?,?,?,?)",
+                (signal.id, signal.app_id, signal.classification, signal.match, signal.value, _dump(signal)),
+            )
+        return signal
+
+    def list_failure_signals(self, app_id: str) -> list[FailureSignal]:
+        return self._many(FailureSignal, "SELECT data FROM failure_signals WHERE app_id=? ORDER BY rowid", (app_id,))
+
+    def delete_failure_signal(self, app_id: str, signal_id: str) -> bool:
+        with self._tx() as c:
+            return c.execute("DELETE FROM failure_signals WHERE app_id=? AND id=?", (app_id, signal_id)).rowcount > 0
+
     # --- evidence / audit ---------------------------------------------------------
     def list_evidence(self, owner_type: str, owner_id: str) -> list[dict[str, Any]]:
         return [
@@ -1067,6 +1094,7 @@ class SQLiteKnowledgeRepository:
             "business_processes",
             "business_outcomes",
             "scenario_plannings",
+            "failure_signals",
             "audit_log",
         ]
         return {t: self._rows(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"] for t in tables}

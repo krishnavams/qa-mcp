@@ -28,6 +28,7 @@ from coded_autonomous_qa.investigation.models import (
     HypothesisStatus,
     Investigation,
 )
+from coded_autonomous_qa.investigation.signals import SignalMatcher, explain
 from coded_autonomous_qa.knowledge import NotFound
 from coded_autonomous_qa.knowledge.models import ArtifactSource, stable_hash
 from coded_autonomous_qa.safety.masking import mask_text
@@ -54,22 +55,6 @@ CLASS_ORDER = [
     Classification.ENVIRONMENTAL,
     Classification.UNVERIFIED_HYPOTHESIS,
 ]
-_PERMISSION = re.compile(
-    r"\b(?:forbidden|unauthori[sz]ed|not authori[sz]ed|access denied|permission denied|not permitted|"
-    r"insufficient (?:rights|privileges|permissions)|you cannot)\b|returned HTTP 40[13]\b",
-    re.I,
-)
-_TEST_DATA = re.compile(
-    r"\b(?:duplicate|already exists|already (?:in use|registered|taken)|unique constraint|must be unique|"
-    r"not unique|invalid (?:value|format|input|data)|validation (?:failed|error))\b",
-    re.I,
-)
-_CONNECTION = re.compile(
-    r"net::ERR_|ECONNREFUSED|ECONNRESET|ETIMEDOUT|connection (?:refused|reset|timed out)|could not start|"
-    r"could not open start URL|name not resolved|service unavailable|bad gateway|gateway time-?out",
-    re.I,
-)
-_HTTP_5XX = re.compile(r"returned HTTP (5\d\d)\b")
 _IDENT = [
     re.compile(r"`([^`]{2,120})`"),
     re.compile(r'"([^"]{3,120})"'),
@@ -121,7 +106,7 @@ class RootCauseAnalyzer:
         repro_run = reproduction.get("run_id") if reproduction else None
         allowed = self._allowed_runs(inv, analysis, repro_run)
         findings = analysis.get("findings", [])
-        cases = self._server_cases(findings, analysis, outcome, repro_run)
+        cases = self._server_cases(findings, analysis, outcome, repro_run, self._matcher(inv))
         hypotheses: list[Hypothesis] = []
         for case in cases:
             hypotheses.append(self._build(case, outcome, repro_run, host=False, allowed=allowed))
@@ -168,8 +153,21 @@ class RootCauseAnalyzer:
         }
 
     # ------------------------------------------------------------------ server rules
+    def _matcher(self, inv: Investigation) -> SignalMatcher:
+        """Built-in signals plus those declared for the defect's application."""
+        try:
+            app_id = self.repo.get_defect(inv.defect_id).app_id
+        except NotFound:
+            app_id = None
+        return SignalMatcher(self.repo.list_failure_signals(app_id) if app_id else [])
+
     def _server_cases(
-        self, findings: list[dict[str, Any]], analysis: dict[str, Any], outcome: str | None, repro_run: str | None
+        self,
+        findings: list[dict[str, Any]],
+        analysis: dict[str, Any],
+        outcome: str | None,
+        repro_run: str | None,
+        matcher: SignalMatcher,
     ) -> list[dict[str, Any]]:
         def refs_of(items: list[dict[str, Any]]) -> list[EvidenceRef]:
             seen: dict[tuple[str, str, str | None], EvidenceRef] = {}
@@ -241,7 +239,7 @@ class RootCauseAnalyzer:
                 ("The same failure recurs across executions, so a deterministic cause is more likely."),
                 g,
             )
-        cases += self._business_cases(findings, analysis, by_rule, outcome, repro_run, refs_of)
+        cases += self._business_cases(findings, analysis, by_rule, outcome, repro_run, refs_of, matcher)
         if outcome == "not_reproduced" and repro_run:
             cases.append(
                 {
@@ -264,6 +262,7 @@ class RootCauseAnalyzer:
         outcome: str | None,
         repro_run: str | None,
         refs_of: Any,
+        matcher: SignalMatcher,
     ) -> list[dict[str, Any]]:
         """Business-outcome mismatch and the signals that explain a failure without an application defect."""
         cases: list[dict[str, Any]] = []
@@ -290,36 +289,36 @@ class RootCauseAnalyzer:
 
         expects_refusal = bool(business.get("expects_refusal"))
         if not expects_refusal:  # a refusal the scenario expects is the correct behaviour, not a signal
-            hits = [f for f in trusted if _PERMISSION.search(f["statement"])]
+            hits = matcher.match(trusted, "permission")
             if hits:
-                shown = "; ".join(f["statement"] for f in hits[:3])
                 cases.append(
                     {
                         "rule": "permission_signal",
                         "description": "The application refused the action for this account (an authorization "
-                        f"response or refusal message) where no refusal was expected. {shown}",
-                        "supporting": refs_of(hits),
+                        f"response or refusal message) where no refusal was expected. {explain(hits)}",
+                        "supporting": refs_of([h.finding for h in hits]),
                         "origin": "server",
                     }
                 )
 
-        hits = [f for f in trusted if _TEST_DATA.search(f["statement"])]
+        hits = matcher.match(trusted, "test_data")
         if hits:
-            shown = "; ".join(f["statement"] for f in hits[:3])
             cases.append(
                 {
                     "rule": "test_data_signal",
-                    "description": "Messages about duplicate, non-unique or invalid data appeared; the test data "
-                    f"may be the cause rather than the application. {shown}",
-                    "supporting": refs_of(hits),
+                    "description": "Conflict or validation responses, or messages about duplicate, non-unique or "
+                    f"invalid data appeared; the test data may be the cause rather than the application. "
+                    f"{explain(hits)}",
+                    "supporting": refs_of([h.finding for h in hits]),
                     "origin": "server",
                 }
             )
 
-        five = [f for f in trusted if _HTTP_5XX.search(f["statement"])]
-        unavailable = [f for f in five if _HTTP_5XX.search(f["statement"]).group(1) in ("502", "503", "504")]
-        conn = [f for f in trusted if _CONNECTION.search(f["statement"])]
-        env = conn + unavailable + (five if len(five) >= 2 else [])
+        signalled = matcher.match(trusted, "environmental")
+        five = matcher.server_errors(trusted)
+        env_ids = {id(h.finding) for h in signalled}
+        cluster = [f for f in five if id(f) not in env_ids] if len(five) >= 2 else []
+        env = [h.finding for h in signalled] + cluster
         extra: list[EvidenceRef] = []
         if outcome == "setup_failed" and repro_run:
             extra.append(EvidenceRef(type="run", id=repro_run, locator="reproduction setup failed"))
@@ -331,15 +330,14 @@ class RootCauseAnalyzer:
                 for r in t.get("refs", [])
             ][:5]
             parts = []
-            if conn:
-                parts.append("connection errors")
-            if unavailable:
-                parts.append("service-unavailable responses")
+            if signalled:
+                parts.append("connection errors or unavailable responses")
             if len(five) >= 2:
                 parts.append(f"{len(five)} server errors (HTTP 5xx)")
             if extra:
                 parts.append("the reproduction could not be set up")
-            shown = "; ".join(f["statement"] for f in env[:3])
+            shown = "; ".join([explain(signalled)] + [f["statement"] for f in cluster[: max(0, 3 - len(signalled))]])
+            shown = shown.strip("; ")
             cases.append(
                 {
                     "rule": "environment_signal",

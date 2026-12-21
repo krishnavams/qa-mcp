@@ -4,7 +4,7 @@ by id (artifact, run, test case, step), never copied."""
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -111,6 +111,9 @@ class Finding(Strict):
     derived_from: list[str] = Field(default_factory=list, description="Finding ids an inference rests on.")
     trust: str = Field(default="server_captured", description="server_captured | host_supplied | derived")
     impact: str | None = Field(default=None, description="For unknowns: what the gap means for the investigation.")
+    http_status: int | None = Field(
+        default=None, ge=0, le=999, description="For a HAR entry: its response status as captured (0: no response)."
+    )
 
     @model_validator(mode="after")
     def _honest(self) -> Finding:
@@ -289,3 +292,24 @@ class TestProposal(Strict):
     ready_for_approval: bool = True
     status: str = Field(default="proposed", pattern="^(proposed)$")
     content_hash: str = ""
+
+
+DECLARABLE_CLASSES = tuple(c.value for c in SIGNAL_CLASSES.values())  # what a declared signal may point at
+
+
+class FailureSignal(Strict):
+    """A phrase or error code that a person declared means a permission, test data or environment problem in one
+    application, for applications that do not use the wording the built-in rules know.
+
+    A declared signal only lets the server's own signal rule fire on evidence that contains it; it never classifies a
+    failure by itself, and the classifications it can lead to rank below a defect."""
+
+    id: str = Field(default_factory=lambda: new_id("fsig"))
+    app_id: str
+    classification: Literal["permission", "test_data", "environmental"]
+    match: Literal["phrase", "code"] = Field(
+        description="phrase: any letter case, any whitespace between words; code: exact letter case."
+    )
+    value: str = Field(min_length=3, max_length=200)
+    note: str = Field(default="", max_length=500, description="Why it means this, e.g. where it was documented.")
+    created_at: str = Field(default_factory=utcnow)

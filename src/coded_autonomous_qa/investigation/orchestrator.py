@@ -201,6 +201,13 @@ class InvestigationEngine:
         rec = InvestigationRecord(investigation_id=investigation_id, kind=kind, input_hash=digest, payload=payload)
         return self.repo.save_investigation_record(rec)
 
+    def _declared_signal_ids(self, inv: Investigation) -> list[str]:
+        try:
+            app_id = self.repo.get_defect(inv.defect_id).app_id
+        except NotFound:
+            return []
+        return sorted(s.id for s in self.repo.list_failure_signals(app_id)) if app_id else []
+
     def last_record(self, investigation_id: str, kind: RecordKind) -> InvestigationRecord | None:
         records = self.repo.list_investigation_records(investigation_id, kind)
         return records[-1] if records else None
@@ -587,6 +594,8 @@ class InvestigationEngine:
             "reproduction": repro.id if repro_payload and repro else None,
             "host": sorted(merged),
         }
+        if signals := self._declared_signal_ids(inv):  # only when present, so earlier keys stay valid
+            key["signals"] = signals
         if inv.state in (S.ANALYSING, S.AWAITING_APPROVAL):
             inv = self.transition(inv.id, S.DIAGNOSING, tool=tool, outcome="root-cause analysis started")
         try:

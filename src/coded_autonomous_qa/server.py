@@ -38,6 +38,7 @@ from coded_autonomous_qa.engines.regression import RegressionEngine
 from coded_autonomous_qa.engines.submission import SubmissionEngine
 from coded_autonomous_qa.investigation.models import RecordKind, ReproductionPlan
 from coded_autonomous_qa.investigation.orchestrator import InvestigationEngine
+from coded_autonomous_qa.investigation.signals import FailureSignalRegistry
 from coded_autonomous_qa.knowledge import KnowledgeRepository, NotFound, SQLiteKnowledgeRepository
 from coded_autonomous_qa.knowledge.models import (
     ApprovalStatus,
@@ -121,6 +122,7 @@ class Services:
         self.submissions = SubmissionEngine(self.ctx, self.execution)
         self.evidence = EvidenceEngine(self.ctx, self.bugs)
         self.investigator = InvestigationEngine(self.ctx, self.execution)
+        self.signals = FailureSignalRegistry(self.ctx)
         self.nl = NaturalLanguageTestingEngine(self.ctx, self.execution)
         self.regression = RegressionEngine(self.ctx, self.execution)
         self.processes = BusinessProcessEngine(self.ctx)
@@ -780,6 +782,29 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             **_investigation_view(inv),
             reproduction=rec.payload,
         )
+
+    @tool("discovery", RECORDING)
+    def declare_failure_signals(
+        app_id: AppId,
+        classification: Annotated[
+            Literal["permission", "test_data", "environmental"],
+            Field(description="What the phrases and codes mean when they appear in a failure's evidence."),
+        ],
+        phrases: Annotated[
+            list[str] | None, Field(description="Messages, any letter case, matched as whole words (3-200 chars).")
+        ] = None,
+        codes: Annotated[
+            list[str] | None, Field(description="Error codes, exact letter case, matched as whole tokens.")
+        ] = None,
+        note: Annotated[str, Field(max_length=500, description="Why they mean this, e.g. where documented.")] = "",
+        remove_ids: Annotated[list[str] | None, Field(description="Ids of declared signals to remove.")] = None,
+    ) -> dict[str, Any]:
+        """Declare what one application's messages or error codes mean, for applications whose wording the built-in
+        signal rules do not know (other words, other languages, own error codes). Root-cause analysis then raises its
+        permission_signal / test_data_signal / environment_signal rule when trusted evidence contains one; HTTP
+        status codes from the HAR are read as numbers and need no declaration. A signal never classifies a failure by
+        itself and never outranks a defect classification. Returns every signal declared for the application."""
+        return svc.signals.declare(app_id, classification, phrases, codes, note, remove_ids)
 
     @tool("discovery", RECORDING)
     def analyse_root_cause(

@@ -92,6 +92,7 @@ ENGINES = [
             "get_investigation_timeline",
             "plan_bug_reproduction",
             "run_bug_reproduction",
+            "declare_failure_signals",
             "analyse_root_cause",
             "generate_regression_test",
             "verify_regression_test",

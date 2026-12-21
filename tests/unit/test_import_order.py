@@ -18,6 +18,7 @@ MODULES = (
     "investigation.models",
     "investigation",
     "investigation.orchestrator",
+    "investigation.signals",
     "knowledge.models",
     "knowledge",
     "knowledge.repository",

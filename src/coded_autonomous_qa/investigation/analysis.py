@@ -256,7 +256,12 @@ class EvidenceAnalyzer:
         )
 
     def _fact(
-        self, statement: str, refs: list[EvidenceRef], art: Artifact | None = None, rule: str | None = None
+        self,
+        statement: str,
+        refs: list[EvidenceRef],
+        art: Artifact | None = None,
+        rule: str | None = None,
+        http_status: int | None = None,
     ) -> Finding:
         """Server-captured content is a fact about what the artifact contains; host-supplied content is never
         promoted above an inference."""
@@ -268,9 +273,16 @@ class EvidenceAnalyzer:
                 refs=refs,
                 rule="host_supplied_content",
                 trust="host_supplied",
+                http_status=http_status,
             )
         else:
-            f = Finding(kind=FindingKind.OBSERVED_FACT, statement=statement[:1200], refs=refs, rule=rule)
+            f = Finding(
+                kind=FindingKind.OBSERVED_FACT,
+                statement=statement[:1200],
+                refs=refs,
+                rule=rule,
+                http_status=http_status,
+            )
         self.findings.append(f)
         return f
 
@@ -532,7 +544,7 @@ class EvidenceAnalyzer:
                 4,
             )
             if failed and itemised < MAX_FACTS_PER_SOURCE:
-                fact = self._fact(f"HAR entry {n}: {method} {url} returned HTTP {status}", ref, a)
+                fact = self._fact(f"HAR entry {n}: {method} {url} returned HTTP {status}", ref, a, http_status=status)
                 itemised += 1
                 if in_window and failing is not None and fact.kind is FindingKind.OBSERVED_FACT:
                     self.findings.append(

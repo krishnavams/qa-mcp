@@ -11,7 +11,7 @@
 
 ```
 src/coded_autonomous_qa/
-├── server.py           MCP surface: 70 tools, resources and prompts; audit + error wrapper
+├── server.py           MCP surface: 71 tools, resources and prompts; audit + error wrapper
 ├── cli.py              coded-qa serve | approve | reject | approvals | doctor | coded-config | audit
 ├── config.py           CODED_QA_* settings; data dir under ~/Library/Application Support
 ├── logging_setup.py    JSON-lines logs to stderr (stdout is the MCP transport), masked
@@ -162,7 +162,7 @@ Data location (outside the repository):
 
 ## Bug investigation
 
-`investigation/` coordinates stages over existing components; it adds no evidence store and no execution engine. `InvestigationEngine` is the only writer of investigation state (compare-and-set `version`, every transition stored with its event, immutable append-only stage records with an input hash for idempotency). `EvidenceAnalyzer` (timeline and classified findings), `ReproductionPlanner` and `evaluate_outcome` (reproduction through `ExecutionEngine`), `RootCauseAnalyzer` (ranked hypotheses; host input untrusted), `RegressionTestGenerator` with `ConventionScanner` (proposal-only), `compare` (three-way verification) and `ReportBuilder` are deterministic and never call a model. A rejected business outcome (Phase 3) is investigated like a failed step: the analysis cites the `BusinessOutcome` record, `RootCauseAnalyzer` adds business, permission, test-data and environment rules and derives a failure classification, and a replay is judged on its own business outcome ([business-intelligence/README.md](business-intelligence/README.md#investigating-business-failures)). Details: [autonomous-bug-investigator/README.md](autonomous-bug-investigator/README.md).
+`investigation/` coordinates stages over existing components; it adds no evidence store and no execution engine. `InvestigationEngine` is the only writer of investigation state (compare-and-set `version`, every transition stored with its event, immutable append-only stage records with an input hash for idempotency). `EvidenceAnalyzer` (timeline and classified findings), `ReproductionPlanner` and `evaluate_outcome` (reproduction through `ExecutionEngine`), `RootCauseAnalyzer` (ranked hypotheses; host input untrusted), `RegressionTestGenerator` with `ConventionScanner` (proposal-only), `compare` (three-way verification) and `ReportBuilder` are deterministic and never call a model. A rejected business outcome (Phase 3) is investigated like a failed step: the analysis cites the `BusinessOutcome` record, `RootCauseAnalyzer` adds business, permission, test-data and environment rules (signals from HAR status codes, built-in wording and the phrases and codes declared per application in `investigation/signals.py`) and derives a failure classification, and a replay is judged on its own business outcome ([business-intelligence/README.md](business-intelligence/README.md#investigating-business-failures)). Details: [autonomous-bug-investigator/README.md](autonomous-bug-investigator/README.md).
 
 ## Business processes
 
