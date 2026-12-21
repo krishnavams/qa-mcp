@@ -624,7 +624,9 @@ class _Knowledge:
 def _check_key(check: OutcomeCheck) -> str:
     """What a check observes, without its identity or wording."""
     return json.dumps(
-        check.model_dump(mode="json", include={"source", "ui", "query", "params", "db_path", "har", "log", "expect"}),
+        check.model_dump(
+            mode="json", include={"source", "ui", "query", "params", "db_path", "database", "har", "log", "expect"}
+        ),
         sort_keys=True,
     )
 

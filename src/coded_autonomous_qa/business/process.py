@@ -415,7 +415,7 @@ class BusinessProcessEngine:
         """What a version is: the definition, without ids, timestamps or evidence wording."""
         order = {s.id: s.order for s in process.steps}
         steps = [
-            s.model_dump(exclude={"id", "evidence", "depends_on"})
+            _without_unset_database(s.model_dump(exclude={"id", "evidence", "depends_on"}))
             | {"depends_on": sorted(order[d] for d in s.depends_on)}
             for s in process.ordered_steps()
         ]
@@ -492,6 +492,16 @@ class BusinessProcessEngine:
         ]
         lines += [f"  {names[s.name]} --> [*]" for s in process.states if s.terminal]
         return "\n".join(lines)
+
+
+def _without_unset_database(step: dict[str, Any]) -> dict[str, Any]:
+    """Drop the outcome checks' ``database`` key when unset, so that adding the field (PostgreSQL support) does not
+    change the content hash of processes stored before it, which would make re-proposing them a new version."""
+    for cond in [*step.get("preconditions", []), *step.get("postconditions", [])]:
+        check = cond.get("check")
+        if check is not None and check.get("database") is None:
+            check.pop("database", None)
+    return step
 
 
 class _AppRefs:

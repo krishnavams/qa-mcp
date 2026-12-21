@@ -115,7 +115,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 
 | Tool | Tier | Parameters | Description |
 |---|---|---|---|
-| `verify_business_outcome` | discovery | `run_id`* | Decide (again) the business outcome of a finished run from its outcome checks: read-only queries of an allow-listed SQLite database, the captured HAR and backend log, UI assertions and host checks. Each case is accepted (every required check independently verified), rejected, unverified (no check, source not configured, evidence missing, only host-reported) or blocked (the step under test was never reached). The execution outcome is reported separately and is never taken as acceptance. Updates the process, step and transition status from independently verified evidence only. |
+| `verify_business_outcome` | discovery | `run_id`* | Decide (again) the business outcome of a finished run from its outcome checks: read-only queries of an allow-listed SQLite file or configured PostgreSQL database, the captured HAR and backend log, UI assertions and host checks. Each case is accepted (every required check independently verified), rejected, unverified (no check, source not configured, evidence missing, only host-reported) or blocked (the step under test was never reached). The execution outcome is reported separately and is never taken as acceptance. Updates the process, step and transition status from independently verified evidence only. |
 | `record_business_check_result` | discovery | `run_id`*, `test_case_id`*, `check_id`*, `verdict`*, `observed`, `note` | Report the result of a 'host' outcome check (one the server cannot observe itself). Stored as host_reported: a rejection rejects the case; an acceptance leaves it unverified, never accepted. |
 | `get_business_acceptance` | discovery | `run_id`* | The execution outcome and the business acceptance of a run, side by side, with every check's expected and observed value, verification level, reason and evidence. |
 
@@ -132,7 +132,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `get_server_status` | discovery | — | Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts. |
 | `list_pending_approvals` | discovery | — | Approvals waiting for a person. Approve locally with `coded-qa approve <id>` (not possible via MCP). |
 | `get_audit_log` | discovery | `limit`, `tool_name` | Recent tool executions (arguments masked). |
-| `query_application_data` | discovery | `db_path`*, `sql`*, `params`, `max_rows` | Read-only SELECT against a configured application SQLite database (CODED_QA_APP_DB_PATHS). Masked. |
+| `query_application_data` | discovery | `sql`*, `db_path`, `database`, `params`, `max_rows` | Read-only SELECT against a configured application database: a SQLite file (CODED_QA_APP_DB_PATHS) or a PostgreSQL database by name (CODED_QA_APP_DATABASES; read-only transaction, always rolled back). Name exactly one. Masked. |
 
 `*` = required.
 

@@ -74,7 +74,7 @@ def check_truthful(
 # ----------------------------------------------------------------------------- outcome checks (phase 3)
 class OutcomeSource(StrEnum):
     UI = "ui"  # a structured UI assertion step added to the case (independently verified only by direct engines)
-    DATABASE = "database"  # a read-only SELECT on an allow-listed SQLite file (CODED_QA_APP_DB_PATHS)
+    DATABASE = "database"  # a read-only SELECT: an allow-listed SQLite file or a configured PostgreSQL database
     API_HAR = "api_har"  # requests in the case's HAR, as captured by the server
     BACKEND_LOG = "backend_log"  # lines in the case's backend-log window, as collected by the server
     HOST = "host"  # reported by the host with record_business_check_result: never more than host_reported
@@ -176,7 +176,12 @@ class OutcomeCheck(Strict):
     ui: Assertion | None = None
     query: str | None = Field(default=None, max_length=4000)
     params: list[str | int | float] = Field(default_factory=list, max_length=20)
-    db_path: str | None = Field(default=None, max_length=1000)
+    db_path: str | None = Field(default=None, max_length=1000, description="A SQLite file (CODED_QA_APP_DB_PATHS).")
+    database: str | None = Field(
+        default=None,
+        pattern=r"^[a-z][a-z0-9_]{0,31}$",
+        description="A configured PostgreSQL database by name (CODED_QA_APP_DATABASES); use %s placeholders.",
+    )
     har: HarMatch | None = None
     log: LogMatch | None = None
     expect: Expectation | None = None
@@ -188,18 +193,20 @@ class OutcomeCheck(Strict):
     def _shape(self) -> OutcomeCheck:
         allowed = {
             OutcomeSource.UI: {"ui"},
-            OutcomeSource.DATABASE: {"query", "db_path", "expect"},
+            OutcomeSource.DATABASE: {"query", "db_path", "database", "expect"},
             OutcomeSource.API_HAR: {"har", "expect"},
             OutcomeSource.BACKEND_LOG: {"log", "expect"},
             OutcomeSource.HOST: {"expect"},
         }[self.source]
-        for name in ("ui", "query", "db_path", "har", "log", "expect"):
+        for name in ("ui", "query", "db_path", "database", "har", "log", "expect"):
             present = getattr(self, name) is not None
             if present and name not in allowed:
                 raise ValueError(f"A {self.source.value} check takes no '{name}'.")
-            optional = name == "expect" and self.source is OutcomeSource.HOST
+            optional = (name == "expect" and self.source is OutcomeSource.HOST) or name in ("db_path", "database")
             if not present and name in allowed and not optional:
                 raise ValueError(f"A {self.source.value} check needs '{name}'.")
+        if self.source is OutcomeSource.DATABASE and (self.db_path is None) == (self.database is None):
+            raise ValueError("A database check names exactly one of 'db_path' (SQLite) or 'database' (PostgreSQL).")
         if self.params and self.source is not OutcomeSource.DATABASE:
             raise ValueError("Only database checks take params.")
         if self.source is OutcomeSource.DATABASE and not re.match(r"^\s*(select|with)\b", self.query or "", re.I):

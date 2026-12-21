@@ -147,7 +147,7 @@ run, into each generated case that performs the step:
 
 | `source` | Evaluated by the server from | Notes |
 |---|---|---|
-| `database` | `query` (one SELECT/WITH) with `params` on `db_path`, which must be listed in `CODED_QA_APP_DB_PATHS`; opened read-only with an authorizer | Value ops compare the first column of exactly one row; `equals_number` uses decimals (never floats) within `tolerance` |
+| `database` | `query` (one SELECT/WITH) with `params`, on exactly one of `db_path` (a SQLite file listed in `CODED_QA_APP_DB_PATHS`, opened read-only with an authorizer) or `database` (a PostgreSQL database named in `CODED_QA_APP_DATABASES`, queried in a read-only transaction that is always rolled back; placeholders are `%s`) | Value ops compare the first column of exactly one row; `equals_number` uses decimals (never floats) within `tolerance` |
 | `api_har` | the case's HAR artifact, hash-verified: requests whose URL contains `url_contains`, optionally with `method` and response `status` | Counting ops only. A host-supplied HAR can reject, not accept |
 | `backend_log` | the case's backend-log window, hash-verified: lines containing `contains` | Counting ops only |
 | `ui` | a structured `Assertion` added to the case as its own assert step | Only a direct engine's own evaluation counts; a host-reported pass leaves it `unverified` |
@@ -196,8 +196,12 @@ Each change adds `execution` evidence (run id, outcome ids). Confidence caps (`h
 * Checks are evaluated once, after the whole run. A check on an intermediate state that a later case changes
   (e.g. "status is Pending Approval" after the submit step, when the checker approves later in the same run) would
   be rejected; check what persists instead (the record exists, the request was made).
-* Only SQLite files are queried (decision Q1). Other databases, APIs called directly (Q2) and message queues are not
-  sources; such checks must be `host` checks and can never accept.
+* SQLite files and PostgreSQL databases are queried (decision Q1, extended to PostgreSQL). Other databases, APIs
+  called directly (Q2) and message queues are not sources; such checks must be `host` checks and can never accept.
+* PostgreSQL values are compared as text: a `numeric` is its exact decimal text (`250000.50`), a date or timestamp
+  its ISO form, a boolean `True`/`False`. Write `expect` values accordingly, or use `equals_number` for amounts.
+* A database that can't be reached, refuses the query or isn't configured leaves its checks `unverified`
+  (`query_failed` / `source_not_configured`), never `accepted`.
 * Cleanup is never run; reversing a transaction is not attempted.
 
 ## Investigating business failures

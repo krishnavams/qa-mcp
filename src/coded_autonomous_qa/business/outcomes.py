@@ -29,6 +29,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from coded_autonomous_qa.adapters.database import resolve_database, run_readonly_postgres
 from coded_autonomous_qa.adapters.framework import ReadOnlyQueryError, run_readonly_query
 from coded_autonomous_qa.business.models import (
     COUNT_OPS,
@@ -367,29 +368,31 @@ class OutcomeValidator:
 
     def _database(self, c: OutcomeCheck) -> dict[str, Any]:
         expected = c.expect.describe() if c.expect else ""
-        allowed = [p.resolve() for p in self.ctx.settings.app_db_paths]
-        try:
-            path = resolve_readable_path(c.db_path or "", self.ctx.settings)
-        except SafetyError as exc:
-            path, problem = None, str(exc)
+
+        def unverified(reason: str, code: str) -> dict[str, Any]:
+            return {"verdict": A.UNVERIFIED, "expected": expected, "reason": reason[:2000], "reason_code": code}
+
+        if c.database is not None:
+            try:
+                target = resolve_database(c.database, self.ctx.settings)
+            except SafetyError as exc:
+                return unverified(f"database not available ({exc}); nothing was read", "source_not_configured")
+            run = lambda: run_readonly_postgres(target, c.query or "", list(c.params), max_rows=50)  # noqa: E731
         else:
-            problem = "" if path in allowed else "it is not listed in CODED_QA_APP_DB_PATHS"
-        if path is None or problem:
-            return {
-                "verdict": A.UNVERIFIED,
-                "expected": expected,
-                "reason": f"database not available ({problem}); nothing was read",
-                "reason_code": "source_not_configured",
-            }
+            allowed = [p.resolve() for p in self.ctx.settings.app_db_paths]
+            try:
+                path = resolve_readable_path(c.db_path or "", self.ctx.settings)
+            except SafetyError as exc:
+                path, problem = None, str(exc)
+            else:
+                problem = "" if path in allowed else "it is not listed in CODED_QA_APP_DB_PATHS"
+            if path is None or problem:
+                return unverified(f"database not available ({problem}); nothing was read", "source_not_configured")
+            run = lambda: run_readonly_query(Path(path), c.query or "", list(c.params), max_rows=50)  # noqa: E731
         try:
-            data = run_readonly_query(Path(path), c.query or "", list(c.params), max_rows=50)
+            data = run()
         except ReadOnlyQueryError as exc:
-            return {
-                "verdict": A.UNVERIFIED,
-                "expected": expected,
-                "reason": f"the read-only query failed: {exc}"[:2000],
-                "reason_code": "query_failed",
-            }
+            return unverified(f"the read-only query failed: {exc}", "query_failed")
         verdict, observed, reason = _compare_rows(c.expect, data["rows"])
         return {
             "verdict": verdict,

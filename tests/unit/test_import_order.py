@@ -14,6 +14,7 @@ MODULES = (
     "business.scenarios",
     "business.outcomes",
     "business.report",
+    "adapters.database",
     "investigation.models",
     "investigation",
     "investigation.orchestrator",

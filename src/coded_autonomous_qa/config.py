@@ -182,6 +182,10 @@ class Settings(BaseModel):
 
     evidence: EvidenceSettings = Field(default_factory=lambda: EvidenceSettings())
     app_db_paths: list[Path] = Field(default_factory=list, description="SQLite files opened read-only.")
+    app_databases: dict[str, str] = Field(
+        default_factory=dict,
+        description="Read-only PostgreSQL databases by name: postgresql://user@host:port/dbname (no password).",
+    )
     allow_secret_injection: bool = False
     max_screens_per_run: int = 40
     log_level: str = "INFO"
@@ -267,6 +271,17 @@ def _evidence_from_env() -> EvidenceSettings:
     )
 
 
+def _databases(values: list[str]) -> dict[str, str]:
+    """``name=postgresql://…`` pairs; each is validated when it is used (adapters.database)."""
+    out: dict[str, str] = {}
+    for item in values:
+        name, sep, dsn = item.partition("=")
+        if not sep or not name.strip() or not dsn.strip():
+            raise ValueError(f"CODED_QA_APP_DATABASES entry {item!r} is not name=postgresql://user@host:port/dbname.")
+        out[name.strip()] = dsn.strip()
+    return out
+
+
 def _paths(values: list[str]) -> list[Path]:
     return [Path(v).expanduser().resolve() for v in values]
 
@@ -280,6 +295,7 @@ def load_settings() -> Settings:
         "pom_dirs": _paths(_env_list("POM_DIRS")),
         "test_dirs": _paths(_env_list("TEST_DIRS")),
         "app_db_paths": _paths(_env_list("APP_DB_PATHS")),
+        "app_databases": _databases(_env_list("APP_DATABASES")),
         "host_profile": _env("HOST_PROFILE", "coded"),
         "host_profile_explicit": _env("HOST_PROFILE") is not None,
         "automation_engine": (_env("AUTOMATION_ENGINE") or "").strip().lower() or None,

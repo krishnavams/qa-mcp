@@ -63,6 +63,8 @@ If a step contains "transfer", "delete", "pay", … step 3 returns `requires_app
 
 `query_application_data(db_path="/Users/you/work/automation/fixtures/qa.sqlite", sql="select status from loan_applications where ref = ?", params=["LA-1001"])` — single SELECT, read-only connection, masked output, only for files in `CODED_QA_APP_DB_PATHS`.
 
+PostgreSQL: set `CODED_QA_APP_DATABASES="loans=postgresql://qa_reader@uat-db.qa.mybank.internal:5432/loans?sslmode=require"` (no password in the URL; put it in `~/.pgpass`) and the host in `CODED_QA_ALLOWED_HOSTS`, then `query_application_data(database="loans", sql="select status from loan_applications where ref = %s", params=["LA-1001"])`. Outcome checks use `"database": "loans"` in place of `db_path`. `get_server_status` lists each configured database and whether it passed the host checks.
+
 ## 7. Business scenarios from a business process
 
 > "Plan the maker-checker tests for the loan approval process."

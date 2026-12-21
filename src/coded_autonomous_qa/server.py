@@ -18,6 +18,7 @@ from pydantic import Field, ValidationError
 
 from coded_autonomous_qa import __version__
 from coded_autonomous_qa.adapters.browser import engine_names, get_engine
+from coded_autonomous_qa.adapters.database import resolve_database, run_readonly_postgres
 from coded_autonomous_qa.adapters.framework import ReadOnlyQueryError, locate_skill, run_readonly_query
 from coded_autonomous_qa.adapters.host_tools import ProfileError, load_profile
 from coded_autonomous_qa.business.models import AcceptanceVerdict, KnowledgeOrigin, ProcessProposal, ScenarioKind
@@ -126,6 +127,16 @@ class Services:
         self.scenarios = ScenarioPlanner(self.ctx, self.execution, self.bugs)
         self.outcomes = OutcomeValidator(self.ctx, self.execution)
         self.reports = BusinessReporter(self.ctx, self.processes)
+
+
+def _postgres_status(settings: Settings) -> list[dict[str, Any]]:
+    out = []
+    for name in sorted(settings.app_databases):
+        try:
+            out.append(resolve_database(name, settings).describe() | {"usable": True})
+        except SafetyError as exc:
+            out.append({"name": name, "kind": "postgresql", "usable": False, "problem": str(exc)})
+    return out
 
 
 def _mask_output(out: dict[str, Any]) -> dict[str, Any]:
@@ -998,11 +1009,11 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     @tool("discovery", RECORDING)
     def verify_business_outcome(run_id: str) -> dict[str, Any]:
         """Decide (again) the business outcome of a finished run from its outcome checks: read-only queries of an
-        allow-listed SQLite database, the captured HAR and backend log, UI assertions and host checks. Each case is
-        accepted (every required check independently verified), rejected, unverified (no check, source not
-        configured, evidence missing, only host-reported) or blocked (the step under test was never reached). The
-        execution outcome is reported separately and is never taken as acceptance. Updates the process, step and
-        transition status from independently verified evidence only."""
+        allow-listed SQLite file or configured PostgreSQL database, the captured HAR and backend log, UI assertions
+        and host checks. Each case is accepted (every required check independently verified), rejected, unverified
+        (no check, source not configured, evidence missing, only host-reported) or blocked (the step under test was
+        never reached). The execution outcome is reported separately and is never taken as acceptance. Updates the
+        process, step and transition status from independently verified evidence only."""
         return svc.outcomes.verify(run_id)
 
     @tool("discovery", RECORDING)
@@ -1066,6 +1077,7 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             "pom_dirs": [{"path": str(p), "exists": p.is_dir()} for p in s.pom_dirs],
             "test_runner": " ".join(s.test_runner_cmd),
             "read_only_databases": [str(p) for p in s.app_db_paths],
+            "read_only_postgres": _postgres_status(s),
         }
         return result(
             ExecutionState.ANALYZED,
@@ -1097,14 +1109,27 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
 
     @tool("discovery", READ_ONLY)
     def query_application_data(
-        db_path: str, sql: str, params: list[Any] | None = None, max_rows: Annotated[int, Field(ge=1, le=1000)] = 200
+        sql: str,
+        db_path: Annotated[str | None, Field(description="A SQLite file listed in CODED_QA_APP_DB_PATHS.")] = None,
+        database: Annotated[
+            str | None, Field(description="A PostgreSQL database named in CODED_QA_APP_DATABASES (%s placeholders).")
+        ] = None,
+        params: list[Any] | None = None,
+        max_rows: Annotated[int, Field(ge=1, le=1000)] = 200,
     ) -> dict[str, Any]:
-        """Read-only SELECT against a configured application SQLite database (CODED_QA_APP_DB_PATHS). Masked."""
-        path = resolve_readable_path(db_path, svc.settings)
-        if path not in [p.resolve() for p in svc.settings.app_db_paths]:
-            raise SafetyError("Database is not listed in CODED_QA_APP_DB_PATHS.", code="db_not_allowed")
+        """Read-only SELECT against a configured application database: a SQLite file (CODED_QA_APP_DB_PATHS) or a
+        PostgreSQL database by name (CODED_QA_APP_DATABASES; read-only transaction, always rolled back). Name exactly
+        one. Masked."""
+        if (db_path is None) == (database is None):
+            raise SafetyError("Name exactly one of db_path (SQLite) or database (PostgreSQL).", code="invalid_input")
         try:
-            data = run_readonly_query(path, sql, params, max_rows)
+            if database is not None:
+                data = run_readonly_postgres(resolve_database(database, svc.settings), sql, params, max_rows)
+            else:
+                path = resolve_readable_path(db_path or "", svc.settings)
+                if path not in [p.resolve() for p in svc.settings.app_db_paths]:
+                    raise SafetyError("Database is not listed in CODED_QA_APP_DB_PATHS.", code="db_not_allowed")
+                data = run_readonly_query(path, sql, params, max_rows)
         except ReadOnlyQueryError as exc:
             raise SafetyError(str(exc), code="query_refused") from exc
         return result(ExecutionState.ANALYZED, f"{len(data['rows'])} row(s) (read-only).", **data)
