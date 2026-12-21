@@ -109,6 +109,7 @@ ENGINES = [
             "list_business_processes",
         ],
     ),
+    ("Business scenario intelligence", ["generate_business_scenarios"]),
     ("Administration", ["get_server_status", "list_pending_approvals", "get_audit_log", "query_application_data"]),
 ]
 TIER = {

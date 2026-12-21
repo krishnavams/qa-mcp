@@ -20,8 +20,9 @@ from coded_autonomous_qa import __version__
 from coded_autonomous_qa.adapters.browser import engine_names, get_engine
 from coded_autonomous_qa.adapters.framework import ReadOnlyQueryError, locate_skill, run_readonly_query
 from coded_autonomous_qa.adapters.host_tools import ProfileError, load_profile
-from coded_autonomous_qa.business.models import KnowledgeOrigin, ProcessProposal
+from coded_autonomous_qa.business.models import KnowledgeOrigin, ProcessProposal, ScenarioKind
 from coded_autonomous_qa.business.process import BusinessProcessEngine
+from coded_autonomous_qa.business.scenarios import ScenarioPlanner
 from coded_autonomous_qa.config import PermissionMode, Settings, get_settings
 from coded_autonomous_qa.engines.bug_hunter import BugHunterEngine
 from coded_autonomous_qa.engines.business_rules import BusinessRuleEngine
@@ -120,6 +121,7 @@ class Services:
         self.nl = NaturalLanguageTestingEngine(self.ctx, self.execution)
         self.regression = RegressionEngine(self.ctx, self.execution)
         self.processes = BusinessProcessEngine(self.ctx)
+        self.scenarios = ScenarioPlanner(self.ctx, self.execution, self.bugs)
 
 
 def _mask_output(out: dict[str, Any]) -> dict[str, Any]:
@@ -964,6 +966,23 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     def list_business_processes(app_id: AppId, status: RuleStatus | None = None) -> dict[str, Any]:
         """Business processes of an application (latest versions)."""
         return svc.processes.list_processes(app_id, status)
+
+    @tool("discovery", RECORDING)
+    def generate_business_scenarios(
+        process_id: str,
+        kinds: Annotated[
+            list[ScenarioKind] | None, Field(description="Scenario kinds to generate; all kinds when omitted.")
+        ] = None,
+        max_per_kind: Annotated[int, Field(ge=1, le=20)] = 5,
+        version: Annotated[int | None, Field(ge=1, description="Process version; the latest when omitted.")] = None,
+    ) -> dict[str, Any]:
+        """Plan business test scenarios from a stored process: positive, negative, boundary, role-based,
+        maker-checker, state transition, cross-module, duplicate submission, failure/recovery and authorization.
+        Each actor segment is its own test case, and later segments depend on earlier ones. State-changing steps are
+        flagged, so running the plan needs a person's approval. Returns a planned plan id and the scenarios (objective,
+        actors, preconditions, test data needs by secret name, expected outcomes, verification points, evidence, risk,
+        limitations) plus the kinds that could not be built and why. Nothing is executed."""
+        return svc.scenarios.generate(process_id, kinds, max_per_kind, version)
 
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:

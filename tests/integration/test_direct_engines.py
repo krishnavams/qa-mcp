@@ -39,6 +39,7 @@ from coded_autonomous_qa.knowledge.models import (
     ScreenObservation,
     StepAction,
     StepStatus,
+    TestCase,
     TestStep,
     VerificationLevel,
 )
@@ -361,3 +362,30 @@ def test_guard_is_the_server_validator(svc, engine, tmp_path):
         with pytest.raises(Exception):  # noqa: B017
             adapter.navigate("http://localhost@evil.example/")
         assert isinstance(NavigationBlocked("x"), Exception)
+
+
+def test_case_is_blocked_when_its_dependency_fails(svc, site):
+    """A case that depends on another runs only if that one passed; otherwise all its steps are blocked, unrun."""
+    app = svc.explorer.register_application("Deps", f"{site}/login.html")["application"]["id"]
+    visible = functools.partial(Assertion, kind=AssertionKind.TEXT_VISIBLE)
+
+    def case(title, text, deps=()):
+        return TestCase(
+            app_id=app,
+            title=title,
+            start_url=f"{site}/login.html",
+            steps=[step(StepAction.ASSERT, expected=f"'{text}' is shown", assertion=visible(value=text))],
+            context={"depends_on_case_ids": list(deps)},
+        )
+
+    failing = case("first fails", "Account locked")
+    dependent = case("depends on the failing one", "Sign in", [failing.id])
+    independent = case("independent", "Sign in")
+    plan = svc.execution.create_plan(app, "dependencies", [failing, dependent, independent])
+    out = svc.execution.start_run(plan.id)
+    assert out["execution_state"] == "executed" and out["outcome"] == "failed", out
+    by_case = {r.test_case_id: r for r in svc.repo.list_step_results(out["run_id"])}
+    assert by_case[failing.id].status is StepStatus.FAILED
+    assert by_case[dependent.id].status is StepStatus.BLOCKED
+    assert "dependency" in by_case[dependent.id].error and failing.id in by_case[dependent.id].error
+    assert by_case[independent.id].status is StepStatus.PASSED

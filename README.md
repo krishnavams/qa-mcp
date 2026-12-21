@@ -39,6 +39,7 @@ Screens and rules say *what* the application does; business processes say *why* 
 - **Grounded in discovered knowledge.** Steps link observed screens, controls, navigation edges, workflows and rules by id, and every reference is checked.
 - **Claims stay claims.** A navigation path or a stated requirement is stored `inferred`; facts and claims are reported separately, and nothing is `verified` until an executed scenario's business outcome is checked by the server.
 - **Versioned.** Every changed definition is kept as a new version.
+- **Business scenarios.** `generate_business_scenarios` plans positive, negative, boundary, role-based, maker-checker, state-transition, cross-module, duplicate-submission, failure/recovery and authorization scenarios from a process: one test case per actor, later cases blocked when an earlier one fails, and any state-changing step gated by a person's approval.
 
 ## How it works (one paragraph)
 
@@ -88,7 +89,7 @@ Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-inte
 | [docs/tools.md](docs/tools.md) | Every MCP tool, resource and prompt (generated from the server) |
 | [docs/workflows.md](docs/workflows.md) | Example QA workflows, step by step |
 | [docs/evidence.md](docs/evidence.md) | Defect evidence and video capture: engines, storage, retention, redaction, backend logs, tools |
-| [docs/business-intelligence/README.md](docs/business-intelligence/README.md) | Business process intelligence: actors, processes, states, transitions (design in `design.md`) |
+| [docs/business-intelligence/README.md](docs/business-intelligence/README.md) | Business process and scenario intelligence: actors, processes, states, transitions, scenarios (design in `design.md`) |
 | [docs/autonomous-bug-investigator/README.md](docs/autonomous-bug-investigator/README.md) | Autonomous Bug Investigator: lifecycle, tools, safety gates, report (design in `design.md`) |
 | [docs/security.md](docs/security.md) | Threat model and every safety control |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |

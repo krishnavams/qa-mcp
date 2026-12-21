@@ -45,6 +45,7 @@ from coded_autonomous_qa.knowledge.models import (
     ExecutionState,
     RuleStatus,
     RuleType,
+    Screen,
     ScreenObservation,
     StepAction,
     StepStatus,
@@ -261,11 +262,42 @@ class BugHunterEngine:
         screen = self.ctx.repo.get_screen(screen_id)
         if screen.app_id != self.ctx.repo.get_application(app_id).id:
             raise SafetyError("Screen belongs to another application.", code="foreign_screen")
+        submit = find_submit(screen.last_observation)
+        if not [f for f in screen.last_observation.fields if f.visible and f.enabled]:
+            return result(ExecutionState.ANALYZED, "No editable fields observed on this screen.", scenarios=[])
+        cases = self.negative_cases(app_id, screen, include_security=include_security, limit=limit)
+        if not cases:
+            return result(
+                ExecutionState.ANALYZED,
+                "No negative or boundary case could be derived: no constraint is known for these fields yet. "
+                "Run discover_business_rules (and verify_business_rules) first.",
+                scenarios=[],
+            )
+        plan = self.execution.create_plan(app_id, f"Negative and boundary tests for {screen.name}", cases)
+        summary = [{"test_case_id": c.id, "title": c.title, "kind": c.kind} for c in cases]
+        note = "" if submit else " No submit control was observed, so validations are checked on field level only."
+        if execute:
+            started = self.execution.start_run(plan.id, approval_id=approval_id)
+            started.update(plan_id=plan.id, scenarios=summary)
+            return started
+        return result(
+            ExecutionState.PLANNED,
+            f"{len(cases)} negative/boundary case(s) in plan {plan.id}; not executed." + note,
+            plan_id=plan.id,
+            requires_approval=plan.destructive,
+            scenarios=summary,
+        )
+
+    def negative_cases(
+        self, app_id: str, screen: Screen, *, include_security: bool = False, limit: int = 30
+    ) -> list[TestCase]:
+        """Negative and boundary cases for one screen's form, not saved and not planned (callers plan them).
+
+        Every other field holds a valid value, so each case changes exactly one variable, and each case ends with a
+        structured assertion that a direct engine evaluates itself."""
         obs = screen.last_observation
         submit = find_submit(obs)
         fields = [f for f in obs.fields if f.visible and f.enabled]
-        if not fields:
-            return result(ExecutionState.ANALYZED, "No editable fields observed on this screen.", scenarios=[])
         rules = self.ctx.repo.list_rules(app_id)
         specs = field_specs(rules, screen.id, fields)
         # every other field holds a valid value (rule-aware, cross-field consistent, generated password unless this
@@ -324,27 +356,7 @@ class BugHunterEngine:
                         tags=[p.category],
                     )
                 )
-        if not cases:
-            return result(
-                ExecutionState.ANALYZED,
-                "No negative or boundary case could be derived: no constraint is known for these fields yet. "
-                "Run discover_business_rules (and verify_business_rules) first.",
-                scenarios=[],
-            )
-        plan = self.execution.create_plan(app_id, f"Negative and boundary tests for {screen.name}", cases)
-        summary = [{"test_case_id": c.id, "title": c.title, "kind": c.kind} for c in cases]
-        note = "" if submit else " No submit control was observed, so validations are checked on field level only."
-        if execute:
-            started = self.execution.start_run(plan.id, approval_id=approval_id)
-            started.update(plan_id=plan.id, scenarios=summary)
-            return started
-        return result(
-            ExecutionState.PLANNED,
-            f"{len(cases)} negative/boundary case(s) in plan {plan.id}; not executed." + note,
-            plan_id=plan.id,
-            requires_approval=plan.destructive,
-            scenarios=summary,
-        )
+        return cases
 
     # ------------------------------------------------------------------
     # anomaly detection

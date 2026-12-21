@@ -105,6 +105,12 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `get_business_process` | discovery | `process_id`*, `version` | A process (latest or given version) with observed facts kept apart from unverified claims, open questions, dangling references, and Mermaid flow and state diagrams. |
 | `list_business_processes` | discovery | `app_id`*, `status` | Business processes of an application (latest versions). |
 
+## Business scenario intelligence
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `generate_business_scenarios` | discovery | `process_id`*, `kinds`, `max_per_kind`, `version` | Plan business test scenarios from a stored process: positive, negative, boundary, role-based, maker-checker, state transition, cross-module, duplicate submission, failure/recovery and authorization. Each actor segment is its own test case, and later segments depend on earlier ones. State-changing steps are flagged, so running the plan needs a person's approval. Returns a planned plan id and the scenarios (objective, actors, preconditions, test data needs by secret name, expected outcomes, verification points, evidence, risk, limitations) plus the kinds that could not be built and why. Nothing is executed. |
+
 ## Administration
 
 | Tool | Tier | Parameters | Description |

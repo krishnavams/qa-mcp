@@ -62,3 +62,16 @@ If a step contains "transfer", "delete", "pay", … step 3 returns `requires_app
 ## 6. Data check against a test database (read-only)
 
 `query_application_data(db_path="/Users/you/work/automation/fixtures/qa.sqlite", sql="select status from loan_applications where ref = ?", params=["LA-1001"])` — single SELECT, read-only connection, masked output, only for files in `CODED_QA_APP_DB_PATHS`.
+
+## 7. Business scenarios from a business process
+
+> "Plan the maker-checker tests for the loan approval process."
+
+1. Learn the app and its rules (sections 1 and 2), then `discover_workflows(app_id)`.
+2. `register_business_actor` for each actor, with `permissions`, `forbidden` and `login_ref` (a secret **name**, e.g. `MAKER` → `${secret:MAKER_USERNAME}` / `${secret:MAKER_PASSWORD}`).
+3. `propose_business_process(app_id, process, origin="human_declared", …)` with steps linked to observed screens and controls, business states, and transitions with allowed and forbidden actors.
+4. `generate_business_scenarios(process_id)` → `planned` plan id and scenarios: positive, negative, boundary, role-based, maker-checker, state transition, cross-module, duplicate submission, failure/recovery, authorization. Read `limitations` and `not_generated`.
+5. `execute_test_plan(plan_id)` → `requires_approval` (the plan has state-changing steps). A person checks the target is an approved non-production environment and runs `coded-qa approve <approval_id>`; then `execute_test_plan(plan_id, approval_id=…)`.
+6. Cases run in plan order. A case whose dependency did not pass is `blocked`, never run. Passing steps are not a business acceptance: expected outcomes are decided by outcome checks (a later phase).
+
+Details: [business-intelligence/README.md](business-intelligence/README.md).

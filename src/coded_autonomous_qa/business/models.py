@@ -257,6 +257,62 @@ def _has_cycle(graph: dict[str, list[str]]) -> bool:
     return any(visit(n) for n in graph)
 
 
+# ----------------------------------------------------------------------------- scenarios
+class ScenarioKind(StrEnum):
+    POSITIVE = "positive"  # the process end to end, each step by its own actor
+    NEGATIVE = "negative"  # invalid input on a process form
+    BOUNDARY = "boundary"  # values at the edges of what a process form allows
+    ROLE_BASED = "role_based"  # an actor who may not take a step attempts it
+    MAKER_CHECKER = "maker_checker"  # the actor who made an item attempts the step reserved for someone else
+    STATE_TRANSITION = "state_transition"  # a step attempted while the item is in a state the step does not start from
+    CROSS_MODULE = "cross_module"  # data entered in one module is used in another
+    DUPLICATE_SUBMISSION = "duplicate_submission"  # the same state-changing step is sent twice with the same data
+    FAILURE_RECOVERY = "failure_recovery"  # a step is abandoned part-way, then done again
+    AUTHORIZATION = "authorization"  # a state-changing step is attempted without signing in
+
+
+class RiskLevel(StrEnum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    CRITICAL = "critical"
+
+
+class BusinessScenario(Strict):
+    """A business test scenario: why it exists, who takes part, what it needs and what must be true afterwards.
+
+    Its steps are ordinary test cases in one plan (one case per actor segment, in order). ``expected_outcomes`` and
+    ``verification_points`` are expectations stated in business terms. They are not assertions: nothing here is
+    checked automatically until outcome checks decide it (a later phase), so a run whose steps pass is never, by
+    itself, a business acceptance."""
+
+    id: str = Field(default_factory=lambda: new_id("scn"))
+    process_id: str
+    process_version: int
+    kind: ScenarioKind
+    title: str = Field(min_length=3, max_length=300)
+    objective: str = Field(min_length=3, max_length=2000)
+    actor_ids: list[str] = Field(default_factory=list, description="Actors taking part, in the order they act.")
+    roles: list[str] = Field(default_factory=list)
+    preconditions: list[str] = Field(default_factory=list)
+    test_data: list[str] = Field(
+        default_factory=list, description="Test data needs. Secrets appear by reference name only, never as values."
+    )
+    test_data_token: str = Field(description="Unique marker in this scenario's generated values, to find its items.")
+    test_case_ids: list[str] = Field(min_length=1, description="The scenario's cases, in execution order.")
+    process_step_ids: list[str] = Field(default_factory=list)
+    expected_outcomes: list[str] = Field(min_length=1)
+    expects_refusal: bool = Field(
+        default=False, description="The business expects the attempted step to be refused (negative paths)."
+    )
+    verification_points: list[str] = Field(default_factory=list)
+    required_evidence: list[str] = Field(default_factory=list)
+    state_changing: bool = False
+    risk: RiskLevel
+    risk_reasons: list[str] = Field(min_length=1)
+    limitations: list[str] = Field(default_factory=list)
+
+
 # ----------------------------------------------------------------------------- tool input (untrusted proposals)
 class ProposedStep(Strict):
     """A step as the host proposes it. Ids, status, confidence and evidence are set by the server."""

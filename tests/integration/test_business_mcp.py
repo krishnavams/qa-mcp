@@ -5,10 +5,11 @@ from __future__ import annotations
 import pytest
 from mcp import Client
 
+from coded_autonomous_qa.business.models import KnowledgeOrigin, ScenarioKind
 from coded_autonomous_qa.knowledge import SQLiteKnowledgeRepository
 from coded_autonomous_qa.server import create_server
 from tests.conftest import make_settings
-from tests.unit.business_support import build_app, maker_checker_proposal
+from tests.unit.business_support import build_app, maker_checker_proposal, register_actors
 
 BUSINESS_TOOLS = {
     "register_business_actor": True,  # name -> may write (not read-only)
@@ -17,6 +18,7 @@ BUSINESS_TOOLS = {
     "derive_business_process": True,
     "get_business_process": False,
     "list_business_processes": False,
+    "generate_business_scenarios": True,
 }
 
 
@@ -111,4 +113,40 @@ async def test_process_lifecycle_over_mcp_is_audited_and_never_verified(server):
         resources = await c.read_resource(f"qa://applications/{ids['app']}/processes")
         assert "Loan application approval" in resources.contents[0].text
     audited = {e["tool"] for e in svc.repo.list_audit(100)}
-    assert set(BUSINESS_TOOLS) <= audited
+    assert set(BUSINESS_TOOLS) - {"generate_business_scenarios"} <= audited  # audited in the scenario test
+
+
+async def test_business_scenarios_over_mcp_are_planned_audited_and_gated(server):
+    mcp, svc = server
+    ids = build_app(svc)
+    register_actors(svc, ids["app"])
+    pid = svc.processes.propose_process(
+        ids["app"], maker_checker_proposal(svc, ids), KnowledgeOrigin.HUMAN_DECLARED, 0.8, "REQ-LOAN-7"
+    )["process"]["id"]
+    async with Client(mcp) as c:
+        tool = next(t for t in (await c.list_tools()).tools if t.name == "generate_business_scenarios")
+        assert tool.annotations.read_only_hint is False and tool.annotations.destructive_hint is False
+        schema = tool.input_schema
+        assert schema["required"] == ["process_id"]
+        kinds = schema["properties"]["kinds"]["anyOf"][0]["items"]
+        enum = kinds.get("enum") or schema["$defs"][kinds["$ref"].split("/")[-1]]["enum"]
+        assert set(enum) == {k.value for k in ScenarioKind}
+        out = data(
+            await c.call_tool(
+                "generate_business_scenarios",
+                {"process_id": pid, "kinds": ["positive", "maker_checker"], "max_per_kind": 2},
+            )
+        )
+        assert out["execution_state"] == "planned" and out["requires_approval"] is True
+        assert {s["kind"] for s in out["scenarios"]} == {"positive", "maker_checker"}
+        positive = next(s for s in out["scenarios"] if s["kind"] == "positive")
+        # secret NAMES survive output masking; no value is ever part of a scenario
+        assert any("MAKER_USERNAME" in t for t in positive["test_data"])
+        run = data(await c.call_tool("execute_test_plan", {"plan_id": out["plan_id"]}))
+        assert run["execution_state"] == "requires_approval" and run["flagged_steps"]
+        missing = data(await c.call_tool("generate_business_scenarios", {"process_id": "proc_nope"}))
+        assert missing["error_code"] == "not_found"
+        bad = await c.call_tool("generate_business_scenarios", {"process_id": pid, "kinds": ["lottery"]})
+        assert bad.is_error or bad.structured_content.get("error_code") == "validation_error"
+    assert svc.repo.list_runs(ids["app"]) == []
+    assert "generate_business_scenarios" in {e["tool"] for e in svc.repo.list_audit(100)}

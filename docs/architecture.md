@@ -11,7 +11,7 @@
 
 ```
 src/coded_autonomous_qa/
-├── server.py           MCP surface: 65 tools, resources and prompts; audit + error wrapper
+├── server.py           MCP surface: 66 tools, resources and prompts; audit + error wrapper
 ├── cli.py              coded-qa serve | approve | reject | approvals | doctor | coded-config | audit
 ├── config.py           CODED_QA_* settings; data dir under ~/Library/Application Support
 ├── logging_setup.py    JSON-lines logs to stderr (stdout is the MCP transport), masked
@@ -25,7 +25,7 @@ src/coded_autonomous_qa/
 ├── engines/            explorer (16), business_rules (17), bug_hunter (18), nl_testing (19),
 │                       regression (20), execution (shared run core), values (test data)
 ├── investigation/      autonomous bug investigator (see below)
-└── business/           business actors, processes, states, transitions (models.py, process.py)
+└── business/           business actors, processes, states, transitions, scenarios (models.py, process.py, scenarios.py)
 ```
 
 Engines depend only on `EngineContext` (settings + `KnowledgeRepository` Protocol + host profile). The MCP layer is thin: it validates input with pydantic, calls one engine method, audits and masks.
@@ -165,7 +165,7 @@ Data location (outside the repository):
 
 ## Business processes
 
-`business/` records actors, end-to-end processes, business states and transitions on top of discovered knowledge. Steps reference screens, components, navigation edges, workflows and rules by id (each reference is checked); nothing is copied. Statuses follow the business-rule lifecycle, but a process is never `observed`, and nothing becomes `verified` without independently verified execution evidence. Details: [business-intelligence/README.md](business-intelligence/README.md).
+`business/` records actors, end-to-end processes, business states and transitions on top of discovered knowledge. Steps reference screens, components, navigation edges, workflows and rules by id (each reference is checked); nothing is copied. Statuses follow the business-rule lifecycle, but a process is never `observed`, and nothing becomes `verified` without independently verified execution evidence. `generate_business_scenarios` plans scenarios of ten kinds from a process as ordinary test cases, one case per actor segment, linked by `context.depends_on_case_ids`; the execution engine blocks a case whose dependency did not pass, and any step flagged `destructive` needs approval. Details: [business-intelligence/README.md](business-intelligence/README.md).
 
 ## Regression learning
 

@@ -1,6 +1,6 @@
 # Business Intelligence & Business Outcome Validation: Phase 0 design
 
-Status: **Phase 0 approved (decisions Q1–Q6 as recommended). Phase 1 implemented**, see [README.md](README.md). Phases 2–5 not started.
+Status: **Phase 0 approved (decisions Q1–Q6 as recommended). Phases 1 and 2 implemented**, see [README.md](README.md). Phases 3–5 not started.
 
 Phase 1 differences from this design: the actor's login is `login_ref` (a secret *name*), because a field named `credential_ref` is masked by the output masking; the process content hash excludes ids, timestamps and evidence wording so that re-proposing the same definition is idempotent; `Condition.check` waits for Phase 3 (`OutcomeCheck`).
 
@@ -224,6 +224,20 @@ Tools: `register_business_actor` (RECORDING), `list_business_actors` (READ_ONLY)
 
 Process steps with `changes_business_state` True **or unknown** generate `destructive=True` steps, so any plan
 that submits, approves or rejects needs a person's `coded-qa approve`.
+
+As implemented, Phase 2 differs from this plan in these points:
+
+* `ScenarioPlanner(ctx, execution, bugs)`: negative and boundary scenarios reuse `BugHunterEngine.negative_cases`
+  (extracted from `generate_negative_scenarios`, behaviour unchanged). `SubmissionEngine` and the NL engine are not
+  used: the bug hunter's probes already include boundary-valid values, and process steps map to observed components
+  directly.
+* `outcome_checks` are not added to `TestCase` yet. Expected outcomes are scenario text (`expected_outcomes`,
+  `verification_points`) until Phase 3 adds machine-checkable outcome checks. No business expectation is turned into
+  a UI assertion.
+* Scenarios are not stored in a table; the plan's cases carry the scenario metadata in `context`.
+* State-transition scenarios skip a step attempted right after itself (the duplicate-submission scenario covers that).
+* `record_step_result` also refuses a PASSED report while a dependency is still pending (`dependency_pending`), and a
+  run selection without its dependencies is refused (`dependency_not_selected`).
 
 ### Phase 3: Business Outcome Validation (critical)
 
