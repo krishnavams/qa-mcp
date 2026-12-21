@@ -15,6 +15,7 @@ from typing import Any
 
 from coded_autonomous_qa.adapters.browser.semantic import parse_assertion, target_for_step, to_playwright_selector
 from coded_autonomous_qa.adapters.code_index import name_similarity
+from coded_autonomous_qa.business.report import acceptance_lines
 from coded_autonomous_qa.engines.context import EngineContext, result
 from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.values import probes_for
@@ -441,48 +442,6 @@ class NaturalLanguageTestingEngine:
     # ------------------------------------------------------------------
     # reports
     # ------------------------------------------------------------------
-    def _business_section(self, run_id: str, outcome: str | None, acceptance: dict[str, Any]) -> list[str]:
-        counts = ", ".join(f"{k} {v}" for k, v in acceptance["counts"].items() if v) or "none"
-        lines = [
-            "",
-            "## Execution outcome",
-            "",
-            f"- Steps: **{outcome or 'not available'}** — what the steps did; this is not a business acceptance.",
-            "",
-            "## Business acceptance",
-            "",
-            f"- Verdict: **{acceptance['verdict']}** ({counts})",
-            "- accepted = every required outcome check independently verified; unverified = not decided (no check, "
-            "source not configured, evidence missing, or only reported by the host); blocked = the step under test "
-            "was not reached.",
-        ]
-        for o in self.ctx.repo.list_business_outcomes(run_id):
-            tc = self.ctx.repo.get_test_case(o.test_case_id)
-            lines += [
-                "",
-                f"### {tc.title}: **{o.verdict.value}** (steps: {o.execution_outcome})",
-                "",
-                mask_text(o.reason),
-            ]
-            if o.checks:
-                lines += [
-                    "",
-                    "| Check | Source | Expected | Observed | Verdict | Verification | Reason |",
-                    "|-------|--------|----------|----------|---------|--------------|--------|",
-                ]
-            for c in o.checks:
-                cells = [
-                    c.description + ("" if c.required else " (optional)"),
-                    c.source.value,
-                    c.expected,
-                    c.observed or "-",
-                    c.verdict.value.upper(),
-                    c.verification.value,
-                    c.reason,
-                ]
-                lines.append("| " + " | ".join(mask_text(x).replace("|", "/")[:200] for x in cells) + " |")
-        return lines
-
     def generate_execution_report(self, run_id: str) -> dict[str, Any]:
         run = self.ctx.repo.get_run(run_id)
         lines = [
@@ -551,7 +510,7 @@ class NaturalLanguageTestingEngine:
                 data["test_cases"].append({"test_case": tc.model_dump(), "results": [r.model_dump() for r in rs]})
             acceptance = run.summary.get("business_acceptance")
             if acceptance:  # only runs with business test cases; other reports are unchanged
-                lines += self._business_section(run.id, run.outcome, acceptance)
+                lines += acceptance_lines(self.ctx.repo, run.id, run.outcome, acceptance)
                 data["business_outcomes"] = [
                     o.model_dump(mode="json") for o in self.ctx.repo.list_business_outcomes(run.id)
                 ]

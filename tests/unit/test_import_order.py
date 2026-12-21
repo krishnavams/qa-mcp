@@ -13,6 +13,7 @@ MODULES = (
     "business.process",
     "business.scenarios",
     "business.outcomes",
+    "business.report",
     "investigation.models",
     "investigation",
     "investigation.orchestrator",

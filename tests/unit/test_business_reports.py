@@ -1,0 +1,222 @@
+# ruff: noqa: F811  (the loan and app_db fixtures are imported from test_business_outcomes)
+"""Business QA reports (phase 5): the process view, a run's business acceptance and the application report. They
+restate stored decisions only: planned is not tested, executed is not accepted, and nothing is re-evaluated."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from coded_autonomous_qa.business.models import ScenarioKind
+from coded_autonomous_qa.business.report import acceptance_lines, cell, render_html, render_markdown
+from coded_autonomous_qa.knowledge.models import Defect
+from tests.unit.business_support import build_app, maker_checker_proposal
+from tests.unit.test_business_outcomes import (  # noqa: F401  (fixtures)
+    HUMAN,
+    _plan,
+    _positive_run,
+    _report_all,
+    _start,
+    _write,
+    app_db,
+    loan,
+)
+
+KINDS = {k.value for k in ScenarioKind}
+
+
+def _proc(report: dict, pid: str) -> dict:
+    return next(p for p in report["processes"] if p["id"] == pid)
+
+
+def _rejected(svc, pid, db):
+    """Every step passes; the approval was never written (the record stays Pending Approval)."""
+    return _positive_run(svc, pid, db, status="Pending Approval", account=False)
+
+
+# ----------------------------------------------------------------------------- process view
+class TestProcessView:
+    def test_process_markdown_shows_steps_diagrams_and_claims(self, loan):
+        svc, _ids, pid, _db = loan
+        md = svc.reports.process_markdown(pid)
+        assert md.startswith("# Business process — Loan application approval (v1)")
+        assert "- Status: **inferred** (origin human_declared, confidence 0.80)" in md
+        assert "It is a hypothesis until an executed scenario verifies its business outcome" in md
+        assert "## Actors" in md and "- Maker (Loan officer)" in md and "- Checker (Credit manager)" in md
+        assert "| # | Step | Actor | Screen | Changes business data | Outcome checks | Status |" in md
+        assert "```mermaid\nflowchart LR" in md and "```mermaid\nstateDiagram-v2" in md
+        assert "| Draft | Pending Approval |" in md
+        assert "## Facts and claims" in md and "0 verified" in md
+
+    def test_process_markdown_after_verification_says_verified(self, loan):
+        svc, _ids, pid, db = loan
+        _positive_run(svc, pid, db)
+        md = svc.reports.process_markdown(pid)
+        assert "- Status: **verified**" in md
+        assert "Its business outcome was verified by an executed scenario." in md
+
+
+# ----------------------------------------------------------------------------- acceptance view
+class TestAcceptanceView:
+    def test_unfinished_run_has_no_outcome(self, loan):
+        svc, _ids, pid, _db = loan
+        out = _plan(svc, pid, ScenarioKind.POSITIVE)
+        rid = _start(svc, out["plan_id"])
+        md = svc.reports.acceptance_markdown(rid)
+        assert md.startswith(f"# Business acceptance — {rid}")
+        assert "No business outcome recorded: the run is not finished." in md
+
+    def test_accepted_run_shows_both_outcomes_and_every_check(self, loan):
+        svc, _ids, pid, db = loan
+        _out, _s, _maker, checker, rid, _last = _positive_run(svc, pid, db)
+        md = svc.reports.acceptance_markdown(rid)
+        assert "## Execution outcome" in md and "- Steps: **passed**" in md
+        assert "- Verdict: **accepted**" in md
+        assert f"### {checker.title}: **accepted** (steps: passed)" in md
+        assert "| Application is Approved | database |" in md and "independently_verified" in md
+
+    def test_execution_report_keeps_the_same_business_section(self, loan):
+        svc, _ids, pid, db = loan
+        rid = _rejected(svc, pid, db)[4]
+        run = svc.repo.get_run(rid)
+        lines = acceptance_lines(svc.repo, rid, run.outcome, run.summary["business_acceptance"])
+        report = svc.nl.generate_execution_report(rid)["markdown"]
+        assert "\n".join(lines) in report and "- Verdict: **rejected**" in report
+
+
+# ----------------------------------------------------------------------------- application report
+class TestApplicationReport:
+    def test_application_without_processes(self, services):
+        ids = build_app(services)
+        out = services.reports.report(ids["app"])
+        s = out["data"]["summary"]
+        assert s["processes"] == 0 and s["scenarios_planned"] == 0 and s["defects"] == 0
+        assert "No defect linked to a business process or outcome." in out["markdown"]
+
+    def test_planned_is_not_evaluated(self, loan):
+        svc, ids, pid, _db = loan
+        _plan(svc, pid, ScenarioKind.POSITIVE)
+        p = _proc(svc.reports.application_report(ids["app"]), pid)
+        assert p["status"] == "inferred" and p["claims_verified"] == 0
+        positive = p["scenario_kinds"]["positive"]
+        assert positive == {
+            "planned": 1,
+            "evaluated": 0,
+            "verdicts": {},
+            "latest_run_ids": [],
+            "evaluated_on_older_version": 0,
+        }
+        assert p["never_evaluated"] == ["positive"]
+        assert set(p["not_planned"]) == KINDS - {"positive"}
+
+    def test_accepted_scenario_and_verified_process(self, loan):
+        svc, ids, pid, db = loan
+        rid = _positive_run(svc, pid, db)[4]
+        report = svc.reports.application_report(ids["app"])
+        p = _proc(report, pid)
+        assert p["status"] == "verified" and p["claims_verified"] >= 1
+        assert p["scenario_kinds"]["positive"]["verdicts"] == {"accepted": 1}
+        assert p["scenario_kinds"]["positive"]["latest_run_ids"] == [rid]
+        assert p["never_evaluated"] == []
+        assert report["summary"]["scenario_verdicts"] == {"accepted": 1}
+        assert report["summary"]["processes_verified"] == 1
+
+    def test_only_the_latest_evaluation_of_a_scenario_counts(self, loan):
+        svc, ids, pid, db = loan
+        out, _s, _maker, _checker, first, _last = _positive_run(svc, pid, db)
+        _write(db, "DELETE FROM applications")
+        _write(db, "DELETE FROM accounts")
+        second = _start(svc, out["plan_id"])
+        _report_all(svc, second)
+        positive = _proc(svc.reports.application_report(ids["app"]), pid)["scenario_kinds"]["positive"]
+        assert positive["evaluated"] == 1 and positive["verdicts"] == {"rejected": 1}
+        assert positive["latest_run_ids"] == [second] and second != first
+
+    def test_verdict_on_an_older_process_version_is_flagged(self, loan):
+        svc, ids, pid, db = loan
+        _positive_run(svc, pid, db)
+        proposal = maker_checker_proposal(svc, ids)
+        proposal.objective = "Changed objective"
+        assert svc.processes.propose_process(ids["app"], proposal, HUMAN, 0.8, "v2")["process"]["version"] == 2
+        p = _proc(svc.reports.application_report(ids["app"]), pid)
+        assert p["version"] == 2 and p["scenario_kinds"]["positive"]["evaluated_on_older_version"] == 1
+
+    def test_business_defects_carry_their_classification(self, loan):
+        svc, ids, pid, db = loan
+        rid = _rejected(svc, pid, db)[4]
+        defect = svc.bugs.create_defect_report(rid)["defect"]
+        report = svc.reports.application_report(ids["app"])
+        (entry,) = report["defects"]
+        assert entry["id"] == defect["id"] and entry["classification"] is None and entry["investigation_id"] is None
+        assert report["summary"]["defects_by_classification"] == {"not analysed": 1}
+        inv, _ = svc.investigator.start(defect["id"])
+        svc.investigator.analyse(inv.id)
+        svc.investigator.analyse_root_cause(inv.id)
+        out = svc.reports.report(ids["app"])
+        (entry,) = out["data"]["defects"]
+        assert entry["investigation_id"] == inv.id and entry["classification"] == "probable_defect"
+        assert entry["root_cause_established"] is False
+        assert out["data"]["summary"]["defects_by_classification"] == {"probable_defect": 1}
+        assert f"| {defect['id']} |" in out["markdown"] and "| probable_defect | no |" in out["markdown"]
+        assert out["data"]["processes"][0]["scenario_kinds"]["positive"]["verdicts"] == {"rejected": 1}
+
+    def test_a_defect_without_business_context_is_not_listed(self, loan):
+        svc, ids, _pid, _db = loan
+        svc.repo.save_defect(Defect(app_id=ids["app"], title="Button misaligned", environment="uat", signature="s1"))
+        assert len(svc.repo.list_defects(ids["app"])) == 1
+        assert svc.reports.application_report(ids["app"])["defects"] == []
+
+    def test_report_reads_only(self, loan):
+        svc, ids, pid, db = loan
+        rid = _positive_run(svc, pid, db)[4]
+        before = (svc.repo.stats(), svc.repo.get_run(rid).model_dump(), svc.repo.get_process(pid).model_dump())
+        svc.reports.report(ids["app"])
+        svc.reports.process_markdown(pid)
+        svc.reports.acceptance_markdown(rid)
+        assert before == (svc.repo.stats(), svc.repo.get_run(rid).model_dump(), svc.repo.get_process(pid).model_dump())
+
+
+# ----------------------------------------------------------------------------- export and rendering
+class TestExport:
+    def test_export_writes_markdown_and_json_into_the_data_dir(self, loan):
+        svc, ids, pid, db = loan
+        _positive_run(svc, pid, db)
+        out = svc.reports.export(ids["app"])
+        assert out["execution_state"] == "analyzed" and "html_path" not in out
+        md, js = Path(out["report_path"]), Path(out["json_path"])
+        assert md.parent == svc.settings.data_dir / "reports" and md.name == f"business-{ids['app']}.md"
+        assert md.read_text(encoding="utf-8") == out["markdown"]
+        assert json.loads(js.read_text(encoding="utf-8"))["summary"] == out["summary"]
+        assert "1 process(es), 1 verified; 1 scenario(s) planned, 1 evaluated; 0 business defect(s)" in out["message"]
+
+    def test_html_is_static_and_escaped(self, loan):
+        svc, ids, pid, db = loan
+        _positive_run(svc, pid, db)
+        out = svc.reports.export(ids["app"], html_report=True)
+        page = Path(out["html_path"]).read_text(encoding="utf-8")
+        assert page.startswith("<!DOCTYPE html>") and "Content-Security-Policy" in page
+        assert "<script" not in page and "src=" not in page and "href=" not in page
+        assert '<span class="v-accepted">accepted 1</span>' in page
+
+    def test_hostile_text_is_escaped_in_html_and_markdown(self, services):
+        build = services.reports.report(build_app(services)["app"])["data"]
+        build["app_name"] = "<script>alert(1)</script>"
+        build["defects"] = [
+            {
+                "id": "bug_1",
+                "title": "a | b <img src=x onerror=alert(1)>",
+                "severity": "high",
+                "status": "suspected",
+                "investigation_id": None,
+                "investigation_state": None,
+                "classification": None,
+                "root_cause_established": None,
+            }
+        ]
+        page = render_html(build)
+        assert "<script>" not in page and "<img" not in page and "&lt;script&gt;" in page
+        md = render_markdown(build)
+        assert "a / b" in md and "| a | b" not in md
+
+    def test_cells_are_masked(self):
+        assert "hunter2" not in cell("password=hunter2")

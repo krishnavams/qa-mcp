@@ -23,6 +23,7 @@ from coded_autonomous_qa.adapters.host_tools import ProfileError, load_profile
 from coded_autonomous_qa.business.models import AcceptanceVerdict, KnowledgeOrigin, ProcessProposal, ScenarioKind
 from coded_autonomous_qa.business.outcomes import OutcomeValidator
 from coded_autonomous_qa.business.process import BusinessProcessEngine
+from coded_autonomous_qa.business.report import BusinessReporter
 from coded_autonomous_qa.business.scenarios import ScenarioPlanner
 from coded_autonomous_qa.config import PermissionMode, Settings, get_settings
 from coded_autonomous_qa.engines.bug_hunter import BugHunterEngine
@@ -124,6 +125,7 @@ class Services:
         self.processes = BusinessProcessEngine(self.ctx)
         self.scenarios = ScenarioPlanner(self.ctx, self.execution, self.bugs)
         self.outcomes = OutcomeValidator(self.ctx, self.execution)
+        self.reports = BusinessReporter(self.ctx, self.processes)
 
 
 def _mask_output(out: dict[str, Any]) -> dict[str, Any]:
@@ -1024,6 +1026,19 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         observed value, verification level, reason and evidence."""
         return svc.outcomes.acceptance(run_id)
 
+    @tool("discovery", RECORDING)
+    def export_business_report(
+        app_id: str,
+        html: Annotated[bool, Field(description="Also write a self-contained static HTML page (no script).")] = False,
+        run_limit: Annotated[int, Field(ge=1, le=500, description="How many of the most recent runs to read.")] = 50,
+    ) -> dict[str, Any]:
+        """Application-wide business QA report, written to the server's data directory as Markdown and JSON (and
+        optionally static HTML): each process with its status and verified claims, scenario coverage by kind
+        (planned, evaluated, the latest stored verdicts, and kinds not planned or never evaluated), and the business
+        defects with their investigation classification. Reads stored records only; nothing is executed or
+        re-evaluated."""
+        return svc.reports.export(app_id, html, run_limit)
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""
@@ -1129,6 +1144,30 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     def run_report_resource(run_id: str) -> str:
         return svc.nl.generate_execution_report(run_id)["markdown"]
 
+    @mcp.resource(
+        "qa://processes/{process_id}",
+        mime_type="text/markdown",
+        description="A business process: steps, actors, Mermaid flow and state diagrams, facts vs claims.",
+    )
+    def process_resource(process_id: str) -> str:
+        return svc.reports.process_markdown(process_id)
+
+    @mcp.resource(
+        "qa://runs/{run_id}/acceptance",
+        mime_type="text/markdown",
+        description="A run's execution outcome and business acceptance, with every outcome check.",
+    )
+    def acceptance_resource(run_id: str) -> str:
+        return svc.reports.acceptance_markdown(run_id)
+
+    @mcp.resource(
+        "qa://applications/{app_id}/business-report",
+        mime_type="text/markdown",
+        description="Business QA report: process status, scenario coverage, latest verdicts, classified defects.",
+    )
+    def business_report_resource(app_id: str) -> str:
+        return svc.reports.report(app_id)["markdown"]
+
     # ======================================================================
     # Prompts
     # ======================================================================
@@ -1173,6 +1212,52 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             "generate_negative_scenarios for form screens. 3. Execute the plans, reporting every step. "
             "4. analyze_test_failures; create_defect_report for product failures; re-run to reproduce before "
             "calling a defect confirmed."
+        )
+
+    @mcp.prompt(description="Model an application's business processes from what was discovered.")
+    def business_process_discovery(app_id: str) -> str:
+        return (
+            f"Model the business processes of application {app_id}.\n"
+            "1. get_application_inventory, get_application_map, discover_workflows and list_business_rules: know what "
+            "was observed.\n"
+            "2. register_business_actor for each business role (permissions and forbidden actions as stated by the "
+            "user or the requirements; ask when unknown).\n"
+            "3. derive_business_process from a discovered workflow, or propose_business_process from requirements the "
+            "user gave. Mark every state-changing step (changes_business_state) and declare outcome checks on "
+            "postconditions where the result can be observed (database, HAR, backend log, UI).\n"
+            "4. get_business_process; read qa://processes/<process_id>. Report observed facts and claims separately: "
+            "a process stays a hypothesis until an executed scenario verifies it. Never invent screens, fields or "
+            "actors that no tool returned."
+        )
+
+    @mcp.prompt(description="Plan, run and judge business scenarios for a process.")
+    def business_scenario_testing(process_id: str) -> str:
+        return (
+            f"Test business process {process_id}.\n"
+            "1. generate_business_scenarios; show the scenarios, their risks, limitations and which steps need "
+            "approval. Run only in UAT or another approved test environment.\n"
+            "2. execute_test_plan. If it requires approval, ask the user to run `coded-qa approve <id>` locally; never "
+            "approve on their behalf. Perform each action request with the host tool and call record_step_result for "
+            "EVERY step with the real outcome. Never retry a submission, payment or approval step and never reverse "
+            "a transaction as cleanup.\n"
+            "3. For each outcome check with source 'host', observe it and call record_business_check_result.\n"
+            "4. get_business_acceptance (or read qa://runs/<run_id>/acceptance). Report the execution outcome and the "
+            "business acceptance separately: passing steps are not an acceptance, and unverified is not accepted.\n"
+            "5. Rejected cases: follow the business_failure_investigation prompt."
+        )
+
+    @mcp.prompt(description="Investigate a rejected business outcome down to a classified failure.")
+    def business_failure_investigation(run_id: str) -> str:
+        return (
+            f"Investigate the business failures of run {run_id}.\n"
+            "1. get_business_acceptance; list the rejected cases and their rejected checks.\n"
+            "2. create_defect_report(run_id) for each failure, then start_bug_investigation(defect_id) and "
+            "get_investigation_timeline.\n"
+            "3. plan_bug_reproduction; if it needs approval, ask the user to run `coded-qa approve <id>`; then "
+            "run_bug_reproduction.\n"
+            "4. analyse_root_cause. Report the classification and its basis exactly as returned, with the competing "
+            "classifications; say 'no root cause is established' unless root_cause_established is true.\n"
+            "5. export_investigation_report, then export_business_report for the application overview."
         )
 
     if svc.settings.permission_mode is PermissionMode.DISCOVERY:

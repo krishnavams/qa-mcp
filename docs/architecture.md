@@ -11,7 +11,7 @@
 
 ```
 src/coded_autonomous_qa/
-├── server.py           MCP surface: 69 tools, resources and prompts; audit + error wrapper
+├── server.py           MCP surface: 70 tools, resources and prompts; audit + error wrapper
 ├── cli.py              coded-qa serve | approve | reject | approvals | doctor | coded-config | audit
 ├── config.py           CODED_QA_* settings; data dir under ~/Library/Application Support
 ├── logging_setup.py    JSON-lines logs to stderr (stdout is the MCP transport), masked
@@ -26,7 +26,7 @@ src/coded_autonomous_qa/
 │                       regression (20), execution (shared run core), values (test data)
 ├── investigation/      autonomous bug investigator (see below)
 └── business/           business actors, processes, states, transitions, scenarios, outcome validation
-│                       (models.py, process.py, scenarios.py, outcomes.py)
+│                       (models.py, process.py, scenarios.py, outcomes.py, report.py)
 ```
 
 Engines depend only on `EngineContext` (settings + `KnowledgeRepository` Protocol + host profile). The MCP layer is thin: it validates input with pydantic, calls one engine method, audits and masks.
@@ -166,7 +166,7 @@ Data location (outside the repository):
 
 ## Business processes
 
-`business/` records actors, end-to-end processes, business states and transitions on top of discovered knowledge. Steps reference screens, components, navigation edges, workflows and rules by id (each reference is checked); nothing is copied. Statuses follow the business-rule lifecycle, but a process is never `observed`, and nothing becomes `verified` without independently verified execution evidence. `generate_business_scenarios` plans scenarios of ten kinds from a process as ordinary test cases, one case per actor segment, linked by `context.depends_on_case_ids`; the execution engine blocks a case whose dependency did not pass, and any step flagged `destructive` needs approval. After a run, `business/outcomes.py` (an `ExecutionEngine.finish_hooks` entry, so it can never change the step outcome) decides each case's business verdict (`accepted` / `rejected` / `unverified` / `blocked`) from outcome checks against a read-only SQLite database, the captured HAR and backend log, UI assertions and host reports, and moves process, step and transition status only on independently verified evidence. Details: [business-intelligence/README.md](business-intelligence/README.md).
+`business/` records actors, end-to-end processes, business states and transitions on top of discovered knowledge. Steps reference screens, components, navigation edges, workflows and rules by id (each reference is checked); nothing is copied. Statuses follow the business-rule lifecycle, but a process is never `observed`, and nothing becomes `verified` without independently verified execution evidence. `generate_business_scenarios` plans scenarios of ten kinds from a process as ordinary test cases, one case per actor segment, linked by `context.depends_on_case_ids`; the execution engine blocks a case whose dependency did not pass, and any step flagged `destructive` needs approval. After a run, `business/outcomes.py` (an `ExecutionEngine.finish_hooks` entry, so it can never change the step outcome) decides each case's business verdict (`accepted` / `rejected` / `unverified` / `blocked`) from outcome checks against a read-only SQLite database, the captured HAR and backend log, UI assertions and host reports, and moves process, step and transition status only on independently verified evidence. `business/report.py` renders stored records only (process view, run acceptance, application report with scenario coverage and classified defects; Markdown, JSON and script-free static HTML) for the `qa://processes/…`, `qa://runs/…/acceptance` and `qa://applications/…/business-report` resources and `export_business_report`. Details: [business-intelligence/README.md](business-intelligence/README.md).
 
 ## Regression learning
 

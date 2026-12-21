@@ -1,6 +1,6 @@
 # Business Intelligence & Business Outcome Validation: Phase 0 design
 
-Status: **Phase 0 approved (decisions Q1–Q6 as recommended). Phases 1–4 implemented**, see [README.md](README.md). Phase 5 not started.
+Status: **Phase 0 approved (decisions Q1–Q6 as recommended). Phases 1–5 implemented**, see [README.md](README.md).
 
 Phase 1 differences from this design: the actor's login is `login_ref` (a secret *name*), because a field named `credential_ref` is masked by the output masking; the process content hash excludes ids, timestamps and evidence wording so that re-proposing the same definition is idempotent; `Condition.check` waits for Phase 3 (`OutcomeCheck`).
 
@@ -313,9 +313,20 @@ prompts `business_process_discovery` and `business_scenario_testing`, which chai
 scenarios → execute → acceptance → investigate tools; optionally one self-contained static HTML dashboard per
 application, written to the data dir (no server, no JS dependencies). Decision needed (§9, Q4).
 
+As implemented, Phase 5 differs from this plan in these points:
+
+* Resource URIs: `qa://processes/{process_id}`, `qa://runs/{run_id}/acceptance` and
+  `qa://applications/{app_id}/business-report` (the existing `qa://applications/{app_id}/processes` lists processes).
+* A third prompt, `business_failure_investigation`, chains the Phase 4 investigation tools.
+* One new tool, `export_business_report`, writes the application report (Markdown, JSON, optional HTML); resources
+  never write files.
+* The run-acceptance Markdown moved from the execution report engine into `business/report.py`
+  (`acceptance_lines`) so the execution report and the resource share one implementation; the output is unchanged.
+* The HTML page shows tables only; Mermaid needs a script to render, so diagrams stay in the Markdown process view.
+
 ## 6. MCP tool impact and backward compatibility
 
-- **New tools:** 6 in Phase 1, 1 in Phase 2, 3 in Phase 3. No existing tool is renamed, removed or changes its
+- **New tools:** 6 in Phase 1, 1 in Phase 2, 3 in Phase 3, none in Phase 4, 1 in Phase 5. No existing tool is renamed, removed or changes its
   input schema. Tiers: recording/read tools use `discovery`; nothing new uses `execution` except through the
   existing `execute_test_plan`.
 - **Result shapes:** only additive keys (`business_acceptance`, `classification`, business context).

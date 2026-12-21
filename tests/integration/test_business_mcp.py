@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from mcp import Client
 
@@ -23,6 +25,18 @@ BUSINESS_TOOLS = {
     "verify_business_outcome": True,
     "record_business_check_result": True,
     "get_business_acceptance": False,
+    "export_business_report": True,
+}
+
+BUSINESS_PROMPTS = {
+    "business_process_discovery": {"app_id": "app_x"},
+    "business_scenario_testing": {"process_id": "proc_x"},
+    "business_failure_investigation": {"run_id": "run_x"},
+}
+BUSINESS_RESOURCES = {
+    "qa://processes/{process_id}",
+    "qa://runs/{run_id}/acceptance",
+    "qa://applications/{app_id}/business-report",
 }
 
 
@@ -120,7 +134,9 @@ async def test_process_lifecycle_over_mcp_is_audited_and_never_verified(server):
         resources = await c.read_resource(f"qa://applications/{ids['app']}/processes")
         assert "Loan application approval" in resources.contents[0].text
     audited = {e["tool"] for e in svc.repo.list_audit(100)}
-    assert set(BUSINESS_TOOLS) - {"generate_business_scenarios", *OUTCOME_TOOLS} <= audited  # audited elsewhere
+    assert (
+        set(BUSINESS_TOOLS) - {"generate_business_scenarios", "export_business_report", *OUTCOME_TOOLS} <= audited
+    )  # audited elsewhere
 
 
 async def test_business_scenarios_over_mcp_are_planned_audited_and_gated(server):
@@ -213,3 +229,42 @@ async def test_business_outcome_tools_over_mcp(server):
         assert rc["classification"] == "unverified_hypothesis" and rc["root_cause_established"] is False
         assert all(h["classification"] == "unverified_hypothesis" for h in rc["hypotheses"])
     assert {e["tool"] for e in svc.repo.list_audit(200)} >= OUTCOME_TOOLS
+
+
+async def test_business_prompts_and_resources_are_registered_and_name_only_real_tools(server):
+    mcp, _ = server
+    async with Client(mcp) as c:
+        tools = {t.name for t in (await c.list_tools()).tools}
+        prompts = {p.name for p in (await c.list_prompts()).prompts}
+        templates = {t.uri_template for t in (await c.list_resource_templates()).resource_templates}
+        texts = {
+            name: (await c.get_prompt(name, args)).messages[0].content.text for name, args in BUSINESS_PROMPTS.items()
+        }
+    assert set(BUSINESS_PROMPTS) <= prompts and templates >= BUSINESS_RESOURCES
+    for name, text in texts.items():
+        named = {
+            w for w in re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text) if w in tools or w.startswith(("get_", "list_"))
+        }
+        assert named and named <= tools, (name, named - tools)
+        assert "approve" in text or name == "business_process_discovery"
+    assert "never approve on their behalf" in texts["business_scenario_testing"]
+    assert "Never retry a submission, payment or approval step" in texts["business_scenario_testing"]
+
+
+async def test_business_reports_over_mcp(server, workspace):
+    mcp, svc = server
+    ids = build_app(svc)
+    register_actors(svc, ids["app"])
+    pid = svc.processes.propose_process(
+        ids["app"], maker_checker_proposal(svc, ids), KnowledgeOrigin.HUMAN_DECLARED, 0.8, "REQ-LOAN-7"
+    )["process"]["id"]
+    svc.scenarios.generate(pid, [ScenarioKind.POSITIVE])
+    async with Client(mcp) as c:
+        process = (await c.read_resource(f"qa://processes/{pid}")).contents[0]
+        report = (await c.read_resource(f"qa://applications/{ids['app']}/business-report")).contents[0]
+        out = data(await c.call_tool("export_business_report", {"app_id": ids["app"], "html": True}))
+    assert process.mime_type == "text/markdown" and "flowchart LR" in process.text
+    assert "Loan application approval (v1)" in report.text and "| positive | 1 | 0 | - | 0 |" in report.text
+    assert out["summary"]["scenarios_planned"] == 1 and out["summary"]["scenarios_evaluated"] == 0
+    assert out["html_path"].endswith(".html") and out["html_path"].startswith(str(svc.settings.data_dir))
+    assert svc.repo.list_audit(tool="export_business_report")

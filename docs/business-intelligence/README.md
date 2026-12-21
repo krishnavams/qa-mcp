@@ -4,9 +4,10 @@ QA-MCP learns screens, fields, navigation and business rules. This layer adds **
 are used: business actors, end-to-end processes, business states and the transitions between them, the scenarios
 planned from them, and the business verdict of a run (design: [design.md](design.md)).
 
-Status: **Phases 1–4 implemented**: actors, processes, versioning and links to discovered knowledge (Phase 1),
-business scenarios planned from a process (Phase 2), business outcome validation (Phase 3) and evidence-driven
-investigation of business failures with a failure classification (Phase 4). Nothing in this layer
+Status: **Phases 1–5 implemented**: actors, processes, versioning and links to discovered knowledge (Phase 1),
+business scenarios planned from a process (Phase 2), business outcome validation (Phase 3), evidence-driven
+investigation of business failures with a failure classification (Phase 4), and business QA reports, resources and
+prompts (Phase 5). Nothing in this layer
 executes anything itself; scenario plans run through `execute_test_plan` with the usual approval and safety gates.
 
 ## The rule that matters
@@ -245,6 +246,33 @@ classification, its basis and the competing classifications.
   other words is not classified; it stays `unverified_hypothesis`.
 * Evidence from the database alone gives `probable_defect`; a `confirmed_defect` needs a second independent source
   (e.g. the HAR) and a reproduction.
+
+## Reports, resources and prompts
+
+Reports restate what the server already stored; they execute, evaluate and change nothing.
+
+| Surface | Content |
+|---|---|
+| `qa://processes/{process_id}` (Markdown) | Status and the status sentence, versions, actors, a steps table (actor, linked screen, whether it changes business data, number of outcome checks, status), Mermaid flow and state diagrams, transitions with allowed and forbidden actors, facts vs claims and open questions |
+| `qa://runs/{run_id}/acceptance` (Markdown) | The execution outcome and the business acceptance, every case and every check (the same section as the execution report) |
+| `qa://applications/{app_id}/business-report` (Markdown) | Per process: status, claims verified and refuted, and for each scenario kind the scenarios planned, evaluated, the latest stored verdicts, and how many were evaluated on an older process version; kinds not planned and kinds never evaluated; business defects with severity, status, latest investigation and its classification |
+| `export_business_report(app_id, html=false, run_limit=50)` | The application report written to `reports/business-<app_id>.md` and `.json` in the data directory, and with `html=true` a static `.html` page |
+
+Rules the report follows:
+
+* A scenario's verdict is the stored verdict of its **latest evaluation** (its most recent run); older runs don't count.
+  Only the `run_limit` most recent runs of the application are read.
+* Planned is not tested and executed is not accepted: a scenario that was never evaluated is listed as such, and a
+  kind the planner did not produce is listed as "not planned" (it may not apply to the process).
+* A defect is listed when it has a process or business outcome; its classification is the one stored by the latest
+  root-cause analysis of its latest investigation, or `not analysed`.
+* Every value is masked. The HTML page has inline CSS only, no script and no external resource, a restrictive
+  Content-Security-Policy, and every value is escaped. Mermaid diagrams are in the Markdown process view only.
+
+Prompts: `business_process_discovery(app_id)`, `business_scenario_testing(process_id)` and
+`business_failure_investigation(run_id)` chain the tools above. They name only registered tools (tested), tell the
+host to ask a person for approvals instead of approving, and never to retry a submission, payment or approval step or
+reverse a transaction as cleanup.
 
 ## Storage
 

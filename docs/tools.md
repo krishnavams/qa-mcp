@@ -119,6 +119,12 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `record_business_check_result` | discovery | `run_id`*, `test_case_id`*, `check_id`*, `verdict`*, `observed`, `note` | Report the result of a 'host' outcome check (one the server cannot observe itself). Stored as host_reported: a rejection rejects the case; an acceptance leaves it unverified, never accepted. |
 | `get_business_acceptance` | discovery | `run_id`* | The execution outcome and the business acceptance of a run, side by side, with every check's expected and observed value, verification level, reason and evidence. |
 
+## Business QA reports
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `export_business_report` | discovery | `app_id`*, `html`, `run_limit` | Application-wide business QA report, written to the server's data directory as Markdown and JSON (and optionally static HTML): each process with its status and verified claims, scenario coverage by kind (planned, evaluated, the latest stored verdicts, and kinds not planned or never evaluated), and the business defects with their investigation classification. Reads stored records only; nothing is executed or re-evaluated. |
+
 ## Administration
 
 | Tool | Tier | Parameters | Description |
@@ -139,6 +145,9 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 - `qa://applications/{app_id}/rules` — Business rules.
 - `qa://applications/{app_id}/processes` — Business processes.
 - `qa://runs/{run_id}/report` — Execution report.
+- `qa://processes/{process_id}` — A business process: steps, actors, Mermaid flow and state diagrams, facts vs claims.
+- `qa://runs/{run_id}/acceptance` — A run's execution outcome and business acceptance, with every outcome check.
+- `qa://applications/{app_id}/business-report` — Business QA report: process status, scenario coverage, latest verdicts, classified defects.
 
 ## Prompts
 
@@ -146,3 +155,6 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 - `natural_language_test` — Turn a plain-English test into an executed, reported test.
 - `regression_triage` — Pick and run the right regression tests for a change.
 - `bug_hunt` — Hunt for bugs on a learned application.
+- `business_process_discovery` — Model an application's business processes from what was discovered.
+- `business_scenario_testing` — Plan, run and judge business scenarios for a process.
+- `business_failure_investigation` — Investigate a rejected business outcome down to a classified failure.
