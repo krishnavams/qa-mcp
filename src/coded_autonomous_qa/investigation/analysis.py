@@ -75,6 +75,7 @@ class EvidenceAnalyzer:
         self.findings: list[Finding] = []
         self.timeline: list[tuple[datetime | None, int, TimelineEntry]] = []
         self.notes: list[str] = []
+        self.business: dict[str, Any] | None = None
 
     # ------------------------------------------------------------------ entry point
     def analyse(self, inv: Investigation) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -119,6 +120,9 @@ class EvidenceAnalyzer:
 
         self._run_entries(run)
         self._step_entries(tc, results, usable, failing)
+        outcome = self._business_outcome(inv)
+        if tc is not None and outcome is not None:
+            self._business(tc, outcome, results)
         by_kind: dict[EvidenceKind, list[Artifact]] = {}
         for a in usable:
             by_kind.setdefault(a.kind, []).append(a)
@@ -154,6 +158,7 @@ class EvidenceAnalyzer:
             "artifacts": sorted((a.id, a.sha256) for a in artifacts),
             "steps": [(r.step_id, r.status.value, r.error, r.recorded_at) for r in results],
             "occurrences": [(o.run_id, o.test_case_id, o.step_id) for o in defect.occurrences],
+            "business_outcome": [outcome.id, outcome.verdict.value, outcome.evaluated_at] if outcome else None,
         }
         return payload, key
 
@@ -187,6 +192,7 @@ class EvidenceAnalyzer:
             "findings": [f.model_dump(mode="json") for f in self.findings],
             "missing_evidence": [m.model_dump(mode="json") for m in missing],
             "occurrence_comparison": comparison or [],
+            "business": self.business,
             "summary": {
                 "findings": counts,
                 "artifacts": len(inventory),
@@ -343,6 +349,116 @@ class EvidenceAnalyzer:
                     [EvidenceRef(type="step", id=r.step_id)],
                     rule="failing_step",
                 )
+
+    # ------------------------------------------------------------------ business outcome
+    def _business_outcome(self, inv: Investigation) -> Any:
+        if not (inv.run_id and inv.test_case_id):
+            return None
+        return next(
+            (o for o in self.repo.list_business_outcomes(inv.run_id) if o.test_case_id == inv.test_case_id), None
+        )
+
+    def _business(self, tc: TestCase, outcome: Any, results: list[StepResult]) -> None:
+        """The case's business outcome as evidence. A check the server decided itself (independently verified) is a
+        fact about the application; a host-reported one is an inference; an undecided one is an unknown."""
+        ctx = tc.context
+        anchor = (ctx.get("attempt_step_ids") or [None])[-1] or (tc.steps[-1].id if tc.steps else None)
+        if anchor not in {r.step_id for r in results}:
+            anchor = None
+        process = None
+        if ctx.get("process_id"):
+            try:
+                process = self.repo.get_process(ctx["process_id"], ctx.get("process_version"))
+            except Exception:
+                self.notes.append(f"process {ctx['process_id']} is not in the knowledge base")
+        step_names = {st.id: st.name for st in process.steps} if process else {}
+        actor = None
+        if ctx.get("actor_id") and process is not None:
+            actor = next((a.name for a in self.repo.list_actors(process.app_id) if a.id == ctx["actor_id"]), None)
+        rules = []
+        for rid in tc.rule_ids[:MAX_FACTS_PER_SOURCE]:
+            try:
+                rule = self.repo.get_rule(rid)
+            except Exception:
+                continue
+            rules.append({"id": rule.id, "statement": self._clean(rule.statement, 200), "status": rule.status.value})
+        rejected = []
+        for c in outcome.checks:
+            ref = [EvidenceRef(type="outcome", id=outcome.id, locator=f"check {c.check_id}")]
+            ref += [EvidenceRef(type="artifact", id=a) for a in c.evidence_refs[:3]]
+            text = (
+                f"business check '{self._clean(c.description, 200)}' ({c.source.value}) {c.verdict.value}: expected "
+                f"{self._clean(c.expected, 200)}, observed {self._clean(c.observed or 'nothing', 200)} "
+                f"({self._clean(c.reason, 200)})"
+            )
+            if c.verdict.value == "rejected" and c.required:
+                rejected.append(c.check_id)
+                if c.verification.value == "independently_verified":
+                    self._fact(text, ref, rule="business_check_failed")
+                else:
+                    self.findings.append(
+                        Finding(
+                            kind=FindingKind.INFERENCE,
+                            statement=f"Reported by the host, not checked by the server: {text}"[:1200],
+                            refs=ref,
+                            rule="host_reported_business_check",
+                            trust="host_supplied",
+                        )
+                    )
+            elif c.verdict.value in ("unverified", "blocked") and c.required:
+                self._unknown(
+                    f"Business check '{self._clean(c.description, 200)}' was not decided ({c.verdict.value}): "
+                    f"{self._clean(c.reason, 300)}",
+                    "This business expectation is neither confirmed nor refuted by the evidence.",
+                    ref,
+                )
+        at = _when(outcome.evaluated_at)
+        self._add_time(
+            at,
+            TimelineEntry(
+                at=_iso(at),
+                source="business",
+                kind=outcome.verdict.value,
+                summary=self._clean(f"business outcome {outcome.verdict.value}: {outcome.reason}", 600),
+                refs=[EvidenceRef(type="outcome", id=outcome.id)],
+            ),
+            8,
+        )
+        self.business = {
+            "outcome_id": outcome.id,
+            "verdict": outcome.verdict.value,
+            "execution_outcome": outcome.execution_outcome,
+            "reason": self._clean(outcome.reason, 600),
+            "scenario_id": outcome.scenario_id,
+            "scenario_kind": outcome.scenario_kind,
+            "process_id": outcome.process_id,
+            "process_name": self._clean(process.name, 200) if process else None,
+            "process_version": outcome.process_version,
+            "process_steps": [step_names.get(i, i) for i in ctx.get("process_step_ids") or []],
+            "attempted_step": step_names.get(outcome.attempted_step_id or "", outcome.attempted_step_id),
+            "actor": actor,
+            "expects_refusal": outcome.expects_refusal,
+            "anchor_step_id": anchor,
+            "rejected_check_ids": rejected,
+            "independently_rejected": any(
+                c.check_id in rejected and c.verification.value == "independently_verified" for c in outcome.checks
+            ),
+            "checks": [
+                {
+                    "check_id": c.check_id,
+                    "description": self._clean(c.description, 200),
+                    "source": c.source.value,
+                    "required": c.required,
+                    "expected": self._clean(c.expected, 200),
+                    "observed": self._clean(c.observed or "", 200) or None,
+                    "verdict": c.verdict.value,
+                    "verification": c.verification.value,
+                    "reason": self._clean(c.reason, 300),
+                }
+                for c in outcome.checks[: MAX_FACTS_PER_SOURCE * 2]
+            ],
+            "rules": rules,
+        }
 
     def _log_lines(self, a: Artifact, source: str, prefixes: tuple[str, ...], markers: tuple[str, ...] = ()) -> None:
         got = self._read(a)

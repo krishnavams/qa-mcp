@@ -549,6 +549,11 @@ class Defect(Strict):
         default_factory=list, description="Every execution that failed this way, with its evidence (never truncated)."
     )
     report_path: str | None = None
+    # Business context, when the failing test case belongs to a business scenario (filled by the server).
+    process_id: str | None = None
+    process_step_id: str | None = None
+    scenario_id: str | None = None
+    business_outcome_id: str | None = None
     created_at: str = Field(default_factory=utcnow)
 
 

@@ -154,6 +154,41 @@ class ReportBuilder:
             "failing_step_id": a.get("failing_step_id"),
             "failing_error": _t(a.get("failing_error"), 500),
             "analysed": analysis is not None,
+            "business": self._business(a.get("business")),
+        }
+
+    @staticmethod
+    def _business(b: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not b:
+            return None
+        return {
+            "process": _t(b.get("process_name") or b.get("process_id"), 200),
+            "process_id": b.get("process_id"),
+            "process_steps": [_t(x, 200) for x in (b.get("process_steps") or [])[:MAX_ITEMS]],
+            "attempted_step": _t(b.get("attempted_step"), 200) if b.get("attempted_step") else None,
+            "actor": _t(b.get("actor"), 100) if b.get("actor") else None,
+            "scenario_id": b.get("scenario_id"),
+            "scenario_kind": b.get("scenario_kind"),
+            "expects_refusal": b.get("expects_refusal"),
+            "outcome_id": b.get("outcome_id"),
+            "execution_outcome": b.get("execution_outcome"),
+            "business_verdict": b.get("verdict"),
+            "reason": _t(b.get("reason"), 600),
+            "checks": [
+                {
+                    "description": _t(c["description"], 200),
+                    "source": c["source"],
+                    "expected": _t(c["expected"], 200),
+                    "observed": _t(c.get("observed"), 200),
+                    "verdict": c["verdict"],
+                    "verification": c["verification"],
+                }
+                for c in (b.get("checks") or [])[:MAX_ITEMS]
+            ],
+            "rules": [
+                {"id": r["id"], "statement": _t(r["statement"], 200), "status": r["status"]}
+                for r in (b.get("rules") or [])[:MAX_ITEMS]
+            ],
         }
 
     def _inventory(self, analysis: dict[str, Any] | None) -> dict[str, Any]:
@@ -226,6 +261,9 @@ class ReportBuilder:
             "analysed": True,
             "root_cause_established": hyp["root_cause_established"],
             "statement": _t(hyp["statement"], 500),
+            "classification": hyp.get("classification", "unverified_hypothesis"),
+            "classification_basis": hyp.get("classification_basis", []),
+            "competing_classifications": hyp.get("competing_classifications", []),
             "hypotheses": [
                 {
                     "id": h["id"],
@@ -237,6 +275,7 @@ class ReportBuilder:
                     "description": _t(h["description"], 600),
                     "next_action": _t(h["next_action"], 400),
                     "criteria": h.get("criteria", {}),
+                    "classification": h.get("classification", "unverified_hypothesis"),
                 }
                 for h in hyp["hypotheses"][:MAX_ITEMS]
             ],
@@ -323,6 +362,11 @@ class ReportBuilder:
             questions.append("Does the failure recur in an isolated run? No reproduction has finished.")
         elif repro.get("outcome") != "reproduced":
             risks.append(f"The reproduction outcome was {repro.get('outcome')}: {_t(repro.get('reason'), 300)}")
+        if (hyp or {}).get("competing_classifications"):
+            risks.append(
+                f"Classified {hyp['classification']}, but other explanations also have support: "
+                + ", ".join(hyp["competing_classifications"])
+            )
         if hyp is None or not hyp.get("root_cause_established"):
             risks.append("No root cause is established; every hypothesis is a candidate, not a finding of fact.")
         for h in (hyp or {}).get("hypotheses", []):
@@ -391,6 +435,23 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"Failing step {f['failing_step_id']}: {f['failing_error']}",
         ]
     )
+    if b := f.get("business"):
+        out += ["### Business context", ""]
+        bullets(
+            [
+                f"Process: {b['process'] or 'unknown'}; steps: {', '.join(b['process_steps']) or 'unknown'}",
+                f"Actor: {b['actor'] or 'unknown'}; scenario {b['scenario_id'] or 'none'} ({b['scenario_kind'] or '-'})"
+                + ("; the business expects a refusal" if b["expects_refusal"] else ""),
+                f"Execution outcome: {b['execution_outcome']}; business outcome: **{b['business_verdict']}** "
+                f"({b['reason']})",
+                *[
+                    f"{c['description']} [{c['source']}, {c['verification']}]: expected {c['expected']}, "
+                    f"observed {c['observed'] or 'nothing'} -> {c['verdict']}"
+                    for c in b["checks"]
+                ],
+                *[f"Rule {r['id']} ({r['status']}): {r['statement']}" for r in b["rules"]],
+            ]
+        )
     h("evidence_inventory")
     inv = s["evidence_inventory"]
     bullets(
@@ -422,9 +483,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         out += [hy["note"], ""]
     else:
         out += [f"**{hy['statement']}**", ""]
+        out += [
+            f"Classification: **{hy['classification']}**"
+            + (f" (from {', '.join(hy['classification_basis'])})" if hy["classification_basis"] else "")
+            + (f"; competing: {', '.join(hy['competing_classifications'])}" if hy["competing_classifications"] else ""),
+            "",
+        ]
         bullets(
             [
-                f"[{x['status']}, {x['confidence']}, {x['origin']}] {x['description']}  Next: {x['next_action']}"
+                f"[{x['status']}, {x['classification']}, {x['confidence']}, {x['origin']}] {x['description']}  "
+                f"Next: {x['next_action']}"
                 for x in hy["hypotheses"]
             ],
             "No hypotheses.",

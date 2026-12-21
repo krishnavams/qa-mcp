@@ -389,3 +389,25 @@ def test_account_opened_for_the_wrong_amount_is_rejected(svc, loan_app):
     assert amount.verdict is AcceptanceVerdict.REJECTED and "differs by 1000" in amount.reason
     status = next(c for c in checker.checks if c.description == "Application is Approved")
     assert status.verdict is AcceptanceVerdict.ACCEPTED
+
+
+def test_business_defect_is_investigated_and_reproduced(svc, loan_app):
+    loan_app.skip_db_write = True
+    pid = _process(svc, loan_app.db, loan_app.base)
+    scenario, done = _run(svc, pid, ScenarioKind.POSITIVE)
+    assert done["outcome"] == "passed" and done["business_acceptance"]["verdict"] == "rejected"
+    report = svc.bugs.create_defect_report(done["run_id"])
+    defect = report["defect"]
+    assert defect["category"] == "business" and defect["scenario_id"] == scenario["id"]
+    inv, _ = svc.investigator.start(defect["id"])
+    analysis = svc.investigator.analyse(inv.id)["record"].payload
+    assert analysis["business"]["verdict"] == "rejected" and analysis["business"]["actor"] == "Checker"
+    plan = svc.investigator.plan_reproduction(inv.id)["record"].payload
+    assert plan["requires_approval"]  # the replay approves again: a person decides
+    svc.execution.decide_approval(plan["approval_id"], True, "tester")
+    repro = svc.investigator.run_reproduction(inv.id, plan["approval_id"])["record"].payload
+    assert repro["outcome"] == "reproduced", repro["reason"]
+    assert repro["engine_mode"] == "direct" and repro["business_verdict"] == "rejected"
+    rc = svc.investigator.analyse_root_cause(inv.id)["record"].payload
+    assert rc["classification"] == "probable_defect", rc["hypotheses"]
+    assert rc["root_cause_established"] is False  # one independent source (the database) is not a confirmation

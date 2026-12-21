@@ -204,4 +204,12 @@ async def test_business_outcome_tools_over_mcp(server):
         assert again["business_acceptance"]["verdict"] == "rejected"
         missing = data(await c.call_tool("get_business_acceptance", {"run_id": "run_nope"}))
         assert missing["error_code"] == "not_found"
+        defect = data(await c.call_tool("create_defect_report", {"run_id": rid}))["defect"]
+        assert defect["category"] == "business" and defect["business_outcome_id"]
+        started = data(await c.call_tool("start_bug_investigation", {"defect_id": defect["id"]}))
+        assert started["business_context"]["verdict"] == "rejected"
+        assert started["business_context"]["independently_rejected"] is False  # only the host said so
+        rc = data(await c.call_tool("analyse_root_cause", {"investigation_id": started["investigation_id"]}))
+        assert rc["classification"] == "unverified_hypothesis" and rc["root_cause_established"] is False
+        assert all(h["classification"] == "unverified_hypothesis" for h in rc["hypotheses"])
     assert {e["tool"] for e in svc.repo.list_audit(200)} >= OUTCOME_TOOLS

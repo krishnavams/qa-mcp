@@ -5,6 +5,11 @@ by the host's LLM are untrusted input: their evidence references are validated a
 they mention must literally appear in the cited evidence, they can never set their own status or confidence, and
 they are capped at ``supported``. Only a rule-derived hypothesis can be ``confirmed``, and only when every explicit
 criterion holds. "No root cause is established" is a normal, honest result.
+
+Each hypothesis also gets a classification, derived from its rule and status (never declared): a confirmed defect
+rule is ``confirmed_defect``; a supported business-outcome mismatch is ``probable_defect``; supported environment,
+test-data and permission signals are ``environmental``, ``test_data`` and ``permission``; anything else, and every
+host hypothesis, is ``unverified_hypothesis``.
 """
 
 from __future__ import annotations
@@ -15,6 +20,8 @@ from typing import Any
 from coded_autonomous_qa.engines.context import EngineContext
 from coded_autonomous_qa.investigation.analysis import EvidenceAnalyzer
 from coded_autonomous_qa.investigation.models import (
+    SIGNAL_CLASSES,
+    Classification,
     EvidenceRef,
     FindingKind,
     Hypothesis,
@@ -38,6 +45,31 @@ STATUS_ORDER = {
     HypothesisStatus.REJECTED: 3,
 }
 NOT_CAUSAL = frozenset({"no_anomaly_ui_state", "recurring_deterministic", "intermittent_or_environment"})
+# Classification precedence for the investigation as a whole (first match wins).
+CLASS_ORDER = [
+    Classification.CONFIRMED_DEFECT,
+    Classification.PROBABLE_DEFECT,
+    Classification.PERMISSION,
+    Classification.TEST_DATA,
+    Classification.ENVIRONMENTAL,
+    Classification.UNVERIFIED_HYPOTHESIS,
+]
+_PERMISSION = re.compile(
+    r"\b(?:forbidden|unauthori[sz]ed|not authori[sz]ed|access denied|permission denied|not permitted|"
+    r"insufficient (?:rights|privileges|permissions)|you cannot)\b|returned HTTP 40[13]\b",
+    re.I,
+)
+_TEST_DATA = re.compile(
+    r"\b(?:duplicate|already exists|already (?:in use|registered|taken)|unique constraint|must be unique|"
+    r"not unique|invalid (?:value|format|input|data)|validation (?:failed|error))\b",
+    re.I,
+)
+_CONNECTION = re.compile(
+    r"net::ERR_|ECONNREFUSED|ECONNRESET|ETIMEDOUT|connection (?:refused|reset|timed out)|could not start|"
+    r"could not open start URL|name not resolved|service unavailable|bad gateway|gateway time-?out",
+    re.I,
+)
+_HTTP_5XX = re.compile(r"returned HTTP (5\d\d)\b")
 _IDENT = [
     re.compile(r"`([^`]{2,120})`"),
     re.compile(r'"([^"]{3,120})"'),
@@ -55,6 +87,20 @@ NEXT = {
     "no_anomaly_ui_state": "Capture a DOM snapshot and trace for the failing step; check the locator and data.",
     "recurring_deterministic": "Treat the failure as deterministic; diagnose the first failing step, not retries.",
     "intermittent_or_environment": "Reproduce again under a fresh approval and compare timing, data and environment.",
+    "business_outcome_mismatch": (
+        "Query the business record the check names (read-only) and the server log for the action; find where the "
+        "application acknowledged the action without producing its business result."
+    ),
+    "permission_signal": (
+        "Check the actor's role and permissions in the environment and the login used; the refusal may be correct "
+        "for this account rather than a defect."
+    ),
+    "test_data_signal": (
+        "Check the test data (uniqueness, format, leftovers from earlier runs) and re-run with fresh scenario data."
+    ),
+    "environment_signal": (
+        "Check the environment's health (service status, connectivity, recent deployments) and re-run when stable."
+    ),
 }
 
 
@@ -92,6 +138,7 @@ class RootCauseAnalyzer:
             hypotheses.append(self._build(case, outcome, repro_run, host=True, allowed=allowed))
         ranked = sorted(hypotheses, key=lambda h: (STATUS_ORDER[h.status], -h.score.get("total", 0), h.id))
         confirmed = [h.id for h in ranked if h.status is HypothesisStatus.CONFIRMED]
+        overall = overall_classification(ranked)
         return {
             "analysis_record_id": analysis.get("record_id"),
             "reproduction_outcome": outcome,
@@ -100,6 +147,9 @@ class RootCauseAnalyzer:
             "host_inputs": accepted,
             "rejected_host_input": rejected,
             "root_cause_established": bool(confirmed),
+            "classification": overall["classification"],
+            "classification_basis": overall["basis"],
+            "competing_classifications": overall["competing"],
             "confirmed": confirmed,
             "statement": (
                 "A hypothesis met every confirmation criterion."
@@ -113,6 +163,7 @@ class RootCauseAnalyzer:
                 "by_status": {s.value: sum(1 for h in ranked if h.status is s) for s in HypothesisStatus},
                 "host_accepted": len(accepted),
                 "host_rejected": len(rejected),
+                "classification": overall["classification"],
             },
         }
 
@@ -190,6 +241,7 @@ class RootCauseAnalyzer:
                 ("The same failure recurs across executions, so a deterministic cause is more likely."),
                 g,
             )
+        cases += self._business_cases(findings, analysis, by_rule, outcome, repro_run, refs_of)
         if outcome == "not_reproduced" and repro_run:
             cases.append(
                 {
@@ -199,6 +251,101 @@ class RootCauseAnalyzer:
                         "dependence is a candidate."
                     ),
                     "supporting": [EvidenceRef(type="run", id=repro_run)],
+                    "origin": "server",
+                }
+            )
+        return cases
+
+    def _business_cases(
+        self,
+        findings: list[dict[str, Any]],
+        analysis: dict[str, Any],
+        by_rule: dict[str, list[dict[str, Any]]],
+        outcome: str | None,
+        repro_run: str | None,
+        refs_of: Any,
+    ) -> list[dict[str, Any]]:
+        """Business-outcome mismatch and the signals that explain a failure without an application defect."""
+        cases: list[dict[str, Any]] = []
+        business = analysis.get("business") or {}
+        anchor = [EvidenceRef(type="step", id=business["anchor_step_id"])] if business.get("anchor_step_id") else []
+        failing = by_rule.get("failing_step", [])
+        if failing:
+            anchor = (
+                [EvidenceRef(type="step", id=analysis["failing_step_id"])] if analysis.get("failing_step_id") else []
+            )
+        trusted = [f for f in findings if f.get("trust") != "host_supplied" and f["kind"] != FindingKind.UNKNOWN.value]
+
+        if g := by_rule.get("business_check_failed"):
+            shown = "; ".join(f["statement"] for f in g[:3])
+            cases.append(
+                {
+                    "rule": "business_outcome_mismatch",
+                    "description": "The application did not produce the expected business result, as checked by the "
+                    f"server itself. {shown}",
+                    "supporting": refs_of(g) + anchor,
+                    "origin": "server",
+                }
+            )
+
+        expects_refusal = bool(business.get("expects_refusal"))
+        if not expects_refusal:  # a refusal the scenario expects is the correct behaviour, not a signal
+            hits = [f for f in trusted if _PERMISSION.search(f["statement"])]
+            if hits:
+                shown = "; ".join(f["statement"] for f in hits[:3])
+                cases.append(
+                    {
+                        "rule": "permission_signal",
+                        "description": "The application refused the action for this account (an authorization "
+                        f"response or refusal message) where no refusal was expected. {shown}",
+                        "supporting": refs_of(hits),
+                        "origin": "server",
+                    }
+                )
+
+        hits = [f for f in trusted if _TEST_DATA.search(f["statement"])]
+        if hits:
+            shown = "; ".join(f["statement"] for f in hits[:3])
+            cases.append(
+                {
+                    "rule": "test_data_signal",
+                    "description": "Messages about duplicate, non-unique or invalid data appeared; the test data "
+                    f"may be the cause rather than the application. {shown}",
+                    "supporting": refs_of(hits),
+                    "origin": "server",
+                }
+            )
+
+        five = [f for f in trusted if _HTTP_5XX.search(f["statement"])]
+        unavailable = [f for f in five if _HTTP_5XX.search(f["statement"]).group(1) in ("502", "503", "504")]
+        conn = [f for f in trusted if _CONNECTION.search(f["statement"])]
+        env = conn + unavailable + (five if len(five) >= 2 else [])
+        extra: list[EvidenceRef] = []
+        if outcome == "setup_failed" and repro_run:
+            extra.append(EvidenceRef(type="run", id=repro_run, locator="reproduction setup failed"))
+        if env or extra:
+            issues = [
+                EvidenceRef.model_validate(r)
+                for t in analysis.get("timeline", []) + analysis.get("untimed", [])
+                if t.get("source") == "capture_issue"
+                for r in t.get("refs", [])
+            ][:5]
+            parts = []
+            if conn:
+                parts.append("connection errors")
+            if unavailable:
+                parts.append("service-unavailable responses")
+            if len(five) >= 2:
+                parts.append(f"{len(five)} server errors (HTTP 5xx)")
+            if extra:
+                parts.append("the reproduction could not be set up")
+            shown = "; ".join(f["statement"] for f in env[:3])
+            cases.append(
+                {
+                    "rule": "environment_signal",
+                    "description": f"The environment showed {', '.join(parts)}; an environment problem is a "
+                    f"candidate rather than an application defect. {shown}".strip(),
+                    "supporting": refs_of(env) + extra + issues,
                     "origin": "server",
                 }
             )
@@ -281,6 +428,9 @@ class RootCauseAnalyzer:
             elif ref.type == "run":
                 if ref.id not in allowed:
                     return f"run {ref.id} does not belong to this investigation"
+            elif ref.type == "outcome":
+                if self.repo.get_business_outcome(ref.id).run_id not in allowed:
+                    return f"business outcome {ref.id} does not belong to this investigation"
             elif ref.type == "step":
                 if not any(r.step_id == ref.id for run in allowed for r in self.repo.list_step_results(run)):
                     return f"step {ref.id} has no result in this investigation's runs"
@@ -301,6 +451,15 @@ class RootCauseAnalyzer:
             except NotFound:
                 return "missing", False
             return art.kind.value, art.source is not ArtifactSource.HOST
+        if ref.type == "outcome":  # one evidence kind per source the server read (database, HAR, log, UI)
+            try:
+                o = self.repo.get_business_outcome(ref.id)
+            except (NotFound, KeyError):
+                return "missing", False
+            check = next((c for c in o.checks if ref.locator == f"check {c.check_id}"), None)
+            if check is None:
+                return "business_outcome", True
+            return f"business_{check.source.value}", check.verification.value == "independently_verified"
         return {"step": "step_result", "run": "run_record", "issue": "capture_issue"}[ref.type], True
 
     def _build(
@@ -362,6 +521,7 @@ class RootCauseAnalyzer:
         failed = [k for k, v in criteria.items() if not v]
         if failed and status is not HypothesisStatus.CONFIRMED:
             reason += f" Not confirmed: {', '.join(failed)}."
+        classification = _classify(rule, status, host)
         return Hypothesis(
             id="hyp_" + stable_hash([rule, case["description"], host])[:12],
             description=case["description"][:1000],
@@ -382,4 +542,28 @@ class RootCauseAnalyzer:
             or NEXT.get(rule or "", "Collect the evidence that would confirm or reject this."),
             status=status,
             criteria=criteria,
+            classification=classification,
         )
+
+
+def _classify(rule: str | None, status: HypothesisStatus, host: bool) -> Classification:
+    """Derived from the rule and status only; the host can never raise it."""
+    held = status in (HypothesisStatus.SUPPORTED, HypothesisStatus.CONFIRMED)
+    if host or rule is None or not held:
+        return Classification.UNVERIFIED_HYPOTHESIS
+    if rule in SIGNAL_CLASSES:
+        return SIGNAL_CLASSES[rule]
+    if status is HypothesisStatus.CONFIRMED and rule not in NOT_CAUSAL:
+        return Classification.CONFIRMED_DEFECT
+    if rule == "business_outcome_mismatch":
+        return Classification.PROBABLE_DEFECT
+    return Classification.UNVERIFIED_HYPOTHESIS
+
+
+def overall_classification(hypotheses: list[Hypothesis]) -> dict[str, Any]:
+    """The investigation's classification: the strongest one any hypothesis earned, with the others that compete."""
+    earned = {h.classification for h in hypotheses}
+    top = next(c for c in CLASS_ORDER if c in earned or c is Classification.UNVERIFIED_HYPOTHESIS)
+    basis = [h.id for h in hypotheses if h.classification is top and top is not Classification.UNVERIFIED_HYPOTHESIS]
+    competing = sorted(c.value for c in earned if c not in (top, Classification.UNVERIFIED_HYPOTHESIS))
+    return {"classification": top.value, "basis": basis, "competing": competing}

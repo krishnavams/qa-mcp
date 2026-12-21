@@ -4,8 +4,9 @@ QA-MCP learns screens, fields, navigation and business rules. This layer adds **
 are used: business actors, end-to-end processes, business states and the transitions between them, the scenarios
 planned from them, and the business verdict of a run (design: [design.md](design.md)).
 
-Status: **Phases 1–3 implemented**: actors, processes, versioning and links to discovered knowledge (Phase 1),
-business scenarios planned from a process (Phase 2), and business outcome validation (Phase 3). Nothing in this layer
+Status: **Phases 1–4 implemented**: actors, processes, versioning and links to discovered knowledge (Phase 1),
+business scenarios planned from a process (Phase 2), business outcome validation (Phase 3) and evidence-driven
+investigation of business failures with a failure classification (Phase 4). Nothing in this layer
 executes anything itself; scenario plans run through `execute_test_plan` with the usual approval and safety gates.
 
 ## The rule that matters
@@ -198,12 +199,62 @@ Each change adds `execution` evidence (run id, outcome ids). Confidence caps (`h
   sources; such checks must be `host` checks and can never accept.
 * Cleanup is never run; reversing a transaction is not attempted.
 
+## Investigating business failures
+
+A rejected business outcome is a defect even when every UI step passed. The existing investigation tools handle it;
+no tool was added.
+
+* `create_defect_report(run_id)` with no failed step reports the case whose business outcome is `rejected`. The
+  defect has category `business`, expected and actual taken from the rejected checks, and the optional fields
+  `process_id`, `process_step_id`, `scenario_id` and `business_outcome_id`. Severity is `high` when a rejected check was
+  independently verified, `medium` when only the host reported it. A failed step still takes precedence and also
+  carries the business context when the case has one.
+* `start_bug_investigation` adds `business_context`: process, version and step names, scenario and kind, actor,
+  `expects_refusal`, the rejected checks and whether any was rejected by the server itself. An independently verified
+  rejection is an `observed_fact` (rule `business_check_failed`) citing the outcome record (`EvidenceRef` type
+  `outcome`); a host rejection is only an `inference`; an unverified or blocked check is an `unknown`.
+* `analyse_root_cause` adds four deterministic rules and a **classification**:
+
+| Rule | Raised when | Classification it can earn |
+|---|---|---|
+| `business_outcome_mismatch` | an independently verified required check was rejected | `probable_defect`; `confirmed_defect` only when the hypothesis is `confirmed` |
+| `permission_signal` | 401/403 in the HAR, or refusal wording in the step's error/text (not when the step expects a refusal) | `permission` |
+| `test_data_signal` | duplicate / unique / validation wording | `test_data` |
+| `environment_signal` | connection errors, any 502/503/504 or two or more other 5xx, or a reproduction whose setup failed | `environmental` |
+
+Classification is derived only from the server's rule and the hypothesis status; it is never declared. A
+hypothesis must be at least `supported` to earn anything other than `unverified_hypothesis`, and `confirmed_defect`
+needs every existing `confirmed` criterion (reproduced in an isolated run, two independent evidence kinds, correlated
+with the failing step, no unresolved contradiction). Host hypotheses stay `unverified_hypothesis` whatever they claim.
+The investigation's classification is the strongest one earned, in the order `confirmed_defect`, `probable_defect`,
+`permission`, `test_data`, `environmental`; the others earned are listed as `competing_classifications`, and the report
+lists them as a risk.
+
+**Reproduction.** A replay of a business case copies its outcome checks (re-mapped to the new step ids; checks on steps
+that are not replayed are dropped), so the replay gets its own business outcome. It is `reproduced` when the same
+check is rejected again, `not_reproduced` when the outcome is accepted, and `inconclusive` otherwise. A replay never
+changes a process or transition status (it carries no process or scenario keys), and it needs approval like any
+other replay.
+
+**Report.** The 12 sections are unchanged: section 4 gains "Business context", and the hypotheses section shows the
+classification, its basis and the competing classifications.
+
+### Limits of the classification
+
+* The signal rules match wording and status codes. An application that reports a permission or data problem with
+  other words is not classified; it stays `unverified_hypothesis`.
+* Evidence from the database alone gives `probable_defect`; a `confirmed_defect` needs a second independent source
+  (e.g. the HAR) and a reproduction.
+
 ## Storage
 
 Scenarios add no tables: their cases are ordinary test cases (origin `business_process`) whose `context` holds
 the scenario id, kind, process id and version, step ids, actor, test data token, `expects_refusal`,
 `depends_on_case_ids`, and for outcome validation `outcome_checks`, `outcome_evidence_kinds`, `attempt_step_ids` and
 `attempt_process_step_id`.
+
+Defects gain four optional fields (`process_id`, `process_step_id`, `scenario_id`, `business_outcome_id`) stored in the
+existing JSON column; older defects load unchanged.
 
 `business_outcomes` holds one `BusinessOutcome` per run and case (re-deciding a run updates it in place). It is created
 when the database is opened; the schema version stays 4.

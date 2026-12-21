@@ -24,7 +24,7 @@ from coded_autonomous_qa.investigation.models import (
     TestProposal,
 )
 from coded_autonomous_qa.investigation.report import ReportBuilder, render_markdown
-from coded_autonomous_qa.investigation.reproduction import ReproductionPlanner, evaluate_outcome
+from coded_autonomous_qa.investigation.reproduction import ReproductionPlanner, business_evaluation, evaluate_outcome
 from coded_autonomous_qa.investigation.rootcause import MAX_HOST_CARRIED, MAX_HOST_HYPOTHESES, RootCauseAnalyzer
 from coded_autonomous_qa.investigation.states import TERMINAL, check_resume, check_transition
 from coded_autonomous_qa.investigation.testgen import ConventionScanner, RegressionTestGenerator
@@ -365,6 +365,7 @@ class InvestigationEngine:
             s.model_copy(update={"id": new_id("step"), "destructive": s.destructive or a.classification != "read_only"})
             for s, a in zip(steps, plan.assessments, strict=True)
         ]
+        context = _business_replay_context(tc, {s.id: c.id for s, c in zip(steps, copies, strict=True)}, inv.id)
         case = TestCase(
             app_id=tc.app_id,
             title=f"{purpose}: {tc.title}"[:300],
@@ -375,6 +376,7 @@ class InvestigationEngine:
             preconditions=list(tc.preconditions),
             steps=copies,
             tags=["investigation", inv.id],
+            context=context,
         )
         test_plan = self.execution.create_plan(
             tc.app_id, f"{purpose} defect {inv.defect_id} (investigation {inv.id})", [case]
@@ -491,7 +493,11 @@ class InvestigationEngine:
         case = self.repo.get_test_case(plan.test_case_id)
         results = [r for r in self.repo.list_step_results(run.id) if r.test_case_id == plan.test_case_id]
         evaluation = evaluate_outcome(plan, results, [s.id for s in case.steps], run.state.value)
+        evaluation = business_evaluation(plan, evaluation, self._replay_outcome(run.id, plan.test_case_id))
         return self._finish_reproduction(inv, plan, run, evaluation, tool)
+
+    def _replay_outcome(self, run_id: str, test_case_id: str | None) -> Any:
+        return next((o for o in self.repo.list_business_outcomes(run_id) if o.test_case_id == test_case_id), None)
 
     def _finish_reproduction(
         self, inv: Investigation, plan: ReproductionPlan, run: Any, evaluation: dict[str, Any], tool: str
@@ -851,6 +857,7 @@ class InvestigationEngine:
         case = self.repo.get_test_case(plan.test_case_id)
         results = [r for r in self.repo.list_step_results(run.id) if r.test_case_id == plan.test_case_id]
         evaluation = evaluate_outcome(plan, results, [s.id for s in case.steps], run.state.value)
+        evaluation = business_evaluation(plan, evaluation, self._replay_outcome(run.id, plan.test_case_id))
         artifacts = self.repo.list_artifacts(run_id=run.id, test_case_id=plan.test_case_id)
         if artifacts:
             self.repo.link_defect_artifacts(inv.defect_id, [a.id for a in artifacts])
@@ -954,3 +961,28 @@ class InvestigationEngine:
             )
         )
         return {"investigation": inv, "record": rec, "report": report, "markdown": markdown, "created": created}
+
+
+REPLAY_KEYS = ("outcome_checks", "outcome_evidence_kinds", "expects_refusal", "attempt_step_ids")
+
+
+def _business_replay_context(tc: TestCase, new_ids: dict[str, str], investigation_id: str) -> dict[str, Any]:
+    """The outcome checks of a business case, re-pointed at the replay's own step ids, so the replay's business
+    outcome is decided the same way. Scenario, process and dependency keys are not copied: a replay is evidence for
+    the investigation, never a scenario run that moves process statuses, and it runs on its own."""
+    ctx = tc.context
+    if not ctx.get("outcome_checks"):
+        return {}
+    checks = []
+    for c in ctx["outcome_checks"]:
+        c = dict(c)
+        if c.get("step_id"):
+            if c["step_id"] not in new_ids:
+                continue  # its assertion step is not replayed
+            c["step_id"] = new_ids[c["step_id"]]
+        checks.append(c)
+    out: dict[str, Any] = {k: ctx[k] for k in REPLAY_KEYS if k in ctx}
+    out["outcome_checks"] = checks
+    out["attempt_step_ids"] = [new_ids[i] for i in ctx.get("attempt_step_ids") or [] if i in new_ids]
+    out["replay_of"] = {"test_case_id": tc.id, "investigation_id": investigation_id}
+    return out

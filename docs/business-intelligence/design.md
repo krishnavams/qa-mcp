@@ -1,6 +1,6 @@
 # Business Intelligence & Business Outcome Validation: Phase 0 design
 
-Status: **Phase 0 approved (decisions Q1–Q6 as recommended). Phases 1–3 implemented**, see [README.md](README.md). Phases 4–5 not started.
+Status: **Phase 0 approved (decisions Q1–Q6 as recommended). Phases 1–4 implemented**, see [README.md](README.md). Phase 5 not started.
 
 Phase 1 differences from this design: the actor's login is `login_ref` (a secret *name*), because a field named `credential_ref` is masked by the output masking; the process content hash excludes ids, timestamps and evidence wording so that re-proposing the same definition is idempotent; `Condition.check` waits for Phase 3 (`OutcomeCheck`).
 
@@ -287,6 +287,23 @@ run results and reports unchanged for cases without outcome checks.
 
 No new tools: `start_bug_investigation` / `analyse_root_cause` / `export_investigation_report` return the
 extra data.
+
+As implemented, Phase 4 differs from this plan in these points:
+
+* The four `Defect` fields are optional and stored in the existing JSON column; no migration.
+* Analysis findings cite the business outcome through a new `EvidenceRef` type `outcome` (validated: the outcome must
+  belong to one of the investigation's runs). An independently verified rejection counts as evidence kind
+  `business_<source>`, so a database check and a HAR check are two independent kinds.
+* "Business context" is a subsection of report section 4 (original failure), not a 13th section, so the fixed
+  12-section report and its consumers are unchanged.
+* A business defect has passing steps, so the step-based reproduction verdict would always say "not reproduced". The
+  replay therefore carries the case's outcome checks (step ids re-mapped) and is judged on its own business outcome
+  (`reproduction.business_evaluation`). The replay omits process/scenario keys so it never moves a process status.
+* `probable_defect` is earned only by `business_outcome_mismatch` at `supported`; other rules earn
+  `confirmed_defect` only at `confirmed`. When several classifications are earned the strongest wins (order:
+  confirmed_defect, probable_defect, permission, test_data, environmental) and the rest are returned as
+  `competing_classifications`, which the report lists as a risk.
+* `permission_signal` is suppressed for a case that expects a refusal, since the refusal is the expected result.
 
 ### Phase 5: Unified QA interface
 

@@ -94,9 +94,10 @@ class FindingKind(StrEnum):
 
 
 class EvidenceRef(Strict):
-    """A stable pointer into existing records: an artifact id, a step id, a run id or a capture-issue id."""
+    """A stable pointer into existing records: an artifact id, a step id, a run id, a capture-issue id or a business
+    outcome id (``locator`` names the check)."""
 
-    type: str = Field(pattern="^(artifact|step|run|issue)$")
+    type: str = Field(pattern="^(artifact|step|run|issue|outcome)$")
     id: str
     locator: str | None = Field(default=None, description="e.g. 'line 12' or 'entry 3' inside the artifact.")
 
@@ -177,6 +178,10 @@ class ReproductionPlan(Strict):
     content_hash: str | None = None
     approval_id: str | None = None
     failing_index: int | None = Field(default=None, description="Position of the original failing step in the plan.")
+    business_outcome_id: str | None = Field(
+        default=None, description="The rejected business outcome under investigation; its checks decide recurrence."
+    )
+    business_rejected_check_ids: list[str] = Field(default_factory=list)
 
 
 class ReproductionOutcome(StrEnum):
@@ -188,6 +193,25 @@ class ReproductionOutcome(StrEnum):
 
 
 # ----------------------------------------------------------------------------- root cause
+class Classification(StrEnum):
+    """What a hypothesis says about the failure. Derived by the server from the hypothesis's rule and status; never
+    declared by the host."""
+
+    CONFIRMED_DEFECT = "confirmed_defect"  # a defect rule whose every confirmation criterion holds
+    PROBABLE_DEFECT = "probable_defect"  # supported, and the business outcome independently did not hold
+    ENVIRONMENTAL = "environmental"  # supported by environment signals (5xx cluster, connection error, setup)
+    TEST_DATA = "test_data"  # supported by test-data signals (duplicate, unique, validation messages)
+    PERMISSION = "permission"  # supported by permission signals (401/403, refusal text) where none was expected
+    UNVERIFIED_HYPOTHESIS = "unverified_hypothesis"
+
+
+SIGNAL_CLASSES = {
+    "environment_signal": Classification.ENVIRONMENTAL,
+    "test_data_signal": Classification.TEST_DATA,
+    "permission_signal": Classification.PERMISSION,
+}
+
+
 class HypothesisStatus(StrEnum):
     UNVERIFIED = "unverified"
     SUPPORTED = "supported"
@@ -211,6 +235,7 @@ class Hypothesis(Strict):
     next_action: str
     status: HypothesisStatus = HypothesisStatus.UNVERIFIED
     criteria: dict[str, bool] = Field(default_factory=dict, description="Confirmation criteria and whether each holds.")
+    classification: Classification = Classification.UNVERIFIED_HYPOTHESIS
 
     @model_validator(mode="after")
     def _confirmed_needs_criteria(self) -> Hypothesis:
@@ -218,6 +243,18 @@ class Hypothesis(Strict):
             raise ValueError("a hypothesis can only be confirmed when every confirmation criterion holds")
         if self.status is HypothesisStatus.SUPPORTED and not self.supporting:
             raise ValueError("a supported hypothesis needs supporting evidence references")
+        c = self.classification
+        if c is not Classification.UNVERIFIED_HYPOTHESIS and self.origin != "server":
+            raise ValueError("only a server rule can classify a hypothesis; host input stays unverified_hypothesis")
+        if c is Classification.CONFIRMED_DEFECT and self.status is not HypothesisStatus.CONFIRMED:
+            raise ValueError("confirmed_defect needs a confirmed hypothesis")
+        if c is not Classification.UNVERIFIED_HYPOTHESIS and self.status not in (
+            HypothesisStatus.SUPPORTED,
+            HypothesisStatus.CONFIRMED,
+        ):
+            raise ValueError(f"{c.value} needs a supported or confirmed hypothesis")
+        if c in SIGNAL_CLASSES.values() and SIGNAL_CLASSES.get(self.rule or "") is not c:
+            raise ValueError(f"{c.value} can only come from its own signal rule")
         return self
 
 

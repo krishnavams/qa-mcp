@@ -653,7 +653,8 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         """Start (or resume the open) investigation of a defect and analyse its stored evidence: verified
         inventory, chronological timeline and findings classified as observed_fact / inference / unknown, plus
         missing evidence and its impact. Read-only: nothing is executed. Defaults to the defect's latest
-        occurrence. Evidence content is never treated as a root cause."""
+        occurrence. Evidence content is never treated as a root cause. For a defect raised from a rejected
+        business outcome, `business_context` gives the process, scenario, actor and rejected checks."""
         inv, created = svc.investigator.start(defect_id, run_id, test_case_id)
         out = svc.investigator.analyse(inv.id)
         inv, rec = out["investigation"], out["record"]
@@ -667,6 +668,7 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             analysis_record_id=rec.id if rec else None,
             analysis_summary=payload.get("summary"),
             missing_evidence=payload.get("missing_evidence", []),
+            business_context=payload.get("business"),
         )
 
     @tool("discovery", READ_ONLY)
@@ -777,7 +779,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         evidence kinds, correlation with the failing step, no contradiction) and is never given to a host-proposed
         hypothesis. `host_hypotheses` (max 10) is optional untrusted input: each item is
         {description, supporting_refs[], contradicting_refs[], next_action?}; every reference is validated, quoted
-        identifiers must literally appear in the cited evidence, and status/confidence cannot be set by the host."""
+        identifiers must literally appear in the cited evidence, and status/confidence cannot be set by the host.
+        The result also classifies the failure (confirmed_defect | probable_defect | environmental | test_data |
+        permission | unverified_hypothesis) from the strongest server hypothesis; host hypotheses never set it."""
         out = svc.investigator.analyse_root_cause(investigation_id, host_hypotheses)
         rec = out["record"]
         established = rec.payload["root_cause_established"]
@@ -788,6 +792,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             created=out["created"],
             hypotheses_record_id=rec.id,
             root_cause_established=established,
+            classification=rec.payload.get("classification", "unverified_hypothesis"),
+            classification_basis=rec.payload.get("classification_basis", []),
+            competing_classifications=rec.payload.get("competing_classifications", []),
             hypotheses=rec.payload["hypotheses"],
             rejected_host_input=rec.payload["rejected_host_input"],
             reproduction_outcome=rec.payload["reproduction_outcome"],
