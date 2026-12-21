@@ -175,3 +175,14 @@ def maker_checker_proposal(svc, ids: dict[str, str]) -> ProcessProposal:
         ],
         cleanup_procedure="Ask the UAT administrator to close test applications created with the QA customer.",
     )
+
+
+def single_step_process(svc, ids, **step) -> str:
+    """A one-step process with a single state: most scenario kinds cannot be built from it."""
+    proposal = ProcessProposal(
+        name="Quick application",
+        states=[BusinessState(name="Draft", initial=True)],
+        steps=[ProposedStep(key="s", name="Enter application", action="Maker types the details", **step)],
+    )
+    out = svc.processes.propose_process(ids["app"], proposal, KnowledgeOrigin.HUMAN_DECLARED, 0.7, "REQ")
+    return out["process"]["id"]

@@ -124,7 +124,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 
 | Tool | Tier | Parameters | Description |
 |---|---|---|---|
-| `export_business_report` | discovery | `app_id`*, `html`, `run_limit` | Application-wide business QA report, written to the server's data directory as Markdown and JSON (and optionally static HTML): each process with its status and verified claims, scenario coverage by kind (planned, evaluated, the latest stored verdicts, kinds never evaluated, and kinds not planned with the planner's stored reason or "never requested"), and the business defects with their investigation classification. Reads stored records only; nothing is executed or re-evaluated. |
+| `export_business_report` | discovery | `app_id`*, `html`, `run_limit` | Application-wide business QA report, written to the server's data directory as Markdown and JSON (and optionally static HTML): each process with its status and verified claims, scenario coverage by kind (planned, evaluated, the latest stored verdicts, kinds never evaluated, and kinds not planned with the planner's stored reason or "never requested"), and the business defects with their investigation classification, and what changed since the previous export (counts, latest verdicts, process statuses). Each export also keeps a small snapshot under reports/history (the newest 100 per application). Reads stored records only; nothing is executed or re-evaluated. |
 
 ## Administration
 

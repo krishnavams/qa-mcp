@@ -1,4 +1,3 @@
-# ruff: noqa: F811  (the loan and app_db fixtures are imported from test_business_outcomes)
 """Failure signals that depend less on wording: HTTP status codes read from the HAR as numbers, and phrases or error
 codes a person declared for one application. A signal only lets the server's rule fire; it never outranks a defect."""
 
@@ -9,13 +8,17 @@ import pytest
 from coded_autonomous_qa.investigation.models import Classification, FailureSignal, RecordKind
 from coded_autonomous_qa.investigation.signals import SignalMatcher, http_status
 from coded_autonomous_qa.safety.guards import SafetyError
+from tests.unit.business_outcome_support import (
+    _defect,
+    _investigate,
+    _rejected_business_run,
+    _rule,
+    failed_case,
+)
 from tests.unit.business_support import BASE, build_app
-from tests.unit.test_business_investigation import TestSignals, _defect, _investigate, _rejected_business_run, _rule
-from tests.unit.test_business_outcomes import app_db, loan  # noqa: F401  (fixtures)
 
 C = Classification
 SIGNAL_RULES = {"permission_signal", "test_data_signal", "environment_signal"}
-_failed = TestSignals._failed
 
 
 def _fact(statement: str, status: int | None = None) -> dict:
@@ -35,18 +38,18 @@ class TestStatusCodes:
         ],
     )
     def test_status_codes_classify_without_any_wording(self, services, statuses, rule, expected):
-        rc = _failed(None, services, "Element not found: Open", statuses)
+        rc = failed_case(services, "Element not found: Open", statuses)
         h = _rule(rc, rule)
         assert h is not None and h["status"] == "supported" and h["classification"] == expected.value
         assert f"[{'no response' if statuses == [0] else f'HTTP {statuses[0]}'}]" in h["description"]
         assert rc["classification"] == expected.value
 
     def test_other_client_errors_are_no_signal(self, services):
-        rc = _failed(None, services, "Element not found: Open", [400, 404])
+        rc = failed_case(services, "Element not found: Open", [400, 404])
         assert {h["rule"] for h in rc["hypotheses"]}.isdisjoint(SIGNAL_RULES)
 
     def test_the_status_is_stored_on_the_har_finding(self, services):
-        _failed(None, services, "Element not found: Open", [409])
+        failed_case(services, "Element not found: Open", [409])
         inv = services.repo.list_investigations()[0]
         [analysis] = services.repo.list_investigation_records(inv.id, RecordKind.ANALYSIS)
         har = [f for f in analysis.payload["findings"] if f["statement"].startswith("HAR entry")]
@@ -124,7 +127,7 @@ class TestDeclare:
 # ----------------------------------------------------------------------------- in root-cause analysis
 class TestDeclaredSignalsInRootCause:
     def test_declared_phrase_raises_the_signal_rule(self, services):
-        rc = _failed(None, services, "Fehler: Kunde existiert bereits")
+        rc = failed_case(services, "Fehler: Kunde existiert bereits")
         assert _rule(rc, "test_data_signal") is None  # the built-in wording does not know German
         app = services.repo.list_applications()[0].id
         services.signals.declare(app, "test_data", ["Kunde existiert bereits"])
@@ -135,7 +138,7 @@ class TestDeclaredSignalsInRootCause:
         assert h is not None and h["classification"] == "test_data" and "declared phrase" in h["description"]
 
     def test_unchanged_signals_reuse_the_stored_analysis(self, services):
-        _failed(None, services, "Fehler: Kunde existiert bereits")
+        failed_case(services, "Fehler: Kunde existiert bereits")
         app = services.repo.list_applications()[0].id
         services.signals.declare(app, "test_data", ["Kunde existiert bereits"])
         inv = services.repo.list_investigations()[0]
@@ -145,7 +148,7 @@ class TestDeclaredSignalsInRootCause:
     def test_signals_of_another_application_do_not_apply(self, services):
         other = services.explorer.register_application("Other app", BASE + "/login")["application"]["id"]
         services.signals.declare(other, "test_data", ["Kunde existiert bereits"])
-        rc = _failed(None, services, "Fehler: Kunde existiert bereits")
+        rc = failed_case(services, "Fehler: Kunde existiert bereits")
         assert _rule(rc, "test_data_signal") is None
 
     def test_a_declared_signal_never_outranks_a_defect(self, loan):

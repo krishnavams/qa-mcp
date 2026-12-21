@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from coded_autonomous_qa.business.models import (
@@ -30,6 +32,7 @@ from coded_autonomous_qa.safety.guards import data_path
 from coded_autonomous_qa.safety.masking import mask_text, mask_value
 
 A = AcceptanceVerdict
+HISTORY_KEEP = 100  # export snapshots kept per application
 ACCEPTANCE_LEGEND = (
     "accepted = every required outcome check independently verified; unverified = not decided (no check, source not "
     "configured, evidence missing, or only reported by the host); blocked = the step under test was not reached."
@@ -206,6 +209,7 @@ class BusinessReporter:
             "defects": [self._defect_entry(d) for d in defects],
         }
         data["summary"] = self._summary(data)
+        data["since_previous_export"] = changes_since(self._previous_export(app.id), data)
         return mask_value(data)
 
     def report(self, app_id: str, run_limit: int = 50) -> dict[str, Any]:
@@ -226,6 +230,7 @@ class BusinessReporter:
             html_path = path.with_suffix(".html")
             html_path.write_text(render_html(data), encoding="utf-8")
             paths["html_path"] = str(html_path)
+        paths["history_path"] = str(self._record_export(data))
         s = data["summary"]
         return result(
             ExecutionState.ANALYZED,
@@ -236,6 +241,54 @@ class BusinessReporter:
             markdown=md[:20000],
             **paths,
         )
+
+    # ------------------------------------------------------------------ export history
+    def _history_dir(self, app_id: str) -> Path:
+        return data_path(self.ctx.settings, "reports", "history", f"business-{app_id}")
+
+    def _previous_export(self, app_id: str) -> dict[str, Any] | None:
+        """The newest readable snapshot of an earlier export (unreadable ones are skipped, never trusted)."""
+        folder = self._history_dir(app_id)
+        if not folder.is_dir():
+            return None
+        for f in sorted((f for f in folder.glob("*.json") if re.match(r"\d{8}-", f.name)), reverse=True):
+            try:
+                snap = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(snap, dict) and isinstance(snap.get("summary"), dict) and "generated_at" in snap:
+                return snap
+        return None
+
+    def _record_export(self, data: dict[str, Any]) -> Path:
+        """Keep a small snapshot of this export (summary and process statuses) for the next comparison; only the
+        newest ``HISTORY_KEEP`` snapshots of an application are kept."""
+        folder = self._history_dir(data["app_id"])
+        folder.mkdir(parents=True, exist_ok=True)
+        # A zero-padded sequence number orders the snapshots, also when two exports share a timestamp; the file is
+        # created exclusively, so two exports at once never overwrite each other.
+        seqs = [int(m.group(1)) for f in folder.glob("*.json") if (m := re.match(r"(\d{8})-", f.name))]
+        stamp = re.sub(r"[^0-9T]", "", data["generated_at"])[:15]
+        snap = {
+            "generated_at": data["generated_at"],
+            "summary": data["summary"],
+            "processes": [
+                {"id": p["id"], "name": p["name"], "version": p["version"], "status": p["status"]}
+                for p in data["processes"]
+            ],
+        }
+        seq = max(seqs, default=0) + 1
+        while True:
+            path = folder / f"{seq:08d}-{stamp}.json"
+            try:
+                with path.open("x", encoding="utf-8") as fh:
+                    fh.write(json.dumps(snap, indent=2, default=str))
+                break
+            except FileExistsError:
+                seq += 1
+        for old in sorted(f for f in folder.glob("*.json") if re.match(r"\d{8}-", f.name))[:-HISTORY_KEEP]:
+            old.unlink(missing_ok=True)
+        return path
 
     @staticmethod
     def _latest_by_scenario(outcomes: list[BusinessOutcome]) -> dict[str, list[BusinessOutcome]]:
@@ -360,6 +413,60 @@ class BusinessReporter:
         }
 
 
+# ---------------------------------------------------------------------- history
+_COUNTS = (
+    "processes",
+    "processes_verified",
+    "processes_refuted",
+    "scenarios_planned",
+    "scenarios_evaluated",
+    "defects",
+)
+
+
+def _n(value: Any) -> int:
+    """A count from a stored snapshot; anything that is not a whole number counts as 0."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def changes_since(previous: dict[str, Any] | None, data: dict[str, Any]) -> dict[str, Any]:
+    """What changed between the previous export's snapshot and this report: counts, verdicts and process statuses."""
+    if previous is None:
+        return {"previous_export_at": None}
+    before, now = previous["summary"], data["summary"]
+    counts = {k: now[k] - _n(before.get(k)) for k in _COUNTS if now[k] != _n(before.get(k))}
+    old_v = before.get("scenario_verdicts") if isinstance(before.get("scenario_verdicts"), dict) else {}
+    new_v = now["scenario_verdicts"]
+    verdicts = {str(v): new_v.get(v, 0) - _n(old_v.get(v)) for v in sorted({*old_v, *new_v})}
+    listed = previous.get("processes") if isinstance(previous.get("processes"), list) else []
+    then = {p["id"]: p for p in listed if isinstance(p, dict) and "id" in p}
+    statuses = [
+        {"id": p["id"], "name": p["name"], "from": then[p["id"]].get("status"), "to": p["status"]}
+        for p in data["processes"]
+        if p["id"] in then and then[p["id"]].get("status") != p["status"]
+    ]
+    current = {p["id"] for p in data["processes"]}
+    return {
+        "previous_export_at": previous["generated_at"],
+        "counts": counts,
+        "scenario_verdicts": {v: d for v, d in verdicts.items() if d},
+        "process_status_changes": statuses,
+        "new_processes": [p["name"] for p in data["processes"] if p["id"] not in then],
+        "processes_no_longer_listed": [p.get("name", p["id"]) for i, p in then.items() if i not in current],
+    }
+
+
+def change_lines(ch: dict[str, Any]) -> list[str]:
+    if not ch.get("previous_export_at"):
+        return ["No earlier export of this report to compare with."]
+    lines = [f"{k.replace('_', ' ')}: {d:+d}" for k, d in ch["counts"].items()]
+    lines += [f"latest {v} verdicts: {d:+d}" for v, d in ch["scenario_verdicts"].items()]
+    lines += [f"{c['name']}: {c['from']} -> {c['to']}" for c in ch["process_status_changes"]]
+    lines += [f"new process: {n}" for n in ch["new_processes"]]
+    lines += [f"no longer listed: {n}" for n in ch["processes_no_longer_listed"]]
+    return lines or ["No change."]
+
+
 # ---------------------------------------------------------------------- renderers
 _HONESTY = [
     "A process status is `verified` only when an executed scenario's business outcome was independently verified by "
@@ -403,6 +510,13 @@ def render_markdown(data: dict[str, Any]) -> str:
         "",
         *[f"> {line}" for line in _HONESTY],
     ]
+    ch = data.get("since_previous_export") or {}
+    lines += [
+        "",
+        "## Since the previous export" + (f" ({ch['previous_export_at']})" if ch.get("previous_export_at") else ""),
+        "",
+    ]
+    lines += [f"- {cell(x, 300)}" for x in change_lines(ch)]
     for p in data["processes"]:
         lines += [
             "",
@@ -480,6 +594,14 @@ def render_html(data: dict[str, Any]) -> str:
         f"{_e(_verdicts_text(s['defects_by_classification']))}</li></ul>",
         "".join(f'<p class="note">{_e(line)}</p>' for line in _HONESTY),
     ]
+    ch = data.get("since_previous_export") or {}
+    out.append(
+        "<h2>Since the previous export"
+        + (f" ({_e(ch['previous_export_at'])})" if ch.get("previous_export_at") else "")
+        + "</h2><ul>"
+        + "".join(f"<li>{_e(x)}</li>" for x in change_lines(ch))
+        + "</ul>"
+    )
     for p in data["processes"]:
         confidence = f"{p['confidence']:.2f}"
         out += [

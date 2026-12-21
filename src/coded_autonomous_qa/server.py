@@ -1073,8 +1073,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         optionally static HTML): each process with its status and verified claims, scenario coverage by kind
         (planned, evaluated, the latest stored verdicts, kinds never evaluated, and kinds not planned with the
         planner's stored reason or "never requested"), and the business
-        defects with their investigation classification. Reads stored records only; nothing is executed or
-        re-evaluated."""
+        defects with their investigation classification, and what changed since the previous export (counts,
+        latest verdicts, process statuses). Each export also keeps a small snapshot under reports/history (the newest
+        100 per application). Reads stored records only; nothing is executed or re-evaluated."""
         return svc.reports.export(app_id, html, run_limit)
 
     @tool("discovery", READ_ONLY)

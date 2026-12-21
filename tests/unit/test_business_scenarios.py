@@ -6,16 +6,20 @@ from __future__ import annotations
 import pytest
 
 from coded_autonomous_qa.business.models import (
-    BusinessState,
     KnowledgeOrigin,
-    ProcessProposal,
-    ProposedStep,
     RiskLevel,
     ScenarioKind,
 )
 from coded_autonomous_qa.knowledge.models import AssertionKind, StepAction, StepStatus, TestCase, TestStep
 from coded_autonomous_qa.safety.guards import SafetyError
-from tests.unit.business_support import SCREENS, build_app, component, maker_checker_proposal, register_actors
+from tests.unit.business_support import (
+    SCREENS,
+    build_app,
+    component,
+    maker_checker_proposal,
+    register_actors,
+    single_step_process,
+)
 
 HUMAN = KnowledgeOrigin.HUMAN_DECLARED
 
@@ -245,20 +249,11 @@ class TestKinds:
 
 
 # ----------------------------------------------------------------------------- gaps are reported, never hidden
-def _single_step_process(svc, ids, **step):
-    proposal = ProcessProposal(
-        name="Quick application",
-        states=[BusinessState(name="Draft", initial=True)],
-        steps=[ProposedStep(key="s", name="Enter application", action="Maker types the details", **step)],
-    )
-    return svc.processes.propose_process(ids["app"], proposal, HUMAN, 0.7, "REQ")["process"]["id"]
-
-
 class TestGaps:
     def test_kinds_that_cannot_be_built_are_reported_with_reasons(self, services):
         ids = build_app(services)
         register_actors(services, ids["app"])
-        pid = _single_step_process(
+        pid = single_step_process(
             services,
             ids,
             actor="Maker",
@@ -285,7 +280,7 @@ class TestGaps:
     def test_nothing_buildable_is_blocked(self, services):
         ids = build_app(services)
         register_actors(services, ids["app"])
-        pid = _single_step_process(services, ids, actor="Maker", screen_id=ids["new"])
+        pid = single_step_process(services, ids, actor="Maker", screen_id=ids["new"])
         out = _generate(services, pid, ScenarioKind.CROSS_MODULE)
         assert out["execution_state"] == "blocked" and out["error_code"] == "no_scenarios"
         assert out["not_generated"][0]["kind"] == "cross_module"
@@ -293,7 +288,7 @@ class TestGaps:
     def test_step_without_components_becomes_a_flagged_free_form_step(self, services):
         ids = build_app(services)
         register_actors(services, ids["app"])
-        pid = _single_step_process(services, ids, actor="Maker")
+        pid = single_step_process(services, ids, actor="Maker")
         s = _generate(services, pid, ScenarioKind.POSITIVE)["scenarios"][0]
         (tc,) = _cases(services, s)
         assert tc.steps[-1].action is StepAction.AI_ACTION and tc.steps[-1].destructive  # unknown => may change
@@ -303,7 +298,7 @@ class TestGaps:
     def test_actor_without_login_reference_is_a_limitation(self, services):
         ids = build_app(services)
         services.processes.register_actor(ids["app"], "Clerk", "Clerk", origin=HUMAN, confidence=0.7)
-        pid = _single_step_process(services, ids, actor="Clerk", screen_id=ids["new"])
+        pid = single_step_process(services, ids, actor="Clerk", screen_id=ids["new"])
         s = _generate(services, pid, ScenarioKind.POSITIVE)["scenarios"][0]
         (tc,) = _cases(services, s)
         assert not any("${secret:" in (st.value or "") for st in tc.steps)
@@ -414,7 +409,7 @@ class TestPlanningRecord:
     def test_skip_reasons_are_stored_with_the_plan(self, services):
         ids = build_app(services)
         register_actors(services, ids["app"])
-        pid = _single_step_process(services, ids, actor="Maker", screen_id=ids["new"])
+        pid = single_step_process(services, ids, actor="Maker", screen_id=ids["new"])
         out = _generate(services, pid)
         [planning] = services.repo.list_scenario_plannings(pid)
         assert planning.id == out["planning_id"] and planning.plan_id == out["plan_id"]
@@ -429,7 +424,7 @@ class TestPlanningRecord:
     def test_a_blocked_planning_is_stored_without_a_plan(self, services):
         ids = build_app(services)
         register_actors(services, ids["app"])
-        pid = _single_step_process(services, ids, actor="Maker", screen_id=ids["new"])
+        pid = single_step_process(services, ids, actor="Maker", screen_id=ids["new"])
         out = _generate(services, pid, ScenarioKind.CROSS_MODULE)
         assert out["error_code"] == "no_scenarios"
         [planning] = services.repo.list_scenario_plannings(pid)

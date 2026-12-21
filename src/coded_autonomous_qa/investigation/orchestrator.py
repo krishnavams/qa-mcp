@@ -500,7 +500,12 @@ class InvestigationEngine:
         case = self.repo.get_test_case(plan.test_case_id)
         results = [r for r in self.repo.list_step_results(run.id) if r.test_case_id == plan.test_case_id]
         evaluation = evaluate_outcome(plan, results, [s.id for s in case.steps], run.state.value)
-        evaluation = business_evaluation(plan, evaluation, self._replay_outcome(run.id, plan.test_case_id))
+        evaluation = business_evaluation(
+            plan,
+            evaluation,
+            self._replay_outcome(run.id, plan.test_case_id),
+            case.context.get("dropped_outcome_checks"),
+        )
         return self._finish_reproduction(inv, plan, run, evaluation, tool)
 
     def _replay_outcome(self, run_id: str, test_case_id: str | None) -> Any:
@@ -866,7 +871,12 @@ class InvestigationEngine:
         case = self.repo.get_test_case(plan.test_case_id)
         results = [r for r in self.repo.list_step_results(run.id) if r.test_case_id == plan.test_case_id]
         evaluation = evaluate_outcome(plan, results, [s.id for s in case.steps], run.state.value)
-        evaluation = business_evaluation(plan, evaluation, self._replay_outcome(run.id, plan.test_case_id))
+        evaluation = business_evaluation(
+            plan,
+            evaluation,
+            self._replay_outcome(run.id, plan.test_case_id),
+            case.context.get("dropped_outcome_checks"),
+        )
         artifacts = self.repo.list_artifacts(run_id=run.id, test_case_id=plan.test_case_id)
         if artifacts:
             self.repo.link_defect_artifacts(inv.defect_id, [a.id for a in artifacts])
@@ -982,16 +992,19 @@ def _business_replay_context(tc: TestCase, new_ids: dict[str, str], investigatio
     ctx = tc.context
     if not ctx.get("outcome_checks"):
         return {}
-    checks = []
+    checks, dropped = [], []
     for c in ctx["outcome_checks"]:
         c = dict(c)
         if c.get("step_id"):
-            if c["step_id"] not in new_ids:
-                continue  # its assertion step is not replayed
+            if c["step_id"] not in new_ids:  # its assertion step is not replayed: say so, never drop it silently
+                dropped.append({"check_id": c.get("id"), "description": c.get("description", "")})
+                continue
             c["step_id"] = new_ids[c["step_id"]]
         checks.append(c)
     out: dict[str, Any] = {k: ctx[k] for k in REPLAY_KEYS if k in ctx}
     out["outcome_checks"] = checks
+    if dropped:
+        out["dropped_outcome_checks"] = dropped
     out["attempt_step_ids"] = [new_ids[i] for i in ctx.get("attempt_step_ids") or [] if i in new_ids]
     out["replay_of"] = {"test_case_id": tc.id, "investigation_id": investigation_id}
     return out

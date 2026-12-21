@@ -96,3 +96,8 @@ def forgot_observation() -> ScreenObservation:
         controls=[ControlObservation(label="Back to login", kind="link", href="/login")],
         source_tool="browser+view_image",
     )
+
+
+# Business test fixtures (the synthetic application database and the maker-checker loan process), shared by the
+# unit and integration tests; their helpers live in tests/unit/business_outcome_support.py.
+from tests.unit.business_outcome_support import app_db, loan  # noqa: E402, F401

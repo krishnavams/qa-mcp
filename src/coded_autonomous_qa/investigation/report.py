@@ -252,6 +252,10 @@ class ReportBuilder:
             "verification_levels": repro.get("verification_levels", []),
             "evidence_kinds": repro.get("evidence", {}).get("kinds", []),
             "evidence_complete": repro.get("evidence", {}).get("complete"),
+            "dropped_checks": [
+                {"check_id": d.get("check_id"), "description": _t(d.get("description"), 200)}
+                for d in repro.get("dropped_checks") or []
+            ],
         }
 
     def _hypotheses(self, hyp: dict[str, Any] | None) -> dict[str, Any]:
@@ -477,6 +481,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         if r["performed"]
         else [r["note"]]
     )
+    if r.get("dropped_checks"):
+        out += ["Business checks the replay could not run (their steps were not replayed):", ""]
+        bullets([f"{d['check_id']}: {d['description']}" for d in r["dropped_checks"]])
     h("hypotheses")
     hy = s["hypotheses"]
     if not hy["analysed"]:

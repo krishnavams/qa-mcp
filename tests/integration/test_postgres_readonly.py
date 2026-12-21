@@ -15,8 +15,7 @@ from coded_autonomous_qa.knowledge import SQLiteKnowledgeRepository
 from coded_autonomous_qa.server import Services, create_server
 from tests.conftest import make_settings
 from tests.integration.postgres_support import pg  # noqa: F401
-from tests.unit.business_support import build_app, maker_checker_proposal, register_actors
-from tests.unit.test_business_outcomes import (
+from tests.unit.business_outcome_support import (
     HUMAN,
     _case_outcome,
     _cases,
@@ -27,6 +26,7 @@ from tests.unit.test_business_outcomes import (
     _start,
     _with_checks,
 )
+from tests.unit.business_support import build_app, maker_checker_proposal, register_actors
 
 
 @pytest.fixture

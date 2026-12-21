@@ -261,8 +261,11 @@ The investigation's classification is the strongest one earned, in the order `co
 lists them as a risk.
 
 **Reproduction.** A replay of a business case copies its outcome checks (re-mapped to the new step ids; checks on steps
-that are not replayed are dropped), so the replay gets its own business outcome. It is `reproduced` when the same
-check is rejected again, `not_reproduced` when the outcome is accepted, and `inconclusive` otherwise. A replay never
+that are not replayed cannot run there), so the replay gets its own business outcome. It is `reproduced` when the
+same check is rejected again, `not_reproduced` when the outcome is accepted, and `inconclusive` otherwise. A check
+the replay cannot carry is never dropped silently: it is listed in the replay case (`dropped_outcome_checks`), in the
+reproduction result (`dropped_checks`) and in the report's reproduction section. When it is a check that was rejected
+originally, an accepted replay is `inconclusive`, not `not_reproduced`, because the replay never looked at it. A replay never
 changes a process or transition status (it carries no process or scenario keys), and it needs approval like any
 other replay.
 
@@ -289,8 +292,8 @@ Reports restate what the server already stored; they execute, evaluate and chang
 |---|---|
 | `qa://processes/{process_id}` (Markdown) | Status and the status sentence, versions, actors, a steps table (actor, linked screen, whether it changes business data, number of outcome checks, status), Mermaid flow and state diagrams, transitions with allowed and forbidden actors, facts vs claims and open questions |
 | `qa://runs/{run_id}/acceptance` (Markdown) | The execution outcome and the business acceptance, every case and every check (the same section as the execution report) |
-| `qa://applications/{app_id}/business-report` (Markdown) | Per process: status, claims verified and refuted, and for each scenario kind the scenarios planned, evaluated, the latest stored verdicts, and how many were evaluated on an older process version; kinds never evaluated, and each kind not planned with the reason from the latest planning that asked for it (or "never requested"); business defects with severity, status, latest investigation and its classification |
-| `export_business_report(app_id, html=false, run_limit=50)` | The application report written to `reports/business-<app_id>.md` and `.json` in the data directory, and with `html=true` a static `.html` page |
+| `qa://applications/{app_id}/business-report` (Markdown) | Per process: status, claims verified and refuted, and for each scenario kind the scenarios planned, evaluated, the latest stored verdicts, and how many were evaluated on an older process version; kinds never evaluated, and each kind not planned with the reason from the latest planning that asked for it (or "never requested"); business defects with severity, status, latest investigation and its classification; what changed since the previous export |
+| `export_business_report(app_id, html=false, run_limit=50)` | The application report written to `reports/business-<app_id>.md` and `.json` in the data directory, and with `html=true` a static `.html` page. Each export also keeps a snapshot (summary and process statuses) in `reports/history/business-<app_id>/`, numbered in order; the newest 100 are kept |
 
 Rules the report follows:
 
@@ -301,6 +304,10 @@ Rules the report follows:
   that requested it: `skipped` (with the planner's reason and the process version it was planned on, marked when that
   is an older version), `never_requested`, or `cases_missing` (built, but its test cases are no longer stored). The
   reason is the planner's own explanation at that time; it is not re-checked against the current process.
+* "Since the previous export" compares the report with the newest readable snapshot of an earlier export: changed
+  counts, changed latest verdicts, process status changes, and processes added or no longer listed. Building the
+  report or reading the resource never writes a snapshot; only `export_business_report` does. A snapshot that cannot
+  be read is skipped, and odd values in one count as 0.
 * A defect is listed when it has a process or business outcome; its classification is the one stored by the latest
   root-cause analysis of its latest investigation, or `not analysed`.
 * Every value is masked. The HTML page has inline CSS only, no script and no external resource, a restrictive

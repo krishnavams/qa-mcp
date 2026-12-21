@@ -1,4 +1,3 @@
-# ruff: noqa: F811  (the loan and app_db fixtures are imported from test_business_outcomes)
 """Evidence-driven investigation of business defects (phase 4): business defects from rejected outcomes, business
 facts in the analysis, business-aware reproduction, and classifications derived from evidence only."""
 
@@ -6,13 +5,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace as NS
 
 import pytest
 from pydantic import ValidationError
 
 from coded_autonomous_qa.business.models import AcceptanceVerdict, Expectation, HarMatch, OutcomeCheck, ScenarioKind
 from coded_autonomous_qa.investigation.models import Classification, Hypothesis
+from coded_autonomous_qa.investigation.orchestrator import _business_replay_context
 from coded_autonomous_qa.investigation.report import render_markdown
+from coded_autonomous_qa.investigation.reproduction import business_evaluation
 from coded_autonomous_qa.knowledge.models import (
     ArtifactSource,
     EvidenceKind,
@@ -22,45 +24,25 @@ from coded_autonomous_qa.knowledge.models import (
     TestCase,
     TestStep,
 )
-from tests.unit.business_support import SCREENS, build_app
-from tests.unit.test_business_outcomes import (  # noqa: F401  (fixtures)
+from tests.unit.business_outcome_support import (
     _cases,
+    _defect,
     _filled,
+    _investigate,
     _plan,
     _positive_run,
     _process,
+    _rejected_business_run,
     _report_all,
+    _rule,
     _scenario,
     _standard_checks,
     _start,
     _write,
-    app_db,
-    loan,
+    failed_case,
 )
 
 C = Classification
-
-
-def _defect(svc, rid: str) -> dict:
-    out = svc.bugs.create_defect_report(rid)
-    assert out["defect"] is not None, out["message"]
-    return out
-
-
-def _investigate(svc, defect_id: str, host: list[dict] | None = None):
-    inv, _ = svc.investigator.start(defect_id)
-    analysis = svc.investigator.analyse(inv.id)["record"].payload
-    rc = svc.investigator.analyse_root_cause(inv.id, host)["record"].payload
-    return inv, analysis, rc
-
-
-def _rule(rc: dict, rule: str) -> dict | None:
-    return next((h for h in rc["hypotheses"] if h["rule"] == rule), None)
-
-
-def _rejected_business_run(svc, pid, db):
-    """Every step passes; the approval was never written (the record stays Pending Approval)."""
-    return _positive_run(svc, pid, db, status="Pending Approval", account=False)
 
 
 # ----------------------------------------------------------------------------- defects
@@ -199,33 +181,6 @@ class TestBusinessInvestigation:
 
 # ----------------------------------------------------------------------------- signals
 class TestSignals:
-    def _failed(self, svc, error: str, har: list[int] | None = None):
-        ids = build_app(svc)
-        tc = TestCase(
-            app_id=ids["app"],
-            title="Open the queue",
-            start_url=SCREENS["queue"].url,
-            steps=[TestStep(action=StepAction.CLICK, target="Open")],
-        )
-        plan = svc.execution.create_plan(ids["app"], "open", [tc])
-        rid = _start(svc, plan.id)
-        svc.execution.record_step_result(rid, tc.steps[0].id, StepStatus.FAILED, "browser", error=error)
-        if har:
-            entries = [
-                {"request": {"method": "GET", "url": f"http://localhost:8080/api/{n}"}, "response": {"status": st}}
-                for n, st in enumerate(har)
-            ]
-            svc.ctx.artifacts.add_bytes(
-                json.dumps({"log": {"entries": entries}}).encode(),
-                suffix=".har",
-                run_id=rid,
-                test_case_id=tc.id,
-                kind=EvidenceKind.HAR,
-                source=ArtifactSource.SERVER,
-                capture_engine="test",
-            )
-        return _investigate(svc, _defect(svc, rid)["defect"]["id"])[2]
-
     @pytest.mark.parametrize(
         ("error", "har", "rule", "expected"),
         [
@@ -237,21 +192,21 @@ class TestSignals:
         ],
     )
     def test_signal_rules_classify(self, services, error, har, rule, expected):
-        rc = self._failed(services, error, har)
+        rc = failed_case(services, error, har)
         h = _rule(rc, rule)
         assert h is not None and h["status"] == "supported" and h["classification"] == expected.value
         assert rc["classification"] == expected.value
         assert rc["root_cause_established"] is False
 
     def test_no_signal_stays_an_unverified_hypothesis(self, services):
-        rc = self._failed(services, "Element not found: Open")
+        rc = failed_case(services, "Element not found: Open")
         assert {h["rule"] for h in rc["hypotheses"]}.isdisjoint(
             {"permission_signal", "test_data_signal", "environment_signal", "business_outcome_mismatch"}
         )
         assert rc["classification"] == "unverified_hypothesis"
 
     def test_a_single_server_error_is_not_an_environment_signal(self, services):
-        rc = self._failed(services, "Element not found: Open", [500])
+        rc = failed_case(services, "Element not found: Open", [500])
         assert _rule(rc, "environment_signal") is None
 
     def test_an_expected_refusal_is_not_a_permission_signal(self, loan):
@@ -384,3 +339,65 @@ class TestBusinessReproduction:
         assert h["status"] == "confirmed" and h["classification"] == "confirmed_defect", h["confidence_reason"]
         assert rc["classification"] == "confirmed_defect" and rc["root_cause_established"] is True
         assert services.repo.get_process(pid).status is RuleStatus.REFUTED  # from the original, verified run
+
+
+# ----------------------------------------------------------------------------- partial replays
+class TestPartialReplay:
+    """A replay that does not carry a check (its assertion step was not replayed) says so, and cannot show that a
+    failure that check found is gone."""
+
+    @staticmethod
+    def _case(checks):
+        return TestCase(
+            app_id="app_x",
+            title="Approve",
+            steps=[TestStep(id="s1", action=StepAction.CLICK, target="Approve")],
+            context={"outcome_checks": checks},
+        )
+
+    def test_a_check_on_a_step_not_replayed_is_listed_as_dropped(self):
+        tc = self._case(
+            [
+                {"id": "chk_db", "description": "Application is Approved", "source": "database"},
+                {"id": "chk_ui", "description": "Banner shows Approved", "source": "ui", "step_id": "s_later"},
+                {"id": "chk_s1", "description": "Button clicked", "source": "ui", "step_id": "s1"},
+            ]
+        )
+        ctx = _business_replay_context(tc, {"s1": "s1_copy"}, "inv_x")
+        assert [c["id"] for c in ctx["outcome_checks"]] == ["chk_db", "chk_s1"]
+        assert ctx["outcome_checks"][1]["step_id"] == "s1_copy"
+        assert ctx["dropped_outcome_checks"] == [{"check_id": "chk_ui", "description": "Banner shows Approved"}]
+
+    def test_nothing_dropped_adds_no_key(self):
+        ctx = _business_replay_context(self._case([{"id": "c", "description": "x", "source": "database"}]), {}, "i")
+        assert "dropped_outcome_checks" not in ctx
+
+    @staticmethod
+    def _eval(verdict, rejected_again, dropped):
+        plan = NS(business_outcome_id="bout_orig", business_rejected_check_ids=["chk_ui", "chk_db"])
+        checks = [
+            NS(check_id=c, required=True, verdict=NS(value="rejected"), verification=NS(value="independently_verified"))
+            for c in rejected_again
+        ]
+        outcome = NS(id="bout_new", verdict=NS(value=verdict), checks=checks, reason="checked")
+        steps = {"outcome": "not_reproduced", "reason": "steps passed", "same_failure": False}
+        return business_evaluation(plan, steps, outcome, dropped)
+
+    DROPPED = [{"check_id": "chk_ui", "description": "Banner shows Approved"}]
+
+    def test_accepted_without_the_rejected_check_is_inconclusive(self):
+        out = self._eval("accepted", [], self.DROPPED)
+        assert out["outcome"] == "inconclusive" and out["dropped_checks"] == self.DROPPED
+        assert "did not include the originally rejected check(s) chk_ui (Banner shows Approved)" in out["reason"]
+
+    def test_accepted_with_every_check_carried_is_not_reproduced(self):
+        out = self._eval("accepted", [], [])
+        assert out["outcome"] == "not_reproduced" and out["dropped_checks"] == []
+
+    def test_a_dropped_check_that_was_not_rejected_does_not_block_not_reproduced(self):
+        out = self._eval("accepted", [], [{"check_id": "chk_other", "description": "Other"}])
+        assert out["outcome"] == "not_reproduced" and out["dropped_checks"][0]["check_id"] == "chk_other"
+
+    def test_reproduced_by_a_carried_check_still_names_the_dropped_one(self):
+        out = self._eval("rejected", ["chk_db"], self.DROPPED)
+        assert out["outcome"] == "reproduced" and "chk_db" in out["reason"] and "chk_ui" in out["reason"]

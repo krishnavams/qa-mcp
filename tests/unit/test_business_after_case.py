@@ -1,4 +1,3 @@
-# ruff: noqa: F811  (the app_db fixture is imported from test_business_outcomes)
 """'after_case' outcome checks: an intermediate state is read when its case finishes, before a later case changes it.
 Decided only when the server ran the case itself; a host-reported run can't establish when actions happened."""
 
@@ -9,7 +8,7 @@ from pydantic import ValidationError
 
 from coded_autonomous_qa.business.models import Expectation, HarMatch, OutcomeCheck, ScenarioKind
 from coded_autonomous_qa.knowledge.models import StepStatus
-from tests.unit.test_business_outcomes import (  # noqa: F401  (fixtures)
+from tests.unit.business_outcome_support import (
     P,
     _case_outcome,
     _cases,
@@ -21,7 +20,6 @@ from tests.unit.test_business_outcomes import (  # noqa: F401  (fixtures)
     _standard_checks,
     _start,
     _write,
-    app_db,
 )
 
 PENDING = "Application awaits approval"

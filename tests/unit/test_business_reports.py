@@ -1,4 +1,3 @@
-# ruff: noqa: F811  (the loan and app_db fixtures are imported from test_business_outcomes)
 """Business QA reports (phase 5): the process view, a run's business acceptance and the application report. They
 restate stored decisions only: planned is not tested, executed is not accepted, and nothing is re-evaluated."""
 
@@ -12,23 +11,22 @@ from coded_autonomous_qa.business.report import (
     BusinessReporter,
     acceptance_lines,
     cell,
+    change_lines,
+    changes_since,
     render_html,
     render_markdown,
     why_text,
 )
 from coded_autonomous_qa.knowledge.models import Defect
-from tests.unit.business_support import build_app, maker_checker_proposal, register_actors
-from tests.unit.test_business_outcomes import (  # noqa: F401  (fixtures)
+from tests.unit.business_outcome_support import (
     HUMAN,
     _plan,
     _positive_run,
     _report_all,
     _start,
     _write,
-    app_db,
-    loan,
 )
-from tests.unit.test_business_scenarios import _single_step_process
+from tests.unit.business_support import build_app, maker_checker_proposal, register_actors, single_step_process
 
 KINDS = {k.value for k in ScenarioKind}
 
@@ -235,7 +233,7 @@ class TestWhyNotPlanned:
     def _single(self, svc):
         ids = build_app(svc)
         register_actors(svc, ids["app"])
-        return ids, _single_step_process(svc, ids, actor="Maker", screen_id=ids["new"])
+        return ids, single_step_process(svc, ids, actor="Maker", screen_id=ids["new"])
 
     def test_skip_reason_is_shown_and_unrequested_kinds_are_labelled(self, services):
         ids, pid = self._single(services)
@@ -299,3 +297,74 @@ class TestWhyNotPlanned:
         _proc(data, pid)["not_planned_reasons"]["cross_module"]["reason"] = "<b>two</b> modules"
         page = render_html(data)
         assert "<li>cross_module: skipped by the planner on v1: &lt;b&gt;two&lt;/b&gt; modules</li>" in page
+
+
+# ----------------------------------------------------------------------------- export history
+class TestHistory:
+    def test_first_export_has_nothing_to_compare_with(self, loan):
+        svc, ids, _pid, _db = loan
+        out = svc.reports.export(ids["app"])
+        assert "## Since the previous export\n\n- No earlier export of this report to compare with." in out["markdown"]
+        snap = json.loads(Path(out["history_path"]).read_text(encoding="utf-8"))
+        assert snap["summary"] == out["summary"] and snap["processes"][0]["status"] == "inferred"
+        assert (
+            Path(out["history_path"]).parent == svc.settings.data_dir / "reports" / "history" / f"business-{ids['app']}"
+        )
+
+    def test_second_export_shows_what_changed(self, loan):
+        svc, ids, pid, db = loan
+        first = svc.reports.export(ids["app"])
+        _positive_run(svc, pid, db)
+        second = svc.reports.export(ids["app"])
+        ch = svc.reports.application_report(ids["app"])["since_previous_export"]
+        assert ch["previous_export_at"] == json.loads(Path(second["history_path"]).read_text())["generated_at"]
+        md = second["markdown"]
+        prev_at = json.loads(Path(first["history_path"]).read_text())["generated_at"]
+        assert f"## Since the previous export ({prev_at})" in md
+        assert "- processes verified: +1" in md and "- scenarios planned: +1" in md
+        assert "- latest accepted verdicts: +1" in md
+        assert "- Loan application approval: inferred -> verified" in md
+
+    def test_nothing_changed_says_so_and_reading_writes_nothing(self, loan):
+        svc, ids, _pid, _db = loan
+        svc.reports.export(ids["app"])
+        folder = svc.settings.data_dir / "reports" / "history" / f"business-{ids['app']}"
+        before = sorted(folder.iterdir())
+        assert change_lines(svc.reports.application_report(ids["app"])["since_previous_export"]) == ["No change."]
+        assert sorted(folder.iterdir()) == before  # building the report (or reading the resource) stores nothing
+
+    def test_unreadable_snapshots_are_skipped(self, loan):
+        svc, ids, _pid, _db = loan
+        first = svc.reports.export(ids["app"])
+        folder = Path(first["history_path"]).parent
+        (folder / "00000003-broken.json").write_text("{not json", encoding="utf-8")
+        (folder / "00000002-odd.json").write_text('{"summary": {"processes": "x"}}', encoding="utf-8")
+        (folder / "notes.json").write_text('{"generated_at": "x", "summary": {}}', encoding="utf-8")  # not ours
+        ch = svc.reports.application_report(ids["app"])["since_previous_export"]
+        assert ch["previous_export_at"] == json.loads(Path(first["history_path"]).read_text())["generated_at"]
+
+    def test_odd_values_in_a_snapshot_count_as_zero(self):
+        prev = {"generated_at": "t0", "summary": {"processes": "x", "scenario_verdicts": []}, "processes": "nope"}
+        now = {
+            "summary": {k: 1 for k in ("processes", "processes_verified", "processes_refuted",
+                                       "scenarios_planned", "scenarios_evaluated", "defects")}
+            | {"scenario_verdicts": {"accepted": 1}},
+            "processes": [{"id": "proc_1", "name": "P", "status": "verified"}],
+        }  # fmt: skip
+        ch = changes_since(prev, now)
+        assert ch["counts"]["processes"] == 1 and ch["scenario_verdicts"] == {"accepted": 1}
+        assert ch["new_processes"] == ["P"] and ch["process_status_changes"] == []
+
+    def test_only_the_newest_snapshots_are_kept(self, loan, monkeypatch):
+        svc, ids, _pid, _db = loan
+        monkeypatch.setattr("coded_autonomous_qa.business.report.HISTORY_KEEP", 2)
+        paths = [Path(svc.reports.export(ids["app"])["history_path"]) for _ in range(3)]
+        assert sorted(paths[0].parent.iterdir()) == sorted(paths[1:])
+        assert [p.name[:8] for p in paths] == ["00000001", "00000002", "00000003"]
+
+    def test_html_shows_the_changes(self, loan):
+        svc, ids, pid, db = loan
+        svc.reports.export(ids["app"])
+        _positive_run(svc, pid, db)
+        page = Path(svc.reports.export(ids["app"], html_report=True)["html_path"]).read_text(encoding="utf-8")
+        assert "<h2>Since the previous export (" in page and "<li>processes verified: +1</li>" in page
