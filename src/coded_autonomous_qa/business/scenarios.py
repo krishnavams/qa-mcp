@@ -48,6 +48,7 @@ from coded_autonomous_qa.business.models import (
     ProcessStep,
     RiskLevel,
     ScenarioKind,
+    ScenarioPlanning,
     StateTransition,
 )
 from coded_autonomous_qa.business.process import _AppRefs
@@ -163,16 +164,29 @@ class ScenarioPlanner:
                 positive = items[0]
             built.extend(items)
         cases = [c for b in built for c in b.cases]
+        planning = ScenarioPlanning(
+            app_id=process.app_id,
+            process_id=process.id,
+            process_version=process.version,
+            requested_kinds=[k.value for k in wanted],
+            not_generated=not_generated,
+        )
+        for b in built:
+            planning.generated.setdefault(b.scenario.kind.value, []).append(b.scenario.id)
         if not built:
+            self.ctx.repo.save_scenario_planning(planning)
             return result(
                 ExecutionState.BLOCKED,
                 f"No scenario could be built for process '{process.name}' v{process.version}. See not_generated.",
                 error_code="no_scenarios",
                 not_generated=not_generated,
+                planning_id=planning.id,
             )
         plan = self.execution.create_plan(
             process.app_id, f"Business scenarios for process '{process.name}' v{process.version}", cases
         )
+        planning.plan_id = plan.id
+        self.ctx.repo.save_scenario_planning(planning)
         scenarios = [b.scenario.model_dump(mode="json") for b in built]
         log.info(
             "business scenarios planned",
@@ -193,6 +207,7 @@ class ScenarioPlanner:
             destructive_terms=plan.destructive_terms,
             scenarios=scenarios,
             not_generated=not_generated,
+            planning_id=planning.id,
             cleanup_procedure=process.cleanup_procedure or None,
             cleanup_note="Documentation only: the server never runs cleanup or reverses a business operation.",
         )

@@ -18,7 +18,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
-from coded_autonomous_qa.business.models import BusinessActor, BusinessOutcome, BusinessProcess
+from coded_autonomous_qa.business.models import BusinessActor, BusinessOutcome, BusinessProcess, ScenarioPlanning
 from coded_autonomous_qa.investigation.models import (
     Investigation,
     InvestigationEvent,
@@ -53,7 +53,8 @@ from coded_autonomous_qa.safety.masking import mask_value
 M = TypeVar("M", bound=BaseModel)
 
 # 2: artifact columns, defect_artifacts, capture_issues; 3: investigations (+events, records);
-# 4: business_actors, business_processes (every version kept), business_outcomes (one per run and test case)
+# 4: business_actors, business_processes (every version kept), business_outcomes (one per run and test case);
+#    scenario_plannings was added later with CREATE TABLE IF NOT EXISTS, so it needs no version change
 SCHEMA_VERSION = 4
 
 SCHEMA = """
@@ -128,6 +129,9 @@ CREATE INDEX IF NOT EXISTS ix_business_processes_app ON business_processes(app_i
 CREATE TABLE IF NOT EXISTS business_outcomes (
   id TEXT PRIMARY KEY, run_id TEXT NOT NULL, test_case_id TEXT NOT NULL, verdict TEXT NOT NULL, data TEXT NOT NULL,
   UNIQUE(run_id, test_case_id));
+CREATE TABLE IF NOT EXISTS scenario_plannings (
+  id TEXT PRIMARY KEY, process_id TEXT NOT NULL, created_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_scenario_plannings_process ON scenario_plannings(process_id, created_at);
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, tool TEXT NOT NULL, tier TEXT NOT NULL,
   arguments TEXT NOT NULL, outcome TEXT NOT NULL, execution_state TEXT, duration_ms INTEGER NOT NULL,
@@ -975,6 +979,23 @@ class SQLiteKnowledgeRepository:
             BusinessOutcome, "SELECT data FROM business_outcomes WHERE run_id=? ORDER BY rowid", (run_id,)
         )
 
+    # --- scenario plannings -------------------------------------------------------
+    def save_scenario_planning(self, planning: ScenarioPlanning) -> ScenarioPlanning:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO scenario_plannings(id, process_id, created_at, data) VALUES(?,?,?,?)",
+                (planning.id, planning.process_id, planning.created_at, _dump(planning)),
+            )
+        return planning
+
+    def list_scenario_plannings(self, process_id: str) -> list[ScenarioPlanning]:
+        """Every planning of the process, oldest first."""
+        return self._many(
+            ScenarioPlanning,
+            "SELECT data FROM scenario_plannings WHERE process_id=? ORDER BY created_at, rowid",
+            (process_id,),
+        )
+
     # --- evidence / audit ---------------------------------------------------------
     def list_evidence(self, owner_type: str, owner_id: str) -> list[dict[str, Any]]:
         return [
@@ -1045,6 +1066,7 @@ class SQLiteKnowledgeRepository:
             "business_actors",
             "business_processes",
             "business_outcomes",
+            "scenario_plannings",
             "audit_log",
         ]
         return {t: self._rows(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"] for t in tables}

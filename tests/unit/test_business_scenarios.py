@@ -406,3 +406,41 @@ class TestCaseDependencies:
         with pytest.raises(SafetyError) as e:
             svc.execution.start_run(out["plan_id"], approval_id=approval.id, test_case_ids=[checker[0].test_case_id])
         assert e.value.code == "dependency_not_selected"
+
+
+class TestPlanningRecord:
+    """Every planning is stored with the planner's reasons, also when nothing could be built (there is no plan)."""
+
+    def test_skip_reasons_are_stored_with_the_plan(self, services):
+        ids = build_app(services)
+        register_actors(services, ids["app"])
+        pid = _single_step_process(services, ids, actor="Maker", screen_id=ids["new"])
+        out = _generate(services, pid)
+        [planning] = services.repo.list_scenario_plannings(pid)
+        assert planning.id == out["planning_id"] and planning.plan_id == out["plan_id"]
+        assert planning.app_id == ids["app"] and planning.process_version == 1
+        assert planning.requested_kinds == [k.value for k in ScenarioKind]
+        assert planning.not_generated == out["not_generated"]
+        assert planning.generated == {
+            kind: [s["id"] for s in out["scenarios"] if s["kind"] == kind]
+            for kind in dict.fromkeys(s["kind"] for s in out["scenarios"])
+        }
+
+    def test_a_blocked_planning_is_stored_without_a_plan(self, services):
+        ids = build_app(services)
+        register_actors(services, ids["app"])
+        pid = _single_step_process(services, ids, actor="Maker", screen_id=ids["new"])
+        out = _generate(services, pid, ScenarioKind.CROSS_MODULE)
+        assert out["error_code"] == "no_scenarios"
+        [planning] = services.repo.list_scenario_plannings(pid)
+        assert planning.id == out["planning_id"] and planning.plan_id is None
+        assert planning.requested_kinds == ["cross_module"] and planning.generated == {}
+        assert planning.not_generated == out["not_generated"]
+        assert services.repo.stats()["scenario_plannings"] == 1
+
+    def test_plannings_are_kept_oldest_first(self, loan):
+        svc, _ids, pid = loan
+        first = _generate(svc, pid, ScenarioKind.POSITIVE)
+        second = _generate(svc, pid, ScenarioKind.NEGATIVE)
+        assert [p.id for p in svc.repo.list_scenario_plannings(pid)] == [first["planning_id"], second["planning_id"]]
+        assert svc.repo.list_scenario_plannings("proc_unknown") == []

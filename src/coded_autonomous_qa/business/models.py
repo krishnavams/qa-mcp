@@ -277,6 +277,23 @@ class BusinessOutcome(Strict):
         return self
 
 
+class ScenarioPlanning(Strict):
+    """One call of the scenario planner: which kinds were asked for, which were built and why the others were not.
+
+    Kept even when nothing could be built (then there is no plan), so a report can say why a kind is missing.
+    """
+
+    id: str = Field(default_factory=lambda: new_id("spln"))
+    app_id: str
+    process_id: str
+    process_version: int
+    requested_kinds: list[str]
+    generated: dict[str, list[str]] = Field(default_factory=dict, description="Kind -> ids of the scenarios built.")
+    not_generated: list[dict[str, str]] = Field(default_factory=list, description="[{kind, reason}] from the planner.")
+    plan_id: str | None = Field(default=None, description="None when no scenario could be built.")
+    created_at: str = Field(default_factory=utcnow)
+
+
 class BusinessActor(Strict):
     """Someone who takes part in business processes, with the business actions they may and may not take."""
 

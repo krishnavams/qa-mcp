@@ -1003,7 +1003,8 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         Each actor segment is its own test case, and later segments depend on earlier ones. State-changing steps are
         flagged, so running the plan needs a person's approval. Returns a planned plan id and the scenarios (objective,
         actors, preconditions, test data needs by secret name, expected outcomes, verification points, evidence, risk,
-        limitations) plus the kinds that could not be built and why. Nothing is executed."""
+        limitations) plus the kinds that could not be built and why. The planning and its reasons are stored for the
+        business report, also when nothing could be built. Nothing is executed."""
         return svc.scenarios.generate(process_id, kinds, max_per_kind, version)
 
     @tool("discovery", RECORDING)
@@ -1045,7 +1046,8 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     ) -> dict[str, Any]:
         """Application-wide business QA report, written to the server's data directory as Markdown and JSON (and
         optionally static HTML): each process with its status and verified claims, scenario coverage by kind
-        (planned, evaluated, the latest stored verdicts, and kinds not planned or never evaluated), and the business
+        (planned, evaluated, the latest stored verdicts, kinds never evaluated, and kinds not planned with the
+        planner's stored reason or "never requested"), and the business
         defects with their investigation classification. Reads stored records only; nothing is executed or
         re-evaluated."""
         return svc.reports.export(app_id, html, run_limit)

@@ -13,7 +13,13 @@ import json
 from collections import defaultdict
 from typing import Any
 
-from coded_autonomous_qa.business.models import AcceptanceVerdict, BusinessOutcome, BusinessProcess, ScenarioKind
+from coded_autonomous_qa.business.models import (
+    AcceptanceVerdict,
+    BusinessOutcome,
+    BusinessProcess,
+    ScenarioKind,
+    ScenarioPlanning,
+)
 from coded_autonomous_qa.business.outcomes import combine
 from coded_autonomous_qa.business.process import BusinessProcessEngine
 from coded_autonomous_qa.engines.context import EngineContext, result
@@ -263,6 +269,8 @@ class BusinessReporter:
                 ),
             }
         claims = [p.status, *(s.status for s in p.steps), *(t.status for t in p.transitions)]
+        not_planned = [k for k, v in kinds.items() if v["planned"] == 0]
+        plannings = self.ctx.repo.list_scenario_plannings(p.id)
         return {
             "id": p.id,
             "name": p.name,
@@ -276,8 +284,31 @@ class BusinessReporter:
             "claims_refuted": sum(1 for c in claims if c is RuleStatus.REFUTED),
             "claims_total": len(claims),
             "scenario_kinds": kinds,
-            "not_planned": [k for k, v in kinds.items() if v["planned"] == 0],
+            "not_planned": not_planned,
+            "not_planned_reasons": {k: self._why_not_planned(k, p, plannings) for k in not_planned},
             "never_evaluated": [k for k, v in kinds.items() if v["planned"] and not v["evaluated"]],
+        }
+
+    @staticmethod
+    def _why_not_planned(kind: str, p: BusinessProcess, plannings: list[ScenarioPlanning]) -> dict[str, Any]:
+        """What the latest planning that asked for this kind decided, as the planner stated it."""
+        asked = [pl for pl in plannings if kind in pl.requested_kinds]
+        if not asked:
+            return {"status": "never_requested", "reason": "the scenario planner was never asked for this kind"}
+        last = asked[-1]
+        entry: dict[str, Any] = {
+            "planning_id": last.id,
+            "planned_at": last.created_at,
+            "process_version": last.process_version,
+            "on_older_version": last.process_version < p.version,
+        }
+        skipped = next((n["reason"] for n in last.not_generated if n["kind"] == kind), None)
+        if skipped is not None:
+            return {"status": "skipped", "reason": skipped, **entry}
+        return {
+            "status": "cases_missing",
+            "reason": "the planner built this kind, but none of its test cases is stored any more",
+            **entry,
         }
 
     def _defect_entry(self, d: Defect) -> dict[str, Any]:
@@ -339,6 +370,17 @@ _HONESTY = [
 ]
 
 
+def why_text(why: dict[str, Any]) -> str:
+    """One line on why a scenario kind has no planned scenario."""
+    if why["status"] == "never_requested":
+        return "never requested from the scenario planner"
+    older = " (an older process version)" if why.get("on_older_version") else ""
+    where = f"on v{why['process_version']}{older}"
+    if why["status"] == "skipped":
+        return f"skipped by the planner {where}: {why['reason']}"
+    return f"built by the planner {where}, but its test cases are no longer stored"
+
+
 def _verdicts_text(verdicts: dict[str, int]) -> str:
     return ", ".join(f"{k} {v}" for k, v in verdicts.items()) or "-"
 
@@ -380,10 +422,8 @@ def render_markdown(data: dict[str, Any]) -> str:
                     f"{k['evaluated_on_older_version']} |"
                 )
         if p["not_planned"]:
-            lines += [
-                "",
-                f"- Not planned: {', '.join(p['not_planned'])} (the planner may have found them not applicable)",
-            ]
+            lines += ["", "Not planned:", ""]
+            lines += [f"- {kind}: {cell(why_text(p['not_planned_reasons'][kind]), 600)}" for kind in p["not_planned"]]
         if p["never_evaluated"]:
             lines.append(f"- Planned but never evaluated: {', '.join(p['never_evaluated'])}")
     lines += ["", "## Business defects", ""]
@@ -458,7 +498,9 @@ def render_html(data: dict[str, Any]) -> str:
         ]
         out.append("</table>")
         if p["not_planned"]:
-            out.append(f'<p class="note">Not planned: {_e(", ".join(p["not_planned"]))}</p>')
+            out.append('<p class="note">Not planned:</p><ul class="note">')
+            out += [f"<li>{_e(kind)}: {_e(why_text(p['not_planned_reasons'][kind]))}</li>" for kind in p["not_planned"]]
+            out.append("</ul>")
         if p["never_evaluated"]:
             out.append(f'<p class="note">Planned but never evaluated: {_e(", ".join(p["never_evaluated"]))}</p>')
     out.append("<h2>Business defects</h2>")

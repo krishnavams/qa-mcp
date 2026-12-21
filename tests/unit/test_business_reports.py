@@ -7,10 +7,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from coded_autonomous_qa.business.models import ScenarioKind
-from coded_autonomous_qa.business.report import acceptance_lines, cell, render_html, render_markdown
+from coded_autonomous_qa.business.models import ScenarioKind, ScenarioPlanning
+from coded_autonomous_qa.business.report import (
+    BusinessReporter,
+    acceptance_lines,
+    cell,
+    render_html,
+    render_markdown,
+    why_text,
+)
 from coded_autonomous_qa.knowledge.models import Defect
-from tests.unit.business_support import build_app, maker_checker_proposal
+from tests.unit.business_support import build_app, maker_checker_proposal, register_actors
 from tests.unit.test_business_outcomes import (  # noqa: F401  (fixtures)
     HUMAN,
     _plan,
@@ -21,6 +28,7 @@ from tests.unit.test_business_outcomes import (  # noqa: F401  (fixtures)
     app_db,
     loan,
 )
+from tests.unit.test_business_scenarios import _single_step_process
 
 KINDS = {k.value for k in ScenarioKind}
 
@@ -220,3 +228,74 @@ class TestExport:
 
     def test_cells_are_masked(self):
         assert "hunter2" not in cell("password=hunter2")
+
+
+# ----------------------------------------------------------------------------- why a kind is not planned
+class TestWhyNotPlanned:
+    def _single(self, svc):
+        ids = build_app(svc)
+        register_actors(svc, ids["app"])
+        return ids, _single_step_process(svc, ids, actor="Maker", screen_id=ids["new"])
+
+    def test_skip_reason_is_shown_and_unrequested_kinds_are_labelled(self, services):
+        ids, pid = self._single(services)
+        out = services.scenarios.generate(pid, [ScenarioKind.POSITIVE, ScenarioKind.CROSS_MODULE])
+        skipped = next(g["reason"] for g in out["not_generated"] if g["kind"] == "cross_module")
+        report = services.reports.report(ids["app"])
+        p = _proc(report["data"], pid)
+        why = p["not_planned_reasons"]
+        assert set(why) == set(p["not_planned"]) == KINDS - {"positive"}
+        assert why["cross_module"]["status"] == "skipped" and why["cross_module"]["reason"] == skipped
+        assert why["cross_module"]["planning_id"] == out["planning_id"]
+        assert why["cross_module"]["on_older_version"] is False
+        assert why["negative"] == {
+            "status": "never_requested",
+            "reason": "the scenario planner was never asked for this kind",
+        }
+        md = report["markdown"]
+        assert f"- cross_module: skipped by the planner on v1: {skipped}" in md
+        assert "- negative: never requested from the scenario planner" in md
+        assert "may have found them not applicable" not in md
+
+    def test_a_blocked_planning_still_explains_the_kind(self, services):
+        ids, pid = self._single(services)
+        out = services.scenarios.generate(pid, [ScenarioKind.CROSS_MODULE])
+        assert out["error_code"] == "no_scenarios"
+        p = _proc(services.reports.application_report(ids["app"]), pid)
+        assert p["not_planned_reasons"]["cross_module"]["status"] == "skipped"
+        assert p["not_planned_reasons"]["cross_module"]["reason"] == out["not_generated"][0]["reason"]
+
+    def test_the_latest_planning_that_asked_for_the_kind_decides(self, services):
+        ids, pid = self._single(services)
+        first = services.scenarios.generate(pid, [ScenarioKind.CROSS_MODULE])
+        services.scenarios.generate(pid, [ScenarioKind.POSITIVE])
+        why = _proc(services.reports.application_report(ids["app"]), pid)["not_planned_reasons"]["cross_module"]
+        assert why["planning_id"] == first["planning_id"]
+
+    def test_reason_from_an_older_version_and_missing_cases(self, loan):
+        svc, _ids, pid, _db = loan
+        p = svc.repo.get_process(pid).model_copy(update={"version": 3})
+        old = ScenarioPlanning(
+            app_id=p.app_id,
+            process_id=pid,
+            process_version=2,
+            requested_kinds=["boundary", "negative"],
+            generated={"negative": ["scn_x"]},
+            not_generated=[{"kind": "boundary", "reason": "no form field"}],
+        )
+        skipped = BusinessReporter._why_not_planned("boundary", p, [old])
+        assert skipped["on_older_version"] is True
+        assert why_text(skipped) == "skipped by the planner on v2 (an older process version): no form field"
+        missing = BusinessReporter._why_not_planned("negative", p, [old])
+        assert missing["status"] == "cases_missing"
+        assert why_text(missing) == (
+            "built by the planner on v2 (an older process version), but its test cases are no longer stored"
+        )
+
+    def test_html_lists_the_reasons_escaped(self, services):
+        ids, pid = self._single(services)
+        services.scenarios.generate(pid, [ScenarioKind.CROSS_MODULE])
+        data = services.reports.application_report(ids["app"])
+        _proc(data, pid)["not_planned_reasons"]["cross_module"]["reason"] = "<b>two</b> modules"
+        page = render_html(data)
+        assert "<li>cross_module: skipped by the planner on v1: &lt;b&gt;two&lt;/b&gt; modules</li>" in page
