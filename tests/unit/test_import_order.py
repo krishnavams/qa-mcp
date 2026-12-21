@@ -8,6 +8,9 @@ import sys
 import pytest
 
 MODULES = (
+    "business.models",
+    "business",
+    "business.process",
     "investigation.models",
     "investigation",
     "investigation.orchestrator",

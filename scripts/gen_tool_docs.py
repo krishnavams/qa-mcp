@@ -98,6 +98,17 @@ ENGINES = [
             "export_investigation_report",
         ],
     ),
+    (
+        "Business process intelligence",
+        [
+            "register_business_actor",
+            "list_business_actors",
+            "propose_business_process",
+            "derive_business_process",
+            "get_business_process",
+            "list_business_processes",
+        ],
+    ),
     ("Administration", ["get_server_status", "list_pending_approvals", "get_audit_log", "query_application_data"]),
 ]
 TIER = {

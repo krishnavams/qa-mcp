@@ -94,6 +94,17 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `verify_regression_test` | execution | `investigation_id`*, `approval_id`*, `run_approval_id`, `new_attempt` | After the operator changed the system under test (outside QA-MCP), replay the recorded recipe through the existing engine (execution mode, test environments only) and compare the ORIGINAL, REPRODUCTION and VERIFICATION executions. Needs `approval_id`: the approved test proposal (hash must still match). If a step is not demonstrably read-only, the verification run's plan needs its own approval (`run_approval_id`). Verdict: still_reproducible | not_reproducible_after_change | inconclusive | blocked. A pass only counts as not_reproducible_after_change when the same recipe was shown to fail first and the server itself established the pass. The approved test code is not executed; the application is never modified. `new_attempt` starts another verification after a previous one finished. |
 | `export_investigation_report` | discovery | `investigation_id`* | Export the developer report for an investigation as Markdown and structured JSON, with these sections: defect, investigation, environment, original failure, evidence inventory, chronological timeline, reproduction outcome, root-cause hypotheses, supporting and contradicting evidence, regression-test proposal, verification outcome, remaining risks and unanswered questions. Built only from stored records; it shows each hypothesis, proposal and verdict at its recorded status and says what is still unknown. Both files are stored through the evidence store (hashed, linked to the defect); a changed investigation gets a new version and earlier exports are kept. The investigation itself is not changed. |
 
+## Business process intelligence
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `register_business_actor` | discovery | `app_id`*, `name`*, `role`*, `origin`*, `confidence`*, `description`, `permissions`, `forbidden`, `login_ref` | Register (or update, by name) a business actor with the actions they may and must not take. Stored as 'inferred': permissions are expectations until a scenario shows the application enforcing them. |
+| `list_business_actors` | discovery | `app_id`* | Business actors of an application, with permissions, forbidden actions and status. |
+| `propose_business_process` | discovery | `app_id`*, `process`*, `origin`*, `confidence`*, `rationale`*, `process_id` | Store an end-to-end business process: actors, ordered steps (linked to observed screens, components, navigation edges, workflows and rules by id), pre/postconditions, business states and transitions. Every reference must exist in the application. Stored 'inferred'; a new version is kept when the content changes. |
+| `derive_business_process` | discovery | `app_id`*, `workflow_id`*, `name`, `actor` | Turn a discovered workflow into a candidate business process: one step per observed transition, linked to its screen, controls, edge and rules. The navigation is observed; actors, states and the business outcome are not, and are listed as unknowns. Refine it with propose_business_process. |
+| `get_business_process` | discovery | `process_id`*, `version` | A process (latest or given version) with observed facts kept apart from unverified claims, open questions, dangling references, and Mermaid flow and state diagrams. |
+| `list_business_processes` | discovery | `app_id`*, `status` | Business processes of an application (latest versions). |
+
 ## Administration
 
 | Tool | Tier | Parameters | Description |
@@ -112,6 +123,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 - `qa://applications/{app_id}/inventory` — Application inventory.
 - `qa://applications/{app_id}/map` — Navigation map.
 - `qa://applications/{app_id}/rules` — Business rules.
+- `qa://applications/{app_id}/processes` — Business processes.
 - `qa://runs/{run_id}/report` — Execution report.
 
 ## Prompts

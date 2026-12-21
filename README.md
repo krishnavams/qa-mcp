@@ -31,6 +31,15 @@ From a recorded defect to a developer-ready report, with the evidence deciding w
 - **Honest verification.** After you fix the app, the recipe is replayed and compared with the original and reproduction runs; a pass only counts when it was first shown to fail and the server established it.
 - **Markdown and JSON reports** with 12 sections, stored and versioned through the evidence store.
 
+## Highlights: business process intelligence
+
+Screens and rules say *what* the application does; business processes say *why* and *by whom*. Guide: [docs/business-intelligence/README.md](docs/business-intelligence/README.md).
+
+- **Actors and processes.** Actors with permitted and forbidden business actions; processes with ordered steps, pre/postconditions, business states and transitions, spanning screens and modules.
+- **Grounded in discovered knowledge.** Steps link observed screens, controls, navigation edges, workflows and rules by id, and every reference is checked.
+- **Claims stay claims.** A navigation path or a stated requirement is stored `inferred`; facts and claims are reported separately, and nothing is `verified` until an executed scenario's business outcome is checked by the server.
+- **Versioned.** Every changed definition is kept as a new version.
+
 ## How it works (one paragraph)
 
 MCP servers cannot call another server's tools or the host's built-in tools. So this server **plans, validates and remembers**, and the host **acts**: tools that need the application return `action_requests` naming the host tool to call (Coded's `browser` + `view_image`, PyMidsense vision tools, the Automation Script Generator `skill`, `bash` for the test runner). The host performs them and reports back through `record_screen_observation`, `record_step_result`, `ingest_test_results`, … Every result carries an `execution_state` (`planned`, `awaiting_host_execution`, `in_progress`, `executed`, `verified`, `blocked`, …); nothing is reported as explored, executed or verified until the host has reported it.
@@ -79,6 +88,7 @@ Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-inte
 | [docs/tools.md](docs/tools.md) | Every MCP tool, resource and prompt (generated from the server) |
 | [docs/workflows.md](docs/workflows.md) | Example QA workflows, step by step |
 | [docs/evidence.md](docs/evidence.md) | Defect evidence and video capture: engines, storage, retention, redaction, backend logs, tools |
+| [docs/business-intelligence/README.md](docs/business-intelligence/README.md) | Business process intelligence: actors, processes, states, transitions (design in `design.md`) |
 | [docs/autonomous-bug-investigator/README.md](docs/autonomous-bug-investigator/README.md) | Autonomous Bug Investigator: lifecycle, tools, safety gates, report (design in `design.md`) |
 | [docs/security.md](docs/security.md) | Threat model and every safety control |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |

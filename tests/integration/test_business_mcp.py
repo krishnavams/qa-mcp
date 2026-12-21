@@ -1,0 +1,114 @@
+"""Business process tools over MCP: registration, schemas, annotations, audit and masking."""
+
+from __future__ import annotations
+
+import pytest
+from mcp import Client
+
+from coded_autonomous_qa.knowledge import SQLiteKnowledgeRepository
+from coded_autonomous_qa.server import create_server
+from tests.conftest import make_settings
+from tests.unit.business_support import build_app, maker_checker_proposal
+
+BUSINESS_TOOLS = {
+    "register_business_actor": True,  # name -> may write (not read-only)
+    "list_business_actors": False,
+    "propose_business_process": True,
+    "derive_business_process": True,
+    "get_business_process": False,
+    "list_business_processes": False,
+}
+
+
+def data(result) -> dict:
+    assert not result.is_error, result.content
+    return result.structured_content
+
+
+@pytest.fixture
+def server(tmp_path, workspace):
+    settings = make_settings(tmp_path, workspace)
+    return create_server(settings, SQLiteKnowledgeRepository(settings.db_path))
+
+
+async def test_business_tools_are_registered_with_schemas_and_annotations(server):
+    mcp, _ = server
+    async with Client(mcp) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        templates = {t.uri_template for t in (await c.list_resource_templates()).resource_templates}
+    for name, writes in BUSINESS_TOOLS.items():
+        t = tools[name]
+        assert t.annotations.read_only_hint is (not writes), name
+        assert t.annotations.destructive_hint is False and t.annotations.open_world_hint is False, name
+        assert t.description
+    proposal = tools["propose_business_process"].input_schema
+    assert {"app_id", "process", "origin", "confidence", "rationale"} <= set(proposal["required"])
+    assert set(proposal["properties"]["origin"]["enum"]) == {"host_inferred", "human_declared"}
+    actor = tools["register_business_actor"].input_schema["properties"]
+    assert "login_ref" in actor and "permissions" in actor and "forbidden" in actor
+    assert "qa://applications/{app_id}/processes" in templates
+
+
+async def test_process_lifecycle_over_mcp_is_audited_and_never_verified(server):
+    mcp, svc = server
+    ids = build_app(svc)
+    async with Client(mcp) as c:
+        for name, role in (("Maker", "Loan officer"), ("Checker", "Credit manager")):
+            actor = data(
+                await c.call_tool(
+                    "register_business_actor",
+                    {
+                        "app_id": "Loans QA",
+                        "name": name,
+                        "role": role,
+                        "origin": "human_declared",
+                        "confidence": 0.7,
+                        "login_ref": name.upper(),
+                    },
+                )
+            )
+            assert actor["execution_state"] == "recorded" and actor["actor"]["login_ref"] == name.upper()
+        proposal = maker_checker_proposal(svc, ids).model_dump()
+        stored = data(
+            await c.call_tool(
+                "propose_business_process",
+                {
+                    "app_id": ids["app"],
+                    "process": proposal,
+                    "origin": "human_declared",
+                    "confidence": 0.7,
+                    "rationale": "REQ-LOAN-7",
+                },
+            )
+        )
+        pid = stored["process"]["id"]
+        assert stored["process"]["status"] == "inferred"
+        got = data(await c.call_tool("get_business_process", {"process_id": pid}))
+        assert got["knowledge"]["claims_verified"] == 0 and got["mermaid_states"]
+        wf = svc.repo.list_workflows(ids["app"])[0]
+        derived = data(await c.call_tool("derive_business_process", {"app_id": ids["app"], "workflow_id": wf.id}))
+        assert derived["process"]["origin"] == "discovered" and derived["unknowns"]
+        listed = data(await c.call_tool("list_business_processes", {"app_id": ids["app"]}))
+        assert len(listed["processes"]) == 2
+        actors = data(await c.call_tool("list_business_actors", {"app_id": ids["app"]}))
+        assert {a["name"] for a in actors["actors"]} == {"Maker", "Checker"}
+
+        bad = data(
+            await c.call_tool(
+                "propose_business_process",
+                {
+                    "app_id": ids["app"],
+                    "process": {**proposal, "steps": [{**proposal["steps"][0], "screen_id": "scr_nope"}]},
+                    "origin": "host_inferred",
+                    "confidence": 0.5,
+                    "rationale": "guess",
+                },
+            )
+        )
+        assert bad["execution_state"] == "blocked" and bad["error_code"] == "invalid_reference"
+        missing = data(await c.call_tool("get_business_process", {"process_id": "proc_nope"}))
+        assert missing["error_code"] == "not_found"
+        resources = await c.read_resource(f"qa://applications/{ids['app']}/processes")
+        assert "Loan application approval" in resources.contents[0].text
+    audited = {e["tool"] for e in svc.repo.list_audit(100)}
+    assert set(BUSINESS_TOOLS) <= audited

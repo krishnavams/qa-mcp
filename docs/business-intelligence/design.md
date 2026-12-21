@@ -1,6 +1,8 @@
 # Business Intelligence & Business Outcome Validation: Phase 0 design
 
-Status: **Phase 0: discovery and design only. No source code was changed.** Waiting for approval before Phase 1.
+Status: **Phase 0 approved (decisions Q1–Q6 as recommended). Phase 1 implemented**, see [README.md](README.md). Phases 2–5 not started.
+
+Phase 1 differences from this design: the actor's login is `login_ref` (a secret *name*), because a field named `credential_ref` is masked by the output masking; the process content hash excludes ids, timestamps and evidence wording so that re-proposing the same definition is idempotent; `Condition.check` waits for Phase 3 (`OutcomeCheck`).
 
 Guiding principle: do not only verify that the application performed an action. Verify that it produced the
 correct business result, and say so only when the evidence shows it.

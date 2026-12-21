@@ -20,6 +20,8 @@ from coded_autonomous_qa import __version__
 from coded_autonomous_qa.adapters.browser import engine_names, get_engine
 from coded_autonomous_qa.adapters.framework import ReadOnlyQueryError, locate_skill, run_readonly_query
 from coded_autonomous_qa.adapters.host_tools import ProfileError, load_profile
+from coded_autonomous_qa.business.models import KnowledgeOrigin, ProcessProposal
+from coded_autonomous_qa.business.process import BusinessProcessEngine
 from coded_autonomous_qa.config import PermissionMode, Settings, get_settings
 from coded_autonomous_qa.engines.bug_hunter import BugHunterEngine
 from coded_autonomous_qa.engines.business_rules import BusinessRuleEngine
@@ -37,6 +39,7 @@ from coded_autonomous_qa.knowledge.models import (
     ApprovalStatus,
     EvidenceKind,
     ExecutionState,
+    RuleStatus,
     RuleType,
     ScreenObservation,
     StepStatus,
@@ -66,6 +69,13 @@ EXECUTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldH
 LOCAL_DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 AppId = Annotated[str, Field(description="Application id or registered name.")]
+ProposalOrigin = Annotated[
+    Literal["host_inferred", "human_declared"],
+    Field(
+        description="host_inferred: your own reasoning (confidence capped at 0.6). human_declared: a requirement "
+        "a person stated (capped at 0.8). Either way it is stored 'inferred' until execution decides it."
+    ),
+]
 
 
 def engine_status(svc: Services) -> dict[str, Any]:
@@ -109,6 +119,7 @@ class Services:
         self.investigator = InvestigationEngine(self.ctx, self.execution)
         self.nl = NaturalLanguageTestingEngine(self.ctx, self.execution)
         self.regression = RegressionEngine(self.ctx, self.execution)
+        self.processes = BusinessProcessEngine(self.ctx)
 
 
 def _mask_output(out: dict[str, Any]) -> dict[str, Any]:
@@ -887,6 +898,73 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             markdown=out["markdown"],
         )
 
+    # ======================================================================
+    # Business Process Intelligence
+    # ======================================================================
+    @tool("discovery", RECORDING)
+    def register_business_actor(
+        app_id: AppId,
+        name: Annotated[str, Field(min_length=1, max_length=120, description="e.g. 'Maker'.")],
+        role: Annotated[str, Field(min_length=1, max_length=120, description="Business role, e.g. 'Loan officer'.")],
+        origin: ProposalOrigin,
+        confidence: Annotated[float, Field(ge=0, le=1)],
+        description: str = "",
+        permissions: list[str] | None = None,
+        forbidden: list[str] | None = None,
+        login_ref: Annotated[
+            str | None, Field(description="NAME of the ${secret:NAME} holding the actor's login; never a value.")
+        ] = None,
+    ) -> dict[str, Any]:
+        """Register (or update, by name) a business actor with the actions they may and must not take. Stored as
+        'inferred': permissions are expectations until a scenario shows the application enforcing them."""
+        return svc.processes.register_actor(
+            app_id, name, role, KnowledgeOrigin(origin), confidence, description, permissions, forbidden, login_ref
+        )
+
+    @tool("discovery", READ_ONLY)
+    def list_business_actors(app_id: AppId) -> dict[str, Any]:
+        """Business actors of an application, with permissions, forbidden actions and status."""
+        return svc.processes.list_actors(app_id)
+
+    @tool("discovery", RECORDING)
+    def propose_business_process(
+        app_id: AppId,
+        process: ProcessProposal,
+        origin: ProposalOrigin,
+        confidence: Annotated[float, Field(ge=0, le=1)],
+        rationale: Annotated[str, Field(min_length=3, max_length=2000)],
+        process_id: Annotated[str | None, Field(description="Store as a new version of this process.")] = None,
+    ) -> dict[str, Any]:
+        """Store an end-to-end business process: actors, ordered steps (linked to observed screens, components,
+        navigation edges, workflows and rules by id), pre/postconditions, business states and transitions. Every
+        reference must exist in the application. Stored 'inferred'; a new version is kept when the content changes."""
+        return svc.processes.propose_process(
+            app_id, process, KnowledgeOrigin(origin), confidence, rationale, process_id
+        )
+
+    @tool("discovery", RECORDING)
+    def derive_business_process(
+        app_id: AppId,
+        workflow_id: Annotated[str, Field(description="A workflow from discover_workflows.")],
+        name: str | None = None,
+        actor: Annotated[str | None, Field(description="Actor id or name performing every step.")] = None,
+    ) -> dict[str, Any]:
+        """Turn a discovered workflow into a candidate business process: one step per observed transition, linked to
+        its screen, controls, edge and rules. The navigation is observed; actors, states and the business outcome are
+        not, and are listed as unknowns. Refine it with propose_business_process."""
+        return svc.processes.derive_from_workflow(app_id, workflow_id, name, actor)
+
+    @tool("discovery", READ_ONLY)
+    def get_business_process(process_id: str, version: Annotated[int | None, Field(ge=1)] = None) -> dict[str, Any]:
+        """A process (latest or given version) with observed facts kept apart from unverified claims, open questions,
+        dangling references, and Mermaid flow and state diagrams."""
+        return svc.processes.get_process(process_id, version)
+
+    @tool("discovery", READ_ONLY)
+    def list_business_processes(app_id: AppId, status: RuleStatus | None = None) -> dict[str, Any]:
+        """Business processes of an application (latest versions)."""
+        return svc.processes.list_processes(app_id, status)
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""
@@ -981,6 +1059,12 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     @mcp.resource("qa://applications/{app_id}/rules", mime_type="application/json", description="Business rules.")
     def rules_resource(app_id: str) -> str:
         return json.dumps(mask_value([r.model_dump() for r in svc.repo.list_rules(app_id)]), default=str, indent=2)
+
+    @mcp.resource(
+        "qa://applications/{app_id}/processes", mime_type="application/json", description="Business processes."
+    )
+    def processes_resource(app_id: str) -> str:
+        return json.dumps(mask_value(svc.processes.list_processes(app_id)), default=str, indent=2)
 
     @mcp.resource("qa://runs/{run_id}/report", mime_type="text/markdown", description="Execution report.")
     def run_report_resource(run_id: str) -> str:

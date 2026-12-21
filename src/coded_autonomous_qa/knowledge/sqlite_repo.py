@@ -18,6 +18,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
+from coded_autonomous_qa.business.models import BusinessActor, BusinessProcess
 from coded_autonomous_qa.investigation.models import (
     Investigation,
     InvestigationEvent,
@@ -51,7 +52,9 @@ from coded_autonomous_qa.safety.masking import mask_value
 
 M = TypeVar("M", bound=BaseModel)
 
-SCHEMA_VERSION = 3  # 2: artifact columns, defect_artifacts, capture_issues; 3: investigations (+events, records)
+# 2: artifact columns, defect_artifacts, capture_issues; 3: investigations (+events, records);
+# 4: business_actors, business_processes (every version kept)
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -116,6 +119,12 @@ CREATE TABLE IF NOT EXISTS investigation_records (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_investigation_record_input
   ON investigation_records(investigation_id, kind, input_hash) WHERE input_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_investigations_defect ON investigations(defect_id, state);
+CREATE TABLE IF NOT EXISTS business_actors (
+  id TEXT PRIMARY KEY, app_id TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(app_id, name));
+CREATE TABLE IF NOT EXISTS business_processes (
+  id TEXT NOT NULL, version INTEGER NOT NULL, app_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL,
+  content_hash TEXT NOT NULL, created_at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(id, version));
+CREATE INDEX IF NOT EXISTS ix_business_processes_app ON business_processes(app_id, name);
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, tool TEXT NOT NULL, tier TEXT NOT NULL,
   arguments TEXT NOT NULL, outcome TEXT NOT NULL, execution_state TEXT, duration_ms INTEGER NOT NULL,
@@ -841,6 +850,86 @@ class SQLiteKnowledgeRepository:
             (investigation_id,),
         )
 
+    # --- business processes ------------------------------------------------------------
+    def save_actor(self, actor: BusinessActor) -> BusinessActor:
+        """Insert, or replace the actor with the same name in the same application (its id is kept)."""
+        BusinessActor.model_validate(actor.model_dump())
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT id FROM business_actors WHERE app_id=? AND name=?", (actor.app_id, actor.name)
+            ).fetchone()
+            if row is not None:
+                actor = actor.model_copy(update={"id": row["id"]})
+            c.execute(
+                "INSERT OR REPLACE INTO business_actors(id, app_id, name, data) VALUES(?,?,?,?)",
+                (actor.id, actor.app_id, actor.name, _dump(actor)),
+            )
+            self._index_evidence(c, "actor", actor.id, actor.evidence)
+        return actor
+
+    def get_actor(self, actor_id: str) -> BusinessActor:
+        return self._one(BusinessActor, "SELECT data FROM business_actors WHERE id=?", (actor_id,))
+
+    def list_actors(self, app_id: str) -> list[BusinessActor]:
+        return self._many(BusinessActor, "SELECT data FROM business_actors WHERE app_id=? ORDER BY name", (app_id,))
+
+    def save_process(self, process: BusinessProcess) -> BusinessProcess:
+        """Store one version. A version that already exists is never overwritten (history is append-only)."""
+        BusinessProcess.model_validate(process.model_dump())
+        with self._tx() as c:
+            if c.execute(
+                "SELECT 1 FROM business_processes WHERE id=? AND version=?", (process.id, process.version)
+            ).fetchone():
+                raise ValueError(f"Process {process.id} version {process.version} already exists.")
+            c.execute(
+                "INSERT INTO business_processes(id, version, app_id, name, status, content_hash, created_at, data) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    process.id,
+                    process.version,
+                    process.app_id,
+                    process.name,
+                    process.status.value,
+                    process.content_hash,
+                    process.created_at,
+                    _dump(process),
+                ),
+            )
+            self._index_evidence(c, "process", f"{process.id}@{process.version}", process.evidence)
+        return process
+
+    def get_process(self, process_id: str, version: int | None = None) -> BusinessProcess:
+        if version is None:
+            return self._one(
+                BusinessProcess,
+                "SELECT data FROM business_processes WHERE id=? ORDER BY version DESC LIMIT 1",
+                (process_id,),
+            )
+        return self._one(
+            BusinessProcess, "SELECT data FROM business_processes WHERE id=? AND version=?", (process_id, version)
+        )
+
+    def find_process_by_name(self, app_id: str, name: str) -> BusinessProcess | None:
+        rows = self._rows(
+            "SELECT data FROM business_processes WHERE app_id=? AND name=? ORDER BY version DESC LIMIT 1",
+            (app_id, name),
+        )
+        return BusinessProcess.model_validate_json(rows[0]["data"]) if rows else None
+
+    def list_processes(self, app_id: str, status: str | None = None) -> list[BusinessProcess]:
+        latest = (
+            "SELECT p.data FROM business_processes p JOIN (SELECT id, MAX(version) AS v FROM business_processes "
+            "WHERE app_id=? GROUP BY id) l ON p.id = l.id AND p.version = l.v"
+        )
+        if status:
+            return self._many(BusinessProcess, latest + " WHERE p.status=? ORDER BY p.name", (app_id, status))
+        return self._many(BusinessProcess, latest + " ORDER BY p.name", (app_id,))
+
+    def list_process_versions(self, process_id: str) -> list[BusinessProcess]:
+        return self._many(
+            BusinessProcess, "SELECT data FROM business_processes WHERE id=? ORDER BY version", (process_id,)
+        )
+
     # --- evidence / audit ---------------------------------------------------------
     def list_evidence(self, owner_type: str, owner_id: str) -> list[dict[str, Any]]:
         return [
@@ -908,6 +997,8 @@ class SQLiteKnowledgeRepository:
             "investigations",
             "investigation_events",
             "investigation_records",
+            "business_actors",
+            "business_processes",
             "audit_log",
         ]
         return {t: self._rows(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"] for t in tables}

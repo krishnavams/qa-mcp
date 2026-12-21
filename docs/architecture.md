@@ -11,7 +11,7 @@
 
 ```
 src/coded_autonomous_qa/
-├── server.py           MCP surface: 42 tools, 6 resources, 4 prompts; audit + error wrapper
+├── server.py           MCP surface: 65 tools, resources and prompts; audit + error wrapper
 ├── cli.py              coded-qa serve | approve | reject | approvals | doctor | coded-config | audit
 ├── config.py           CODED_QA_* settings; data dir under ~/Library/Application Support
 ├── logging_setup.py    JSON-lines logs to stderr (stdout is the MCP transport), masked
@@ -22,8 +22,10 @@ src/coded_autonomous_qa/
 ├── adapters/           host_tools.py (profiles → action requests), git_adapter.py,
 │                       code_index.py (POM scan, import graph), framework.py (skills, JUnit, read-only DB)
 ├── profiles/           coded.json (verified), pymidsense.json (template)
-└── engines/            explorer (16), business_rules (17), bug_hunter (18), nl_testing (19),
-                        regression (20), execution (shared run core), values (test data)
+├── engines/            explorer (16), business_rules (17), bug_hunter (18), nl_testing (19),
+│                       regression (20), execution (shared run core), values (test data)
+├── investigation/      autonomous bug investigator (see below)
+└── business/           business actors, processes, states, transitions (models.py, process.py)
 ```
 
 Engines depend only on `EngineContext` (settings + `KnowledgeRepository` Protocol + host profile). The MCP layer is thin: it validates input with pydantic, calls one engine method, audits and masks.
@@ -139,7 +141,7 @@ Every `StepResult` has `verification` (`independently_verified`, `engine_confirm
 
 ## Knowledge base
 
-SQLite (`knowledge.db`, WAL, mode 0600) behind the `KnowledgeRepository` Protocol. Tables: `applications`, `screens`, `screen_states`, `components`, `navigation_edges`, `workflows`, `exploration_runs`, `pom_references`, `business_rules`, `test_cases`, `test_plans`, `test_runs`, `step_results`, `defects`, `approvals`, `change_sets`, `code_dependencies`, `test_history`, `failure_associations`, `evidence_index` (also holds artifact rows), `defect_artifacts`, `capture_issues`, `audit_log`. Schema version 2 added the evidence tables and columns via an idempotent in-place migration. Each row keeps the full pydantic record as JSON plus indexed key columns. To change storage, implement the Protocol.
+SQLite (`knowledge.db`, WAL, mode 0600) behind the `KnowledgeRepository` Protocol. Tables: `applications`, `screens`, `screen_states`, `components`, `navigation_edges`, `workflows`, `exploration_runs`, `pom_references`, `business_rules`, `test_cases`, `test_plans`, `test_runs`, `step_results`, `defects`, `approvals`, `change_sets`, `code_dependencies`, `test_history`, `failure_associations`, `evidence_index` (also holds artifact rows), `defect_artifacts`, `capture_issues`, `investigations`, `investigation_events`, `investigation_records`, `business_actors`, `business_processes`, `audit_log`. Schema version 2 added the evidence tables and columns, version 3 the investigation tables and version 4 the business process tables, each via an idempotent in-place migration. Each row keeps the full pydantic record as JSON plus indexed key columns. To change storage, implement the Protocol.
 
 Data location (outside the repository):
 
@@ -160,6 +162,10 @@ Data location (outside the repository):
 ## Bug investigation
 
 `investigation/` coordinates stages over existing components; it adds no evidence store and no execution engine. `InvestigationEngine` is the only writer of investigation state (compare-and-set `version`, every transition stored with its event, immutable append-only stage records with an input hash for idempotency). `EvidenceAnalyzer` (timeline and classified findings), `ReproductionPlanner` and `evaluate_outcome` (reproduction through `ExecutionEngine`), `RootCauseAnalyzer` (ranked hypotheses; host input untrusted), `RegressionTestGenerator` with `ConventionScanner` (proposal-only), `compare` (three-way verification) and `ReportBuilder` are deterministic and never call a model. Details: [autonomous-bug-investigator/README.md](autonomous-bug-investigator/README.md).
+
+## Business processes
+
+`business/` records actors, end-to-end processes, business states and transitions on top of discovered knowledge. Steps reference screens, components, navigation edges, workflows and rules by id (each reference is checked); nothing is copied. Statuses follow the business-rule lifecycle, but a process is never `observed`, and nothing becomes `verified` without independently verified execution evidence. Details: [business-intelligence/README.md](business-intelligence/README.md).
 
 ## Regression learning
 
