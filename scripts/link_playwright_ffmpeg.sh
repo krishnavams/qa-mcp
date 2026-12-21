@@ -17,7 +17,7 @@ if [ "$(uname -s)" != "Linux" ]; then
   exit 1
 fi
 
-rev=$(uv run --quiet python - <<'EOF'
+rev=$(uv run --quiet --extra playwright python - <<'EOF'
 import json, os, playwright
 path = os.path.join(os.path.dirname(playwright.__file__), "driver", "package", "browsers.json")
 print(next(b["revision"] for b in json.load(open(path))["browsers"] if b["name"] == "ffmpeg"))
