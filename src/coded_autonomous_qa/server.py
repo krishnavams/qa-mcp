@@ -18,8 +18,14 @@ from pydantic import Field, ValidationError
 
 from coded_autonomous_qa import __version__
 from coded_autonomous_qa.adapters.browser import engine_names, get_engine
+from coded_autonomous_qa.adapters.database import resolve_database, run_readonly_postgres
 from coded_autonomous_qa.adapters.framework import ReadOnlyQueryError, locate_skill, run_readonly_query
 from coded_autonomous_qa.adapters.host_tools import ProfileError, load_profile
+from coded_autonomous_qa.business.models import AcceptanceVerdict, KnowledgeOrigin, ProcessProposal, ScenarioKind
+from coded_autonomous_qa.business.outcomes import OutcomeValidator
+from coded_autonomous_qa.business.process import BusinessProcessEngine
+from coded_autonomous_qa.business.report import BusinessReporter
+from coded_autonomous_qa.business.scenarios import ScenarioPlanner
 from coded_autonomous_qa.config import PermissionMode, Settings, get_settings
 from coded_autonomous_qa.engines.bug_hunter import BugHunterEngine
 from coded_autonomous_qa.engines.business_rules import BusinessRuleEngine
@@ -32,11 +38,13 @@ from coded_autonomous_qa.engines.regression import RegressionEngine
 from coded_autonomous_qa.engines.submission import SubmissionEngine
 from coded_autonomous_qa.investigation.models import RecordKind, ReproductionPlan
 from coded_autonomous_qa.investigation.orchestrator import InvestigationEngine
+from coded_autonomous_qa.investigation.signals import FailureSignalRegistry
 from coded_autonomous_qa.knowledge import KnowledgeRepository, NotFound, SQLiteKnowledgeRepository
 from coded_autonomous_qa.knowledge.models import (
     ApprovalStatus,
     EvidenceKind,
     ExecutionState,
+    RuleStatus,
     RuleType,
     ScreenObservation,
     StepStatus,
@@ -66,6 +74,13 @@ EXECUTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldH
 LOCAL_DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 AppId = Annotated[str, Field(description="Application id or registered name.")]
+ProposalOrigin = Annotated[
+    Literal["host_inferred", "human_declared"],
+    Field(
+        description="host_inferred: your own reasoning (confidence capped at 0.6). human_declared: a requirement "
+        "a person stated (capped at 0.8). Either way it is stored 'inferred' until execution decides it."
+    ),
+]
 
 
 def engine_status(svc: Services) -> dict[str, Any]:
@@ -107,8 +122,23 @@ class Services:
         self.submissions = SubmissionEngine(self.ctx, self.execution)
         self.evidence = EvidenceEngine(self.ctx, self.bugs)
         self.investigator = InvestigationEngine(self.ctx, self.execution)
+        self.signals = FailureSignalRegistry(self.ctx)
         self.nl = NaturalLanguageTestingEngine(self.ctx, self.execution)
         self.regression = RegressionEngine(self.ctx, self.execution)
+        self.processes = BusinessProcessEngine(self.ctx)
+        self.scenarios = ScenarioPlanner(self.ctx, self.execution, self.bugs)
+        self.outcomes = OutcomeValidator(self.ctx, self.execution)
+        self.reports = BusinessReporter(self.ctx, self.processes)
+
+
+def _postgres_status(settings: Settings) -> list[dict[str, Any]]:
+    out = []
+    for name in sorted(settings.app_databases):
+        try:
+            out.append(resolve_database(name, settings).describe() | {"usable": True})
+        except SafetyError as exc:
+            out.append({"name": name, "kind": "postgresql", "usable": False, "problem": str(exc)})
+    return out
 
 
 def _mask_output(out: dict[str, Any]) -> dict[str, Any]:
@@ -638,7 +668,8 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         """Start (or resume the open) investigation of a defect and analyse its stored evidence: verified
         inventory, chronological timeline and findings classified as observed_fact / inference / unknown, plus
         missing evidence and its impact. Read-only: nothing is executed. Defaults to the defect's latest
-        occurrence. Evidence content is never treated as a root cause."""
+        occurrence. Evidence content is never treated as a root cause. For a defect raised from a rejected
+        business outcome, `business_context` gives the process, scenario, actor and rejected checks."""
         inv, created = svc.investigator.start(defect_id, run_id, test_case_id)
         out = svc.investigator.analyse(inv.id)
         inv, rec = out["investigation"], out["record"]
@@ -652,6 +683,7 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             analysis_record_id=rec.id if rec else None,
             analysis_summary=payload.get("summary"),
             missing_evidence=payload.get("missing_evidence", []),
+            business_context=payload.get("business"),
         )
 
     @tool("discovery", READ_ONLY)
@@ -752,6 +784,29 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         )
 
     @tool("discovery", RECORDING)
+    def declare_failure_signals(
+        app_id: AppId,
+        classification: Annotated[
+            Literal["permission", "test_data", "environmental"],
+            Field(description="What the phrases and codes mean when they appear in a failure's evidence."),
+        ],
+        phrases: Annotated[
+            list[str] | None, Field(description="Messages, any letter case, matched as whole words (3-200 chars).")
+        ] = None,
+        codes: Annotated[
+            list[str] | None, Field(description="Error codes, exact letter case, matched as whole tokens.")
+        ] = None,
+        note: Annotated[str, Field(max_length=500, description="Why they mean this, e.g. where documented.")] = "",
+        remove_ids: Annotated[list[str] | None, Field(description="Ids of declared signals to remove.")] = None,
+    ) -> dict[str, Any]:
+        """Declare what one application's messages or error codes mean, for applications whose wording the built-in
+        signal rules do not know (other words, other languages, own error codes). Root-cause analysis then raises its
+        permission_signal / test_data_signal / environment_signal rule when trusted evidence contains one; HTTP
+        status codes from the HAR are read as numbers and need no declaration. A signal never classifies a failure by
+        itself and never outranks a defect classification. Returns every signal declared for the application."""
+        return svc.signals.declare(app_id, classification, phrases, codes, note, remove_ids)
+
+    @tool("discovery", RECORDING)
     def analyse_root_cause(
         investigation_id: str, host_hypotheses: list[dict[str, Any]] | None = None
     ) -> dict[str, Any]:
@@ -762,7 +817,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         evidence kinds, correlation with the failing step, no contradiction) and is never given to a host-proposed
         hypothesis. `host_hypotheses` (max 10) is optional untrusted input: each item is
         {description, supporting_refs[], contradicting_refs[], next_action?}; every reference is validated, quoted
-        identifiers must literally appear in the cited evidence, and status/confidence cannot be set by the host."""
+        identifiers must literally appear in the cited evidence, and status/confidence cannot be set by the host.
+        The result also classifies the failure (confirmed_defect | probable_defect | environmental | test_data |
+        permission | unverified_hypothesis) from the strongest server hypothesis; host hypotheses never set it."""
         out = svc.investigator.analyse_root_cause(investigation_id, host_hypotheses)
         rec = out["record"]
         established = rec.payload["root_cause_established"]
@@ -773,6 +830,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             created=out["created"],
             hypotheses_record_id=rec.id,
             root_cause_established=established,
+            classification=rec.payload.get("classification", "unverified_hypothesis"),
+            classification_basis=rec.payload.get("classification_basis", []),
+            competing_classifications=rec.payload.get("competing_classifications", []),
             hypotheses=rec.payload["hypotheses"],
             rejected_host_input=rec.payload["rejected_host_input"],
             reproduction_outcome=rec.payload["reproduction_outcome"],
@@ -887,6 +947,137 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             markdown=out["markdown"],
         )
 
+    # ======================================================================
+    # Business Process Intelligence
+    # ======================================================================
+    @tool("discovery", RECORDING)
+    def register_business_actor(
+        app_id: AppId,
+        name: Annotated[str, Field(min_length=1, max_length=120, description="e.g. 'Maker'.")],
+        role: Annotated[str, Field(min_length=1, max_length=120, description="Business role, e.g. 'Loan officer'.")],
+        origin: ProposalOrigin,
+        confidence: Annotated[float, Field(ge=0, le=1)],
+        description: str = "",
+        permissions: list[str] | None = None,
+        forbidden: list[str] | None = None,
+        login_ref: Annotated[
+            str | None, Field(description="NAME of the ${secret:NAME} holding the actor's login; never a value.")
+        ] = None,
+    ) -> dict[str, Any]:
+        """Register (or update, by name) a business actor with the actions they may and must not take. Stored as
+        'inferred': permissions are expectations until a scenario shows the application enforcing them."""
+        return svc.processes.register_actor(
+            app_id, name, role, KnowledgeOrigin(origin), confidence, description, permissions, forbidden, login_ref
+        )
+
+    @tool("discovery", READ_ONLY)
+    def list_business_actors(app_id: AppId) -> dict[str, Any]:
+        """Business actors of an application, with permissions, forbidden actions and status."""
+        return svc.processes.list_actors(app_id)
+
+    @tool("discovery", RECORDING)
+    def propose_business_process(
+        app_id: AppId,
+        process: ProcessProposal,
+        origin: ProposalOrigin,
+        confidence: Annotated[float, Field(ge=0, le=1)],
+        rationale: Annotated[str, Field(min_length=3, max_length=2000)],
+        process_id: Annotated[str | None, Field(description="Store as a new version of this process.")] = None,
+    ) -> dict[str, Any]:
+        """Store an end-to-end business process: actors, ordered steps (linked to observed screens, components,
+        navigation edges, workflows and rules by id), pre/postconditions, business states and transitions. Every
+        reference must exist in the application. Stored 'inferred'; a new version is kept when the content changes."""
+        return svc.processes.propose_process(
+            app_id, process, KnowledgeOrigin(origin), confidence, rationale, process_id
+        )
+
+    @tool("discovery", RECORDING)
+    def derive_business_process(
+        app_id: AppId,
+        workflow_id: Annotated[str, Field(description="A workflow from discover_workflows.")],
+        name: str | None = None,
+        actor: Annotated[str | None, Field(description="Actor id or name performing every step.")] = None,
+    ) -> dict[str, Any]:
+        """Turn a discovered workflow into a candidate business process: one step per observed transition, linked to
+        its screen, controls, edge and rules. The navigation is observed; actors, states and the business outcome are
+        not, and are listed as unknowns. Refine it with propose_business_process."""
+        return svc.processes.derive_from_workflow(app_id, workflow_id, name, actor)
+
+    @tool("discovery", READ_ONLY)
+    def get_business_process(process_id: str, version: Annotated[int | None, Field(ge=1)] = None) -> dict[str, Any]:
+        """A process (latest or given version) with observed facts kept apart from unverified claims, open questions,
+        dangling references, and Mermaid flow and state diagrams."""
+        return svc.processes.get_process(process_id, version)
+
+    @tool("discovery", READ_ONLY)
+    def list_business_processes(app_id: AppId, status: RuleStatus | None = None) -> dict[str, Any]:
+        """Business processes of an application (latest versions)."""
+        return svc.processes.list_processes(app_id, status)
+
+    @tool("discovery", RECORDING)
+    def generate_business_scenarios(
+        process_id: str,
+        kinds: Annotated[
+            list[ScenarioKind] | None, Field(description="Scenario kinds to generate; all kinds when omitted.")
+        ] = None,
+        max_per_kind: Annotated[int, Field(ge=1, le=20)] = 5,
+        version: Annotated[int | None, Field(ge=1, description="Process version; the latest when omitted.")] = None,
+    ) -> dict[str, Any]:
+        """Plan business test scenarios from a stored process: positive, negative, boundary, role-based,
+        maker-checker, state transition, cross-module, duplicate submission, failure/recovery and authorization.
+        Each actor segment is its own test case, and later segments depend on earlier ones. State-changing steps are
+        flagged, so running the plan needs a person's approval. Returns a planned plan id and the scenarios (objective,
+        actors, preconditions, test data needs by secret name, expected outcomes, verification points, evidence, risk,
+        limitations) plus the kinds that could not be built and why. The planning and its reasons are stored for the
+        business report, also when nothing could be built. Nothing is executed."""
+        return svc.scenarios.generate(process_id, kinds, max_per_kind, version)
+
+    @tool("discovery", RECORDING)
+    def verify_business_outcome(run_id: str) -> dict[str, Any]:
+        """Decide (again) the business outcome of a finished run from its outcome checks: read-only queries of an
+        allow-listed SQLite file or configured PostgreSQL database, the captured HAR and backend log, UI assertions
+        and host checks. Each case is accepted (every required check independently verified), rejected, unverified
+        (no check, source not configured, evidence missing, only host-reported) or blocked (the step under test was
+        never reached). The execution outcome is reported separately and is never taken as acceptance. Updates the
+        process, step and transition status from independently verified evidence only."""
+        return svc.outcomes.verify(run_id)
+
+    @tool("discovery", RECORDING)
+    def record_business_check_result(
+        run_id: str,
+        test_case_id: str,
+        check_id: Annotated[str, Field(description="An outcome check with source 'host'.")],
+        verdict: Annotated[Literal["accepted", "rejected"], Field(description="What the host observed.")],
+        observed: Annotated[str | None, Field(max_length=1000)] = None,
+        note: Annotated[str, Field(max_length=1000)] = "",
+    ) -> dict[str, Any]:
+        """Report the result of a 'host' outcome check (one the server cannot observe itself). Stored as
+        host_reported: a rejection rejects the case; an acceptance leaves it unverified, never accepted."""
+        return svc.outcomes.record_host_check(
+            run_id, test_case_id, check_id, AcceptanceVerdict(verdict), observed, note
+        )
+
+    @tool("discovery", READ_ONLY)
+    def get_business_acceptance(run_id: str) -> dict[str, Any]:
+        """The execution outcome and the business acceptance of a run, side by side, with every check's expected and
+        observed value, verification level, reason and evidence."""
+        return svc.outcomes.acceptance(run_id)
+
+    @tool("discovery", RECORDING)
+    def export_business_report(
+        app_id: str,
+        html: Annotated[bool, Field(description="Also write a self-contained static HTML page (no script).")] = False,
+        run_limit: Annotated[int, Field(ge=1, le=500, description="How many of the most recent runs to read.")] = 50,
+    ) -> dict[str, Any]:
+        """Application-wide business QA report, written to the server's data directory as Markdown and JSON (and
+        optionally static HTML): each process with its status and verified claims, scenario coverage by kind
+        (planned, evaluated, the latest stored verdicts, kinds never evaluated, and kinds not planned with the
+        planner's stored reason or "never requested"), and the business
+        defects with their investigation classification, and what changed since the previous export (counts,
+        latest verdicts, process statuses). Each export also keeps a small snapshot under reports/history (the newest
+        100 per application). Reads stored records only; nothing is executed or re-evaluated."""
+        return svc.reports.export(app_id, html, run_limit)
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""
@@ -914,6 +1105,7 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             "pom_dirs": [{"path": str(p), "exists": p.is_dir()} for p in s.pom_dirs],
             "test_runner": " ".join(s.test_runner_cmd),
             "read_only_databases": [str(p) for p in s.app_db_paths],
+            "read_only_postgres": _postgres_status(s),
         }
         return result(
             ExecutionState.ANALYZED,
@@ -945,14 +1137,27 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
 
     @tool("discovery", READ_ONLY)
     def query_application_data(
-        db_path: str, sql: str, params: list[Any] | None = None, max_rows: Annotated[int, Field(ge=1, le=1000)] = 200
+        sql: str,
+        db_path: Annotated[str | None, Field(description="A SQLite file listed in CODED_QA_APP_DB_PATHS.")] = None,
+        database: Annotated[
+            str | None, Field(description="A PostgreSQL database named in CODED_QA_APP_DATABASES (%s placeholders).")
+        ] = None,
+        params: list[Any] | None = None,
+        max_rows: Annotated[int, Field(ge=1, le=1000)] = 200,
     ) -> dict[str, Any]:
-        """Read-only SELECT against a configured application SQLite database (CODED_QA_APP_DB_PATHS). Masked."""
-        path = resolve_readable_path(db_path, svc.settings)
-        if path not in [p.resolve() for p in svc.settings.app_db_paths]:
-            raise SafetyError("Database is not listed in CODED_QA_APP_DB_PATHS.", code="db_not_allowed")
+        """Read-only SELECT against a configured application database: a SQLite file (CODED_QA_APP_DB_PATHS) or a
+        PostgreSQL database by name (CODED_QA_APP_DATABASES; read-only transaction, always rolled back). Name exactly
+        one. Masked."""
+        if (db_path is None) == (database is None):
+            raise SafetyError("Name exactly one of db_path (SQLite) or database (PostgreSQL).", code="invalid_input")
         try:
-            data = run_readonly_query(path, sql, params, max_rows)
+            if database is not None:
+                data = run_readonly_postgres(resolve_database(database, svc.settings), sql, params, max_rows)
+            else:
+                path = resolve_readable_path(db_path or "", svc.settings)
+                if path not in [p.resolve() for p in svc.settings.app_db_paths]:
+                    raise SafetyError("Database is not listed in CODED_QA_APP_DB_PATHS.", code="db_not_allowed")
+                data = run_readonly_query(path, sql, params, max_rows)
         except ReadOnlyQueryError as exc:
             raise SafetyError(str(exc), code="query_refused") from exc
         return result(ExecutionState.ANALYZED, f"{len(data['rows'])} row(s) (read-only).", **data)
@@ -982,9 +1187,39 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     def rules_resource(app_id: str) -> str:
         return json.dumps(mask_value([r.model_dump() for r in svc.repo.list_rules(app_id)]), default=str, indent=2)
 
+    @mcp.resource(
+        "qa://applications/{app_id}/processes", mime_type="application/json", description="Business processes."
+    )
+    def processes_resource(app_id: str) -> str:
+        return json.dumps(mask_value(svc.processes.list_processes(app_id)), default=str, indent=2)
+
     @mcp.resource("qa://runs/{run_id}/report", mime_type="text/markdown", description="Execution report.")
     def run_report_resource(run_id: str) -> str:
         return svc.nl.generate_execution_report(run_id)["markdown"]
+
+    @mcp.resource(
+        "qa://processes/{process_id}",
+        mime_type="text/markdown",
+        description="A business process: steps, actors, Mermaid flow and state diagrams, facts vs claims.",
+    )
+    def process_resource(process_id: str) -> str:
+        return svc.reports.process_markdown(process_id)
+
+    @mcp.resource(
+        "qa://runs/{run_id}/acceptance",
+        mime_type="text/markdown",
+        description="A run's execution outcome and business acceptance, with every outcome check.",
+    )
+    def acceptance_resource(run_id: str) -> str:
+        return svc.reports.acceptance_markdown(run_id)
+
+    @mcp.resource(
+        "qa://applications/{app_id}/business-report",
+        mime_type="text/markdown",
+        description="Business QA report: process status, scenario coverage, latest verdicts, classified defects.",
+    )
+    def business_report_resource(app_id: str) -> str:
+        return svc.reports.report(app_id)["markdown"]
 
     # ======================================================================
     # Prompts
@@ -1030,6 +1265,52 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             "generate_negative_scenarios for form screens. 3. Execute the plans, reporting every step. "
             "4. analyze_test_failures; create_defect_report for product failures; re-run to reproduce before "
             "calling a defect confirmed."
+        )
+
+    @mcp.prompt(description="Model an application's business processes from what was discovered.")
+    def business_process_discovery(app_id: str) -> str:
+        return (
+            f"Model the business processes of application {app_id}.\n"
+            "1. get_application_inventory, get_application_map, discover_workflows and list_business_rules: know what "
+            "was observed.\n"
+            "2. register_business_actor for each business role (permissions and forbidden actions as stated by the "
+            "user or the requirements; ask when unknown).\n"
+            "3. derive_business_process from a discovered workflow, or propose_business_process from requirements the "
+            "user gave. Mark every state-changing step (changes_business_state) and declare outcome checks on "
+            "postconditions where the result can be observed (database, HAR, backend log, UI).\n"
+            "4. get_business_process; read qa://processes/<process_id>. Report observed facts and claims separately: "
+            "a process stays a hypothesis until an executed scenario verifies it. Never invent screens, fields or "
+            "actors that no tool returned."
+        )
+
+    @mcp.prompt(description="Plan, run and judge business scenarios for a process.")
+    def business_scenario_testing(process_id: str) -> str:
+        return (
+            f"Test business process {process_id}.\n"
+            "1. generate_business_scenarios; show the scenarios, their risks, limitations and which steps need "
+            "approval. Run only in UAT or another approved test environment.\n"
+            "2. execute_test_plan. If it requires approval, ask the user to run `coded-qa approve <id>` locally; never "
+            "approve on their behalf. Perform each action request with the host tool and call record_step_result for "
+            "EVERY step with the real outcome. Never retry a submission, payment or approval step and never reverse "
+            "a transaction as cleanup.\n"
+            "3. For each outcome check with source 'host', observe it and call record_business_check_result.\n"
+            "4. get_business_acceptance (or read qa://runs/<run_id>/acceptance). Report the execution outcome and the "
+            "business acceptance separately: passing steps are not an acceptance, and unverified is not accepted.\n"
+            "5. Rejected cases: follow the business_failure_investigation prompt."
+        )
+
+    @mcp.prompt(description="Investigate a rejected business outcome down to a classified failure.")
+    def business_failure_investigation(run_id: str) -> str:
+        return (
+            f"Investigate the business failures of run {run_id}.\n"
+            "1. get_business_acceptance; list the rejected cases and their rejected checks.\n"
+            "2. create_defect_report(run_id) for each failure, then start_bug_investigation(defect_id) and "
+            "get_investigation_timeline.\n"
+            "3. plan_bug_reproduction; if it needs approval, ask the user to run `coded-qa approve <id>`; then "
+            "run_bug_reproduction.\n"
+            "4. analyse_root_cause. Report the classification and its basis exactly as returned, with the competing "
+            "classifications; say 'no root cause is established' unless root_cause_established is true.\n"
+            "5. export_investigation_report, then export_business_report for the application overview."
         )
 
     if svc.settings.permission_mode is PermissionMode.DISCOVERY:

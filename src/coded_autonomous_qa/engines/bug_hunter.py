@@ -45,8 +45,10 @@ from coded_autonomous_qa.knowledge.models import (
     ExecutionState,
     RuleStatus,
     RuleType,
+    Screen,
     ScreenObservation,
     StepAction,
+    StepResult,
     StepStatus,
     TestCase,
     TestStep,
@@ -261,11 +263,42 @@ class BugHunterEngine:
         screen = self.ctx.repo.get_screen(screen_id)
         if screen.app_id != self.ctx.repo.get_application(app_id).id:
             raise SafetyError("Screen belongs to another application.", code="foreign_screen")
+        submit = find_submit(screen.last_observation)
+        if not [f for f in screen.last_observation.fields if f.visible and f.enabled]:
+            return result(ExecutionState.ANALYZED, "No editable fields observed on this screen.", scenarios=[])
+        cases = self.negative_cases(app_id, screen, include_security=include_security, limit=limit)
+        if not cases:
+            return result(
+                ExecutionState.ANALYZED,
+                "No negative or boundary case could be derived: no constraint is known for these fields yet. "
+                "Run discover_business_rules (and verify_business_rules) first.",
+                scenarios=[],
+            )
+        plan = self.execution.create_plan(app_id, f"Negative and boundary tests for {screen.name}", cases)
+        summary = [{"test_case_id": c.id, "title": c.title, "kind": c.kind} for c in cases]
+        note = "" if submit else " No submit control was observed, so validations are checked on field level only."
+        if execute:
+            started = self.execution.start_run(plan.id, approval_id=approval_id)
+            started.update(plan_id=plan.id, scenarios=summary)
+            return started
+        return result(
+            ExecutionState.PLANNED,
+            f"{len(cases)} negative/boundary case(s) in plan {plan.id}; not executed." + note,
+            plan_id=plan.id,
+            requires_approval=plan.destructive,
+            scenarios=summary,
+        )
+
+    def negative_cases(
+        self, app_id: str, screen: Screen, *, include_security: bool = False, limit: int = 30
+    ) -> list[TestCase]:
+        """Negative and boundary cases for one screen's form, not saved and not planned (callers plan them).
+
+        Every other field holds a valid value, so each case changes exactly one variable, and each case ends with a
+        structured assertion that a direct engine evaluates itself."""
         obs = screen.last_observation
         submit = find_submit(obs)
         fields = [f for f in obs.fields if f.visible and f.enabled]
-        if not fields:
-            return result(ExecutionState.ANALYZED, "No editable fields observed on this screen.", scenarios=[])
         rules = self.ctx.repo.list_rules(app_id)
         specs = field_specs(rules, screen.id, fields)
         # every other field holds a valid value (rule-aware, cross-field consistent, generated password unless this
@@ -324,27 +357,7 @@ class BugHunterEngine:
                         tags=[p.category],
                     )
                 )
-        if not cases:
-            return result(
-                ExecutionState.ANALYZED,
-                "No negative or boundary case could be derived: no constraint is known for these fields yet. "
-                "Run discover_business_rules (and verify_business_rules) first.",
-                scenarios=[],
-            )
-        plan = self.execution.create_plan(app_id, f"Negative and boundary tests for {screen.name}", cases)
-        summary = [{"test_case_id": c.id, "title": c.title, "kind": c.kind} for c in cases]
-        note = "" if submit else " No submit control was observed, so validations are checked on field level only."
-        if execute:
-            started = self.execution.start_run(plan.id, approval_id=approval_id)
-            started.update(plan_id=plan.id, scenarios=summary)
-            return started
-        return result(
-            ExecutionState.PLANNED,
-            f"{len(cases)} negative/boundary case(s) in plan {plan.id}; not executed." + note,
-            plan_id=plan.id,
-            requires_approval=plan.destructive,
-            scenarios=summary,
-        )
+        return cases
 
     # ------------------------------------------------------------------
     # anomaly detection
@@ -595,8 +608,18 @@ class BugHunterEngine:
             if r.status in (StepStatus.FAILED, StepStatus.BLOCKED) and (step_id is None or r.step_id == step_id)
         ]
         if not failed:
+            rejected = [
+                o
+                for o in self.ctx.repo.list_business_outcomes(run_id)
+                if o.verdict.value == "rejected"
+                and (step_id is None or any(r.step_id == step_id and r.test_case_id == o.test_case_id for r in results))
+            ]
+            if rejected:
+                return self._business_defect(run, results, rejected[0])
             return result(
-                ExecutionState.ANALYZED, "No failed step reported in this run — nothing to report.", defect=None
+                ExecutionState.ANALYZED,
+                "No failed step and no rejected business outcome in this run — nothing to report.",
+                defect=None,
             )
         target = failed[0]
         tc = self.ctx.repo.get_test_case(target.test_case_id)
@@ -637,6 +660,7 @@ class BugHunterEngine:
             run_id=run_id,
             test_case_id=tc.id,
             step_id=target.step_id,
+            business=self._business_context(run_id, tc),
         )
         completeness = self._completeness(run_id, tc.id)
         return result(
@@ -646,6 +670,69 @@ class BugHunterEngine:
             + ("" if completeness.get("complete", True) else " Evidence is incomplete: see evidence_completeness."),
             defect=defect,
             evidence_completeness=completeness,
+        )
+
+    def _business_context(self, run_id: str, tc: TestCase, outcome: Any = None) -> dict[str, str | None]:
+        """Process, step, scenario and outcome ids of a business test case (all None for any other case)."""
+        ctx = tc.context
+        if outcome is None:
+            outcome = next((o for o in self.ctx.repo.list_business_outcomes(run_id) if o.test_case_id == tc.id), None)
+        step_ids = ctx.get("process_step_ids") or []
+        return {
+            "process_id": ctx.get("process_id"),
+            "process_step_id": ctx.get("attempt_process_step_id") or (step_ids[-1] if step_ids else None),
+            "scenario_id": ctx.get("scenario_id"),
+            "business_outcome_id": outcome.id if outcome is not None else None,
+        }
+
+    def _business_defect(self, run: Any, results: list[StepResult], outcome: Any) -> dict[str, Any]:
+        """Every step passed, but the business outcome did not hold: the defect is the business result itself.
+
+        Expected and actual come from the rejected checks. A rejection resting only on the host's report is
+        recorded too, but stays a suspicion with lower severity; nothing here confirms the defect."""
+        tc = self.ctx.repo.get_test_case(outcome.test_case_id)
+        failed = [c for c in outcome.checks if c.required and c.verdict.value == "rejected"]
+        independent = any(c.verification.value == "independently_verified" for c in failed)
+        anchor = (tc.context.get("attempt_step_ids") or [None])[-1] or (tc.steps[-1].id if tc.steps else None)
+        mine = [r for r in results if r.test_case_id == tc.id]
+        steps = [f"Open {tc.start_url}"] + [
+            mask_text(f"{s.action.value} {s.target or ''}" + (f" = '{s.value}'" if s.value else "")).strip()
+            for s in tc.steps
+        ]
+        sig = failure_signature(
+            tc.app_id, tc.title, "business", ",".join(sorted(c.description for c in failed)), "business_outcome"
+        )
+        refusal = " (the business expects this action to be refused)" if outcome.expects_refusal else ""
+        defect = self._save_defect(
+            tc.app_id,
+            title=f"{tc.title} — business outcome not met",
+            category="business",
+            severity="high" if independent else "medium",
+            expected="; ".join(f"{c.description}: {c.expected}" for c in failed) + refusal,
+            actual="; ".join(
+                f"{c.description}: observed {c.observed or 'nothing'} ({c.reason}; {c.verification.value})"
+                for c in failed
+            ),
+            steps=steps,
+            signature=sig,
+            evidence=self._evidence_package(run, tc, results, [e for r in mine for e in r.evidence]),
+            run_id=run.id,
+            test_case_id=tc.id,
+            step_id=anchor,
+            business=self._business_context(run.id, tc, outcome),
+        )
+        basis = (
+            "independently verified by the server"
+            if independent
+            else "reported by the host only, so it is a suspicion the server has not checked"
+        )
+        return result(
+            ExecutionState.RECORDED,
+            f"Defect {defect['id']} is {defect['status']}: every step passed but the business outcome was rejected "
+            f"({basis}).",
+            defect=defect,
+            business_outcome_id=outcome.id,
+            evidence_completeness=self._completeness(run.id, tc.id),
         )
 
     def _evidence_package(self, run, tc, results, step_evidence: list[Evidence]) -> list[Evidence]:
@@ -690,8 +777,10 @@ class BugHunterEngine:
         run_id: str | None,
         test_case_id: str | None = None,
         step_id: str | None = None,
+        business: dict[str, str | None] | None = None,
     ) -> dict[str, Any]:
         existing = self.ctx.repo.find_defects_by_signature(signature)
+        business = {k: v for k, v in (business or {}).items() if v}
         occurrence = (
             DefectOccurrence(
                 run_id=run_id,
@@ -713,6 +802,7 @@ class BugHunterEngine:
                     "status": status,
                     "evidence": merge_evidence(d.evidence, evidence),
                     "occurrences": merge_occurrence(d.occurrences, occurrence) if occurrence else d.occurrences,
+                    **business,  # the latest execution's business context
                 }
             )
         else:
@@ -729,6 +819,7 @@ class BugHunterEngine:
                 run_ids=[run_id] if run_id else [],
                 evidence=evidence,
                 occurrences=[occurrence] if occurrence else [],
+                **business,
             )
         self.ctx.repo.save_defect(d)  # also links every referenced artifact, which protects it from cleanup
         return self.write_defect_report(d).model_dump()
@@ -754,6 +845,13 @@ class BugHunterEngine:
             f"- **Category:** {d.category}",
             f"- **Environment:** {d.environment}",
             f"- **Runs:** {', '.join(d.run_ids) or 'none (analysis only)'}",
+        ]
+        if d.process_id:
+            lines += [
+                f"- **Business process:** {d.process_id} (step {d.process_step_id or 'unknown'})",
+                f"- **Scenario:** {d.scenario_id or 'none'}; business outcome {d.business_outcome_id or 'not decided'}",
+            ]
+        lines += [
             "",
             "## Steps to reproduce",
             "",

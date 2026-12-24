@@ -8,9 +8,17 @@ import sys
 import pytest
 
 MODULES = (
+    "business.models",
+    "business",
+    "business.process",
+    "business.scenarios",
+    "business.outcomes",
+    "business.report",
+    "adapters.database",
     "investigation.models",
     "investigation",
     "investigation.orchestrator",
+    "investigation.signals",
     "knowledge.models",
     "knowledge",
     "knowledge.repository",

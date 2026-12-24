@@ -84,15 +84,47 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 
 | Tool | Tier | Parameters | Description |
 |---|---|---|---|
-| `start_bug_investigation` | discovery | `defect_id`*, `run_id`, `test_case_id` | Start (or resume the open) investigation of a defect and analyse its stored evidence: verified inventory, chronological timeline and findings classified as observed_fact / inference / unknown, plus missing evidence and its impact. Read-only: nothing is executed. Defaults to the defect's latest occurrence. Evidence content is never treated as a root cause. |
+| `start_bug_investigation` | discovery | `defect_id`*, `run_id`, `test_case_id` | Start (or resume the open) investigation of a defect and analyse its stored evidence: verified inventory, chronological timeline and findings classified as observed_fact / inference / unknown, plus missing evidence and its impact. Read-only: nothing is executed. Defaults to the defect's latest occurrence. Evidence content is never treated as a root cause. For a defect raised from a rejected business outcome, `business_context` gives the process, scenario, actor and rejected checks. |
 | `get_investigation` | discovery | `investigation_id`*, `include_findings` | An investigation's state, resume point, event history and (optionally) its latest analysis: findings with their evidence references, missing evidence, occurrence comparison. |
 | `get_investigation_timeline` | discovery | `investigation_id`*, `offset`, `limit` | The chronological timeline of the latest analysis (steps, HAR requests, backend log lines, capture issues). Entries from sources with no trustworthy time are listed separately as `untimed`, never guessed into the order. |
 | `plan_bug_reproduction` | discovery | `investigation_id`*, `new_attempt` | Plan a safe reproduction of the defect (nothing runs): preconditions, environment and test-data requirements, ordered actions, expected result, failure indicators, evidence to collect, and a per-step assessment of whether it could change business state. Anything not demonstrably read-only requires a person's approval (`coded-qa approve <id>`); there is no tool that approves. |
 | `run_bug_reproduction` | execution | `investigation_id`*, `approval_id` | Execute the planned reproduction (execution mode, test environments only) as a separate run with a fresh browser context and its own evidence package. Steps that are not demonstrably read-only need `approval_id`. Outcome: reproduced | not_reproduced | inconclusive | blocked | setup_failed. Never retried automatically; calling again resumes or returns the recorded result. |
-| `analyse_root_cause` | discovery | `investigation_id`*, `host_hypotheses` | Rank evidence-backed root-cause hypotheses for an investigation. Read-only and deterministic (no model is called). Each hypothesis has supporting and contradicting evidence references, missing evidence, a confidence with its explanation, a next diagnostic action and a status (unverified | supported | rejected | confirmed). `confirmed` needs every explicit criterion (reproduced in an isolated run, two independent evidence kinds, correlation with the failing step, no contradiction) and is never given to a host-proposed hypothesis. `host_hypotheses` (max 10) is optional untrusted input: each item is {description, supporting_refs[], contradicting_refs[], next_action?}; every reference is validated, quoted identifiers must literally appear in the cited evidence, and status/confidence cannot be set by the host. |
+| `declare_failure_signals` | discovery | `app_id`*, `classification`*, `phrases`, `codes`, `note`, `remove_ids` | Declare what one application's messages or error codes mean, for applications whose wording the built-in signal rules do not know (other words, other languages, own error codes). Root-cause analysis then raises its permission_signal / test_data_signal / environment_signal rule when trusted evidence contains one; HTTP status codes from the HAR are read as numbers and need no declaration. A signal never classifies a failure by itself and never outranks a defect classification. Returns every signal declared for the application. |
+| `analyse_root_cause` | discovery | `investigation_id`*, `host_hypotheses` | Rank evidence-backed root-cause hypotheses for an investigation. Read-only and deterministic (no model is called). Each hypothesis has supporting and contradicting evidence references, missing evidence, a confidence with its explanation, a next diagnostic action and a status (unverified | supported | rejected | confirmed). `confirmed` needs every explicit criterion (reproduced in an isolated run, two independent evidence kinds, correlation with the failing step, no contradiction) and is never given to a host-proposed hypothesis. `host_hypotheses` (max 10) is optional untrusted input: each item is {description, supporting_refs[], contradicting_refs[], next_action?}; every reference is validated, quoted identifiers must literally appear in the cited evidence, and status/confidence cannot be set by the host. The result also classifies the failure (confirmed_defect | probable_defect | environmental | test_data | permission | unverified_hypothesis) from the strongest server hypothesis; host hypotheses never set it. |
 | `generate_regression_test` | discovery | `investigation_id`*, `host_test` | Propose a Python/Pytest regression test for a diagnosed investigation. Proposal-only: it is stored, never written into a repository, committed or overwritten. Code uses only names discovered in the configured POM/test directories (POM classes, locator keys, conftest fixtures); anything that cannot be grounded is listed under `limitations` and left as `# NOT GENERATED`; literal and secret values are never emitted. A ready proposal needs a person's approval (`coded-qa approve <approval_id>`), bound to its content hash. `host_test` ({code, title?}, max 20 KB) is optional untrusted input: it must parse, may not import os/sys/subprocess/network modules or call eval/exec/open, may not contain secret-like text, and any POM/fixture name that was not discovered keeps it from approval. |
 | `verify_regression_test` | execution | `investigation_id`*, `approval_id`*, `run_approval_id`, `new_attempt` | After the operator changed the system under test (outside QA-MCP), replay the recorded recipe through the existing engine (execution mode, test environments only) and compare the ORIGINAL, REPRODUCTION and VERIFICATION executions. Needs `approval_id`: the approved test proposal (hash must still match). If a step is not demonstrably read-only, the verification run's plan needs its own approval (`run_approval_id`). Verdict: still_reproducible | not_reproducible_after_change | inconclusive | blocked. A pass only counts as not_reproducible_after_change when the same recipe was shown to fail first and the server itself established the pass. The approved test code is not executed; the application is never modified. `new_attempt` starts another verification after a previous one finished. |
 | `export_investigation_report` | discovery | `investigation_id`* | Export the developer report for an investigation as Markdown and structured JSON, with these sections: defect, investigation, environment, original failure, evidence inventory, chronological timeline, reproduction outcome, root-cause hypotheses, supporting and contradicting evidence, regression-test proposal, verification outcome, remaining risks and unanswered questions. Built only from stored records; it shows each hypothesis, proposal and verdict at its recorded status and says what is still unknown. Both files are stored through the evidence store (hashed, linked to the defect); a changed investigation gets a new version and earlier exports are kept. The investigation itself is not changed. |
+
+## Business process intelligence
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `register_business_actor` | discovery | `app_id`*, `name`*, `role`*, `origin`*, `confidence`*, `description`, `permissions`, `forbidden`, `login_ref` | Register (or update, by name) a business actor with the actions they may and must not take. Stored as 'inferred': permissions are expectations until a scenario shows the application enforcing them. |
+| `list_business_actors` | discovery | `app_id`* | Business actors of an application, with permissions, forbidden actions and status. |
+| `propose_business_process` | discovery | `app_id`*, `process`*, `origin`*, `confidence`*, `rationale`*, `process_id` | Store an end-to-end business process: actors, ordered steps (linked to observed screens, components, navigation edges, workflows and rules by id), pre/postconditions, business states and transitions. Every reference must exist in the application. Stored 'inferred'; a new version is kept when the content changes. |
+| `derive_business_process` | discovery | `app_id`*, `workflow_id`*, `name`, `actor` | Turn a discovered workflow into a candidate business process: one step per observed transition, linked to its screen, controls, edge and rules. The navigation is observed; actors, states and the business outcome are not, and are listed as unknowns. Refine it with propose_business_process. |
+| `get_business_process` | discovery | `process_id`*, `version` | A process (latest or given version) with observed facts kept apart from unverified claims, open questions, dangling references, and Mermaid flow and state diagrams. |
+| `list_business_processes` | discovery | `app_id`*, `status` | Business processes of an application (latest versions). |
+
+## Business scenario intelligence
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `generate_business_scenarios` | discovery | `process_id`*, `kinds`, `max_per_kind`, `version` | Plan business test scenarios from a stored process: positive, negative, boundary, role-based, maker-checker, state transition, cross-module, duplicate submission, failure/recovery and authorization. Each actor segment is its own test case, and later segments depend on earlier ones. State-changing steps are flagged, so running the plan needs a person's approval. Returns a planned plan id and the scenarios (objective, actors, preconditions, test data needs by secret name, expected outcomes, verification points, evidence, risk, limitations) plus the kinds that could not be built and why. The planning and its reasons are stored for the business report, also when nothing could be built. Nothing is executed. |
+
+## Business outcome validation
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `verify_business_outcome` | discovery | `run_id`* | Decide (again) the business outcome of a finished run from its outcome checks: read-only queries of an allow-listed SQLite file or configured PostgreSQL database, the captured HAR and backend log, UI assertions and host checks. Each case is accepted (every required check independently verified), rejected, unverified (no check, source not configured, evidence missing, only host-reported) or blocked (the step under test was never reached). The execution outcome is reported separately and is never taken as acceptance. Updates the process, step and transition status from independently verified evidence only. |
+| `record_business_check_result` | discovery | `run_id`*, `test_case_id`*, `check_id`*, `verdict`*, `observed`, `note` | Report the result of a 'host' outcome check (one the server cannot observe itself). Stored as host_reported: a rejection rejects the case; an acceptance leaves it unverified, never accepted. |
+| `get_business_acceptance` | discovery | `run_id`* | The execution outcome and the business acceptance of a run, side by side, with every check's expected and observed value, verification level, reason and evidence. |
+
+## Business QA reports
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `export_business_report` | discovery | `app_id`*, `html`, `run_limit` | Application-wide business QA report, written to the server's data directory as Markdown and JSON (and optionally static HTML): each process with its status and verified claims, scenario coverage by kind (planned, evaluated, the latest stored verdicts, kinds never evaluated, and kinds not planned with the planner's stored reason or "never requested"), and the business defects with their investigation classification, and what changed since the previous export (counts, latest verdicts, process statuses). Each export also keeps a small snapshot under reports/history (the newest 100 per application). Reads stored records only; nothing is executed or re-evaluated. |
 
 ## Administration
 
@@ -101,7 +133,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `get_server_status` | discovery | — | Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts. |
 | `list_pending_approvals` | discovery | — | Approvals waiting for a person. Approve locally with `coded-qa approve <id>` (not possible via MCP). |
 | `get_audit_log` | discovery | `limit`, `tool_name` | Recent tool executions (arguments masked). |
-| `query_application_data` | discovery | `db_path`*, `sql`*, `params`, `max_rows` | Read-only SELECT against a configured application SQLite database (CODED_QA_APP_DB_PATHS). Masked. |
+| `query_application_data` | discovery | `sql`*, `db_path`, `database`, `params`, `max_rows` | Read-only SELECT against a configured application database: a SQLite file (CODED_QA_APP_DB_PATHS) or a PostgreSQL database by name (CODED_QA_APP_DATABASES; read-only transaction, always rolled back). Name exactly one. Masked. |
 
 `*` = required.
 
@@ -112,7 +144,11 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 - `qa://applications/{app_id}/inventory` — Application inventory.
 - `qa://applications/{app_id}/map` — Navigation map.
 - `qa://applications/{app_id}/rules` — Business rules.
+- `qa://applications/{app_id}/processes` — Business processes.
 - `qa://runs/{run_id}/report` — Execution report.
+- `qa://processes/{process_id}` — A business process: steps, actors, Mermaid flow and state diagrams, facts vs claims.
+- `qa://runs/{run_id}/acceptance` — A run's execution outcome and business acceptance, with every outcome check.
+- `qa://applications/{app_id}/business-report` — Business QA report: process status, scenario coverage, latest verdicts, classified defects.
 
 ## Prompts
 
@@ -120,3 +156,6 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 - `natural_language_test` — Turn a plain-English test into an executed, reported test.
 - `regression_triage` — Pick and run the right regression tests for a change.
 - `bug_hunt` — Hunt for bugs on a learned application.
+- `business_process_discovery` — Model an application's business processes from what was discovered.
+- `business_scenario_testing` — Plan, run and judge business scenarios for a process.
+- `business_failure_investigation` — Investigate a rejected business outcome down to a classified failure.

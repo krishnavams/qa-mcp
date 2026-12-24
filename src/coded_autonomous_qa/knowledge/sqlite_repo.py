@@ -18,7 +18,9 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
+from coded_autonomous_qa.business.models import BusinessActor, BusinessOutcome, BusinessProcess, ScenarioPlanning
 from coded_autonomous_qa.investigation.models import (
+    FailureSignal,
     Investigation,
     InvestigationEvent,
     InvestigationRecord,
@@ -51,7 +53,10 @@ from coded_autonomous_qa.safety.masking import mask_value
 
 M = TypeVar("M", bound=BaseModel)
 
-SCHEMA_VERSION = 3  # 2: artifact columns, defect_artifacts, capture_issues; 3: investigations (+events, records)
+# 2: artifact columns, defect_artifacts, capture_issues; 3: investigations (+events, records);
+# 4: business_actors, business_processes (every version kept), business_outcomes (one per run and test case);
+#    scenario_plannings and failure_signals were added later with CREATE TABLE IF NOT EXISTS (no version change)
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -116,6 +121,21 @@ CREATE TABLE IF NOT EXISTS investigation_records (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_investigation_record_input
   ON investigation_records(investigation_id, kind, input_hash) WHERE input_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_investigations_defect ON investigations(defect_id, state);
+CREATE TABLE IF NOT EXISTS business_actors (
+  id TEXT PRIMARY KEY, app_id TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(app_id, name));
+CREATE TABLE IF NOT EXISTS business_processes (
+  id TEXT NOT NULL, version INTEGER NOT NULL, app_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL,
+  content_hash TEXT NOT NULL, created_at TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(id, version));
+CREATE INDEX IF NOT EXISTS ix_business_processes_app ON business_processes(app_id, name);
+CREATE TABLE IF NOT EXISTS business_outcomes (
+  id TEXT PRIMARY KEY, run_id TEXT NOT NULL, test_case_id TEXT NOT NULL, verdict TEXT NOT NULL, data TEXT NOT NULL,
+  UNIQUE(run_id, test_case_id));
+CREATE TABLE IF NOT EXISTS scenario_plannings (
+  id TEXT PRIMARY KEY, process_id TEXT NOT NULL, created_at TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ix_scenario_plannings_process ON scenario_plannings(process_id, created_at);
+CREATE TABLE IF NOT EXISTS failure_signals (
+  id TEXT PRIMARY KEY, app_id TEXT NOT NULL, classification TEXT NOT NULL, match TEXT NOT NULL, value TEXT NOT NULL,
+  data TEXT NOT NULL, UNIQUE(app_id, classification, match, value));
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, tool TEXT NOT NULL, tier TEXT NOT NULL,
   arguments TEXT NOT NULL, outcome TEXT NOT NULL, execution_state TEXT, duration_ms INTEGER NOT NULL,
@@ -841,6 +861,168 @@ class SQLiteKnowledgeRepository:
             (investigation_id,),
         )
 
+    # --- business processes ------------------------------------------------------------
+    def save_actor(self, actor: BusinessActor) -> BusinessActor:
+        """Insert, or replace the actor with the same name in the same application (its id is kept)."""
+        BusinessActor.model_validate(actor.model_dump())
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT id FROM business_actors WHERE app_id=? AND name=?", (actor.app_id, actor.name)
+            ).fetchone()
+            if row is not None:
+                actor = actor.model_copy(update={"id": row["id"]})
+            c.execute(
+                "INSERT OR REPLACE INTO business_actors(id, app_id, name, data) VALUES(?,?,?,?)",
+                (actor.id, actor.app_id, actor.name, _dump(actor)),
+            )
+            self._index_evidence(c, "actor", actor.id, actor.evidence)
+        return actor
+
+    def get_actor(self, actor_id: str) -> BusinessActor:
+        return self._one(BusinessActor, "SELECT data FROM business_actors WHERE id=?", (actor_id,))
+
+    def list_actors(self, app_id: str) -> list[BusinessActor]:
+        return self._many(BusinessActor, "SELECT data FROM business_actors WHERE app_id=? ORDER BY name", (app_id,))
+
+    def save_process(self, process: BusinessProcess) -> BusinessProcess:
+        """Store one version. A version that already exists is never overwritten (history is append-only)."""
+        BusinessProcess.model_validate(process.model_dump())
+        with self._tx() as c:
+            if c.execute(
+                "SELECT 1 FROM business_processes WHERE id=? AND version=?", (process.id, process.version)
+            ).fetchone():
+                raise ValueError(f"Process {process.id} version {process.version} already exists.")
+            c.execute(
+                "INSERT INTO business_processes(id, version, app_id, name, status, content_hash, created_at, data) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    process.id,
+                    process.version,
+                    process.app_id,
+                    process.name,
+                    process.status.value,
+                    process.content_hash,
+                    process.created_at,
+                    _dump(process),
+                ),
+            )
+            self._index_evidence(c, "process", f"{process.id}@{process.version}", process.evidence)
+        return process
+
+    def get_process(self, process_id: str, version: int | None = None) -> BusinessProcess:
+        if version is None:
+            return self._one(
+                BusinessProcess,
+                "SELECT data FROM business_processes WHERE id=? ORDER BY version DESC LIMIT 1",
+                (process_id,),
+            )
+        return self._one(
+            BusinessProcess, "SELECT data FROM business_processes WHERE id=? AND version=?", (process_id, version)
+        )
+
+    def find_process_by_name(self, app_id: str, name: str) -> BusinessProcess | None:
+        rows = self._rows(
+            "SELECT data FROM business_processes WHERE app_id=? AND name=? ORDER BY version DESC LIMIT 1",
+            (app_id, name),
+        )
+        return BusinessProcess.model_validate_json(rows[0]["data"]) if rows else None
+
+    def list_processes(self, app_id: str, status: str | None = None) -> list[BusinessProcess]:
+        latest = (
+            "SELECT p.data FROM business_processes p JOIN (SELECT id, MAX(version) AS v FROM business_processes "
+            "WHERE app_id=? GROUP BY id) l ON p.id = l.id AND p.version = l.v"
+        )
+        if status:
+            return self._many(BusinessProcess, latest + " WHERE p.status=? ORDER BY p.name", (app_id, status))
+        return self._many(BusinessProcess, latest + " ORDER BY p.name", (app_id,))
+
+    def list_process_versions(self, process_id: str) -> list[BusinessProcess]:
+        return self._many(
+            BusinessProcess, "SELECT data FROM business_processes WHERE id=? ORDER BY version", (process_id,)
+        )
+
+    def update_process_status(self, process: BusinessProcess) -> BusinessProcess:
+        """Record an execution verdict on an existing version (statuses and evidence). The definition and its
+        content hash stay as stored; a changed definition is a new version (``save_process``)."""
+        BusinessProcess.model_validate(process.model_dump())
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT content_hash FROM business_processes WHERE id=? AND version=?", (process.id, process.version)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"process {process.id} v{process.version}")
+            stored = process.model_copy(update={"content_hash": row["content_hash"]})
+            c.execute(
+                "UPDATE business_processes SET status=?, data=? WHERE id=? AND version=?",
+                (stored.status.value, _dump(stored), process.id, process.version),
+            )
+            self._index_evidence(c, "process", f"{process.id}@{process.version}", stored.evidence)
+        return stored
+
+    # --- business outcomes --------------------------------------------------------
+    def save_business_outcome(self, outcome: BusinessOutcome) -> BusinessOutcome:
+        """One outcome per run and test case: a re-evaluation replaces the earlier one (keeping its id)."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT id FROM business_outcomes WHERE run_id=? AND test_case_id=?",
+                (outcome.run_id, outcome.test_case_id),
+            ).fetchone()
+            if row is not None:
+                outcome = outcome.model_copy(update={"id": row["id"]})
+            c.execute(
+                "INSERT OR REPLACE INTO business_outcomes(id, run_id, test_case_id, verdict, data) VALUES(?,?,?,?,?)",
+                (outcome.id, outcome.run_id, outcome.test_case_id, outcome.verdict.value, _dump(outcome)),
+            )
+        return outcome
+
+    def get_business_outcome(self, outcome_id: str) -> BusinessOutcome:
+        return self._one(BusinessOutcome, "SELECT data FROM business_outcomes WHERE id=?", (outcome_id,))
+
+    def list_business_outcomes(self, run_id: str) -> list[BusinessOutcome]:
+        return self._many(
+            BusinessOutcome, "SELECT data FROM business_outcomes WHERE run_id=? ORDER BY rowid", (run_id,)
+        )
+
+    # --- scenario plannings -------------------------------------------------------
+    def save_scenario_planning(self, planning: ScenarioPlanning) -> ScenarioPlanning:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO scenario_plannings(id, process_id, created_at, data) VALUES(?,?,?,?)",
+                (planning.id, planning.process_id, planning.created_at, _dump(planning)),
+            )
+        return planning
+
+    def list_scenario_plannings(self, process_id: str) -> list[ScenarioPlanning]:
+        """Every planning of the process, oldest first."""
+        return self._many(
+            ScenarioPlanning,
+            "SELECT data FROM scenario_plannings WHERE process_id=? ORDER BY created_at, rowid",
+            (process_id,),
+        )
+
+    # --- declared failure signals --------------------------------------------------
+    def save_failure_signal(self, signal: FailureSignal) -> FailureSignal:
+        """Declaring the same signal again returns the stored one unchanged."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT data FROM failure_signals WHERE app_id=? AND classification=? AND match=? AND value=?",
+                (signal.app_id, signal.classification, signal.match, signal.value),
+            ).fetchone()
+            if row is not None:
+                return FailureSignal.model_validate_json(row["data"])
+            c.execute(
+                "INSERT INTO failure_signals(id, app_id, classification, match, value, data) VALUES(?,?,?,?,?,?)",
+                (signal.id, signal.app_id, signal.classification, signal.match, signal.value, _dump(signal)),
+            )
+        return signal
+
+    def list_failure_signals(self, app_id: str) -> list[FailureSignal]:
+        return self._many(FailureSignal, "SELECT data FROM failure_signals WHERE app_id=? ORDER BY rowid", (app_id,))
+
+    def delete_failure_signal(self, app_id: str, signal_id: str) -> bool:
+        with self._tx() as c:
+            return c.execute("DELETE FROM failure_signals WHERE app_id=? AND id=?", (app_id, signal_id)).rowcount > 0
+
     # --- evidence / audit ---------------------------------------------------------
     def list_evidence(self, owner_type: str, owner_id: str) -> list[dict[str, Any]]:
         return [
@@ -908,6 +1090,11 @@ class SQLiteKnowledgeRepository:
             "investigations",
             "investigation_events",
             "investigation_records",
+            "business_actors",
+            "business_processes",
+            "business_outcomes",
+            "scenario_plannings",
+            "failure_signals",
             "audit_log",
         ]
         return {t: self._rows(f"SELECT COUNT(*) AS n FROM {t}")[0]["n"] for t in tables}

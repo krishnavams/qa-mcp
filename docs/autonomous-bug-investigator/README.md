@@ -86,6 +86,11 @@ version and keeps the old ones.
 5. Fix the application yourself; `verify_regression_test(investigation_id, approval_id)`.
 6. `export_investigation_report`.
 
+`analyse_root_cause` also returns a failure `classification` (`confirmed_defect`, `probable_defect`, `environmental`,
+`test_data`, `permission`, `unverified_hypothesis`) derived from the server's own rules, with its basis and any
+competing classifications. Defects raised from a rejected business outcome carry their process and scenario context;
+see [business-intelligence/README.md](../business-intelligence/README.md#investigating-business-failures).
+
 ## Limits worth knowing
 
 - Host-mediated engines (`coded-browser`, `pymidsense`) can reproduce but only report; a passing verification

@@ -11,7 +11,7 @@
 
 ```
 src/coded_autonomous_qa/
-├── server.py           MCP surface: 42 tools, 6 resources, 4 prompts; audit + error wrapper
+├── server.py           MCP surface: 71 tools, resources and prompts; audit + error wrapper
 ├── cli.py              coded-qa serve | approve | reject | approvals | doctor | coded-config | audit
 ├── config.py           CODED_QA_* settings; data dir under ~/Library/Application Support
 ├── logging_setup.py    JSON-lines logs to stderr (stdout is the MCP transport), masked
@@ -22,8 +22,11 @@ src/coded_autonomous_qa/
 ├── adapters/           host_tools.py (profiles → action requests), git_adapter.py,
 │                       code_index.py (POM scan, import graph), framework.py (skills, JUnit, read-only DB)
 ├── profiles/           coded.json (verified), pymidsense.json (template)
-└── engines/            explorer (16), business_rules (17), bug_hunter (18), nl_testing (19),
-                        regression (20), execution (shared run core), values (test data)
+├── engines/            explorer (16), business_rules (17), bug_hunter (18), nl_testing (19),
+│                       regression (20), execution (shared run core), values (test data)
+├── investigation/      autonomous bug investigator (see below)
+└── business/           business actors, processes, states, transitions, scenarios, outcome validation
+│                       (models.py, process.py, scenarios.py, outcomes.py, report.py)
 ```
 
 Engines depend only on `EngineContext` (settings + `KnowledgeRepository` Protocol + host profile). The MCP layer is thin: it validates input with pydantic, calls one engine method, audits and masks.
@@ -139,7 +142,7 @@ Every `StepResult` has `verification` (`independently_verified`, `engine_confirm
 
 ## Knowledge base
 
-SQLite (`knowledge.db`, WAL, mode 0600) behind the `KnowledgeRepository` Protocol. Tables: `applications`, `screens`, `screen_states`, `components`, `navigation_edges`, `workflows`, `exploration_runs`, `pom_references`, `business_rules`, `test_cases`, `test_plans`, `test_runs`, `step_results`, `defects`, `approvals`, `change_sets`, `code_dependencies`, `test_history`, `failure_associations`, `evidence_index` (also holds artifact rows), `defect_artifacts`, `capture_issues`, `audit_log`. Schema version 2 added the evidence tables and columns via an idempotent in-place migration. Each row keeps the full pydantic record as JSON plus indexed key columns. To change storage, implement the Protocol.
+SQLite (`knowledge.db`, WAL, mode 0600) behind the `KnowledgeRepository` Protocol. Tables: `applications`, `screens`, `screen_states`, `components`, `navigation_edges`, `workflows`, `exploration_runs`, `pom_references`, `business_rules`, `test_cases`, `test_plans`, `test_runs`, `step_results`, `defects`, `approvals`, `change_sets`, `code_dependencies`, `test_history`, `failure_associations`, `evidence_index` (also holds artifact rows), `defect_artifacts`, `capture_issues`, `investigations`, `investigation_events`, `investigation_records`, `business_actors`, `business_processes`, `business_outcomes`, `audit_log`. Schema version 2 added the evidence tables and columns, version 3 the investigation tables and version 4 the business process tables (and, created on open, `business_outcomes`), each via an idempotent in-place migration. Each row keeps the full pydantic record as JSON plus indexed key columns. To change storage, implement the Protocol.
 
 Data location (outside the repository):
 
@@ -159,7 +162,11 @@ Data location (outside the repository):
 
 ## Bug investigation
 
-`investigation/` coordinates stages over existing components; it adds no evidence store and no execution engine. `InvestigationEngine` is the only writer of investigation state (compare-and-set `version`, every transition stored with its event, immutable append-only stage records with an input hash for idempotency). `EvidenceAnalyzer` (timeline and classified findings), `ReproductionPlanner` and `evaluate_outcome` (reproduction through `ExecutionEngine`), `RootCauseAnalyzer` (ranked hypotheses; host input untrusted), `RegressionTestGenerator` with `ConventionScanner` (proposal-only), `compare` (three-way verification) and `ReportBuilder` are deterministic and never call a model. Details: [autonomous-bug-investigator/README.md](autonomous-bug-investigator/README.md).
+`investigation/` coordinates stages over existing components; it adds no evidence store and no execution engine. `InvestigationEngine` is the only writer of investigation state (compare-and-set `version`, every transition stored with its event, immutable append-only stage records with an input hash for idempotency). `EvidenceAnalyzer` (timeline and classified findings), `ReproductionPlanner` and `evaluate_outcome` (reproduction through `ExecutionEngine`), `RootCauseAnalyzer` (ranked hypotheses; host input untrusted), `RegressionTestGenerator` with `ConventionScanner` (proposal-only), `compare` (three-way verification) and `ReportBuilder` are deterministic and never call a model. A rejected business outcome (Phase 3) is investigated like a failed step: the analysis cites the `BusinessOutcome` record, `RootCauseAnalyzer` adds business, permission, test-data and environment rules (signals from HAR status codes, built-in wording and the phrases and codes declared per application in `investigation/signals.py`) and derives a failure classification, and a replay is judged on its own business outcome ([business-intelligence/README.md](business-intelligence/README.md#investigating-business-failures)). Details: [autonomous-bug-investigator/README.md](autonomous-bug-investigator/README.md).
+
+## Business processes
+
+`business/` records actors, end-to-end processes, business states and transitions on top of discovered knowledge. Steps reference screens, components, navigation edges, workflows and rules by id (each reference is checked); nothing is copied. Statuses follow the business-rule lifecycle, but a process is never `observed`, and nothing becomes `verified` without independently verified execution evidence. `generate_business_scenarios` plans scenarios of ten kinds from a process as ordinary test cases, one case per actor segment, linked by `context.depends_on_case_ids`; the execution engine blocks a case whose dependency did not pass, and any step flagged `destructive` needs approval. After a run, `business/outcomes.py` (an `ExecutionEngine.finish_hooks` entry, so it can never change the step outcome) decides each case's business verdict (`accepted` / `rejected` / `unverified` / `blocked`) from outcome checks against a read-only SQLite database, the captured HAR and backend log, UI assertions and host reports, and moves process, step and transition status only on independently verified evidence. `business/report.py` renders stored records only (process view, run acceptance, application report with scenario coverage and classified defects; Markdown, JSON and script-free static HTML) for the `qa://processes/…`, `qa://runs/…/acceptance` and `qa://applications/…/business-report` resources and `export_business_report`. Details: [business-intelligence/README.md](business-intelligence/README.md).
 
 ## Regression learning
 

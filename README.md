@@ -31,6 +31,19 @@ From a recorded defect to a developer-ready report, with the evidence deciding w
 - **Honest verification.** After you fix the app, the recipe is replayed and compared with the original and reproduction runs; a pass only counts when it was first shown to fail and the server established it.
 - **Markdown and JSON reports** with 12 sections, stored and versioned through the evidence store.
 
+## Highlights: business process intelligence
+
+Screens and rules say *what* the application does; business processes say *why* and *by whom*. Guide: [docs/business-intelligence/README.md](docs/business-intelligence/README.md).
+
+- **Actors and processes.** Actors with permitted and forbidden business actions; processes with ordered steps, pre/postconditions, business states and transitions, spanning screens and modules.
+- **Grounded in discovered knowledge.** Steps link observed screens, controls, navigation edges, workflows and rules by id, and every reference is checked.
+- **Claims stay claims.** A navigation path or a stated requirement is stored `inferred`; facts and claims are reported separately, and nothing is `verified` until an executed scenario's business outcome is checked by the server.
+- **Versioned.** Every changed definition is kept as a new version.
+- **Business scenarios.** `generate_business_scenarios` plans positive, negative, boundary, role-based, maker-checker, state-transition, cross-module, duplicate-submission, failure/recovery and authorization scenarios from a process: one test case per actor, later cases blocked when an earlier one fails, and any state-changing step gated by a person's approval.
+- **Business outcome validation.** Passing steps are not an acceptance. After a run, each business case gets its own verdict — `accepted`, `rejected`, `unverified` or `blocked` — from outcome checks the server evaluates itself: a read-only query of the application's SQLite or PostgreSQL database (amounts compared as decimals with a tolerance), requests in the captured HAR, backend log lines, structured UI assertions. A check the server cannot make (source not configured, evidence missing, reported only by the host) leaves the case `unverified`, never `accepted`. Reports show the execution outcome and the business acceptance side by side.
+- **Business failures are investigated and classified.** A rejected business outcome becomes a defect even when every step passed, with the process, scenario, actor and rejected checks attached. Root-cause analysis classifies the failure — `confirmed_defect`, `probable_defect`, `environmental`, `test_data`, `permission` or `unverified_hypothesis` — from server-derived rules only; a confirmed defect needs two independent evidence sources and an isolated reproduction judged on its own business outcome, and the host can never raise the classification.
+- **Business QA reports.** Resources for a process (Mermaid flow and state diagrams, facts vs claims), a run's business acceptance and an application-wide report (process status, scenario coverage by kind with the latest stored verdicts and the gaps, business defects with their classification); `export_business_report` writes it as Markdown, JSON and an optional script-free HTML page. Three prompts chain discovery, scenario testing and failure investigation.
+
 ## How it works (one paragraph)
 
 MCP servers cannot call another server's tools or the host's built-in tools. So this server **plans, validates and remembers**, and the host **acts**: tools that need the application return `action_requests` naming the host tool to call (Coded's `browser` + `view_image`, PyMidsense vision tools, the Automation Script Generator `skill`, `bash` for the test runner). The host performs them and reports back through `record_screen_observation`, `record_step_result`, `ingest_test_results`, … Every result carries an `execution_state` (`planned`, `awaiting_host_execution`, `in_progress`, `executed`, `verified`, `blocked`, …); nothing is reported as explored, executed or verified until the host has reported it.
@@ -79,6 +92,7 @@ Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-inte
 | [docs/tools.md](docs/tools.md) | Every MCP tool, resource and prompt (generated from the server) |
 | [docs/workflows.md](docs/workflows.md) | Example QA workflows, step by step |
 | [docs/evidence.md](docs/evidence.md) | Defect evidence and video capture: engines, storage, retention, redaction, backend logs, tools |
+| [docs/business-intelligence/README.md](docs/business-intelligence/README.md) | Business process, scenario and outcome intelligence: actors, processes, states, transitions, scenarios, business acceptance, investigation and failure classification (design in `design.md`) |
 | [docs/autonomous-bug-investigator/README.md](docs/autonomous-bug-investigator/README.md) | Autonomous Bug Investigator: lifecycle, tools, safety gates, report (design in `design.md`) |
 | [docs/security.md](docs/security.md) | Threat model and every safety control |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Common problems and fixes |
@@ -100,8 +114,9 @@ Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-inte
 ## Development
 
 ```bash
-uv sync --all-extras         # Python 3.11+, dev tools + Playwright + Selenium
+uv sync --all-extras         # Python 3.11+, dev tools + Playwright + Selenium + PostgreSQL driver
 uv run playwright install chromium
+# no `playwright install` possible (pre-installed browsers)? scripts/link_playwright_ffmpeg.sh, see troubleshooting
 uv run pytest                # unit, MCP integration and real-browser tests (browser tests skip if no browser)
 uv run ruff check . && uv run ruff format --check .
 CODED_REPO=~/coded uv run --with playwright --with rich --with prompt_toolkit --with openai \

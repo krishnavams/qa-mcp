@@ -63,12 +63,22 @@ class ExecutionEngine:
         #: Called for every finished test case with (case, its step results, run id); each returns knowledge updates
         #: reported with the run (e.g. the submission engine learning rules from a rejected valid submission).
         self.case_hooks: list[Callable[[TestCase, list[StepResult], str], list[dict[str, Any]]]] = []
+        #: Called once a run is finished and saved, with (run, all step results). Each returns extra result keys
+        #: (e.g. ``business_acceptance``); ``message_note`` is appended to the message. A failing hook is reported in
+        #: ``finish_hook_errors`` and never changes the run's outcome.
+        self.finish_hooks: list[Callable[[TestRun, list[StepResult]], dict[str, Any]]] = []
+        #: Called as soon as one case of a run has a final result for every step, with (run, case, its results,
+        #: server_timed). ``server_timed`` is True only when the server ran the case itself and no later case had
+        #: started; host reports can't establish when an action happened. A hook may update ``run.summary`` in
+        #: place (the engine saves the run); a failing hook is logged and never changes the run.
+        self.case_done_hooks: list[Callable[[TestRun, TestCase, list[StepResult], bool], None]] = []
 
     # ------------------------------------------------------------------
     # plans
     # ------------------------------------------------------------------
     def create_plan(self, app_id: str, instruction: str, cases: list[TestCase]) -> TestPlan:
         terms: set[str] = set()
+        flagged = False
         for tc in cases:
             for step in tc.steps:
                 hits = destructive_terms(
@@ -77,13 +87,14 @@ class ExecutionEngine:
                 if hits:
                     step.destructive = True
                     terms.update(hits)
+                flagged = flagged or step.destructive
             self.ctx.repo.save_test_case(tc)
         content = [tc.model_dump(exclude={"id"}) for tc in cases]
         plan = TestPlan(
             app_id=app_id,
             instruction=mask_text(instruction)[:4000],
             test_case_ids=[c.id for c in cases],
-            destructive=bool(terms),
+            destructive=bool(terms) or flagged,
             destructive_terms=sorted(terms),
             content_hash=stable_hash(content),
         )
@@ -143,6 +154,40 @@ class ExecutionEngine:
             raise SafetyError(f"Approval {approval_id} expired.", code="approval_expired")
         return a
 
+    def _destructive_steps(self, cases: list[TestCase]) -> tuple[list[str], list[str]]:
+        """Destructive keywords in flagged steps, and flagged steps that match no keyword.
+
+        A step flagged ``destructive`` (for example a business step that changes data, such as an "Approve" click)
+        needs approval whether or not its text contains a keyword."""
+        terms: set[str] = set()
+        flagged: list[str] = []
+        for tc in cases:
+            for st in tc.steps:
+                if not st.destructive:
+                    continue
+                hits = destructive_terms(" ".join(filter(None, [st.target, st.value, st.expected])), self.ctx.settings)
+                terms.update(hits)
+                if not hits:
+                    flagged.append(f"{tc.title}: {st.action.value} {st.target or ''}".strip()[:200])
+        return sorted(terms), flagged
+
+    @staticmethod
+    def _dependencies(tc: TestCase) -> list[str]:
+        return list(tc.context.get("depends_on_case_ids") or [])
+
+    def _check_dependencies(self, cases: list[TestCase]) -> None:
+        """A case may depend only on cases selected in the same run that come before it."""
+        seen: set[str] = set()
+        for tc in cases:
+            for dep in self._dependencies(tc):
+                if dep not in seen:
+                    raise SafetyError(
+                        f"Test case '{tc.title}' depends on {dep}, which is not selected before it in this run. "
+                        "Select its dependencies too (they run first, in plan order).",
+                        code="dependency_not_selected",
+                    )
+            seen.add(tc.id)
+
     # ------------------------------------------------------------------
     # runs
     # ------------------------------------------------------------------
@@ -161,27 +206,24 @@ class ExecutionEngine:
         cases = [tc for tc in self.plan_cases(plan) if not test_case_ids or tc.id in test_case_ids]
         if not cases:
             raise SafetyError("No test cases selected.", code="empty_selection")
-        destructive = sorted(
-            {
-                t
-                for tc in cases
-                for s in tc.steps
-                if s.destructive
-                for t in destructive_terms(" ".join(filter(None, [s.target, s.value, s.expected])), self.ctx.settings)
-            }
-        )
+        self._check_dependencies(cases)
+        destructive, flagged = self._destructive_steps(cases)
         approval = self._check_approval(approval_id, plan.id, plan.content_hash)
-        if destructive and approval is None:
+        if (destructive or flagged) and approval is None:
+            what = ", ".join(destructive)
+            if flagged:
+                what = ", ".join(filter(None, [what, f"{len(flagged)} step(s) flagged as state-changing"]))
             pending = self.request_approval(
-                "plan", plan.id, plan.content_hash, f"Plan contains destructive steps: {', '.join(destructive)}"
+                "plan", plan.id, plan.content_hash, f"Plan contains destructive steps: {what}"
             )
             return result(
                 ExecutionState.REQUIRES_APPROVAL,
-                f"Plan contains destructive steps ({', '.join(destructive)}). Nothing was executed. A person must "
+                f"Plan contains destructive steps ({what}). Nothing was executed. A person must "
                 f"approve it locally: `coded-qa approve {pending.id}`, then call execute_test_plan again with "
                 f"approval_id='{pending.id}'.",
                 approval_id=pending.id,
                 destructive_terms=destructive,
+                flagged_steps=flagged,
             )
         # Every navigation target goes through the single resolver before anything runs (finding B).
         start_urls: dict[str, str] = {}
@@ -203,6 +245,9 @@ class ExecutionEngine:
         actions, secret_note = [], None
         for tc in cases:
             hint = {"run_id": run.id, "test_case_id": tc.id, "report_each_step": True}
+            if deps := self._dependencies(tc):
+                hint["depends_on_case_ids"] = deps
+                hint["note"] = "Run this case only after the cases it depends on passed; otherwise report it blocked."
             reqs = self.ctx.planner.execute_steps(
                 start_urls[tc.id],
                 tc.steps,
@@ -290,7 +335,18 @@ class ExecutionEngine:
             run.summary["session"] = session
             self.ctx.repo.save_run(run)
             pending = {r.step_id: r for r in self.ctx.repo.list_step_results(run.id)}
+            passed_cases: set[str] = set()
             for tc in cases:
+                unmet = [d for d in self._dependencies(tc) if d not in passed_cases]
+                if unmet:
+                    for i, step in enumerate(tc.steps):
+                        out = StepOutcome(
+                            StepStatus.BLOCKED,
+                            VerificationLevel.UNVERIFIED,
+                            error=f"Not run: dependency {', '.join(unmet)} did not pass",
+                        )
+                        self._save_direct(pending[step.id], out, engine, session, index=i)
+                    continue
                 base = start_urls[tc.id]
                 case = self.ctx.evidence_recorder.case(
                     run_id=run.id, test_case=tc, adapter=adapter, engine=engine, base_url=base
@@ -323,6 +379,9 @@ class ExecutionEngine:
                                 failed_at = f"step {i + 1} ({step.action.value}) did not pass"
                         self._save_direct(pending[step.id], out, engine, session, case=case, index=i)
                     completed = True
+                    if failed_at is None:
+                        passed_cases.add(tc.id)
+                    self._case_done(run, tc, server_timed=True)
                 finally:
                     # Never raises; an exception above (not a failed step) also keeps all evidence.
                     run.summary.setdefault("evidence", {})[tc.id] = case.finish(
@@ -420,6 +479,7 @@ class ExecutionEngine:
             raise SafetyError(
                 "This run was executed by a direct engine; host reports are not accepted.", code="run_not_host_mediated"
             )
+        self._check_host_dependency(run_id, pending, pending[step_id], status)
         step = self._step(pending[step_id].test_case_id, step_id)
         assertion_check = self._check_host_assertion(step, status, actual)
         provenance = {
@@ -457,8 +517,13 @@ class ExecutionEngine:
                 "provenance": provenance,
             }
         )
+        case_was_pending = self._case_state(list(pending.values()), rec.test_case_id) == "pending"
         self.ctx.repo.save_step_result(rec)
+        self._block_unmet_dependents(run_id)
         results = self.ctx.repo.list_step_results(run_id)
+        if case_was_pending and self._case_state(results, rec.test_case_id) != "pending":
+            self._case_done(run, self.ctx.repo.get_test_case(rec.test_case_id), server_timed=False)
+            self.ctx.repo.save_run(run)
         remaining = sum(r.status is StepStatus.PENDING for r in results)
         if remaining:
             run = run.model_copy(update={"state": ExecutionState.IN_PROGRESS})
@@ -470,6 +535,67 @@ class ExecutionEngine:
                 remaining=remaining,
             )
         return self._finish_run(run, results)
+
+    def _case_done(self, run: TestRun, tc: TestCase, *, server_timed: bool) -> None:
+        results = [r for r in self.ctx.repo.list_step_results(run.id) if r.test_case_id == tc.id]
+        for hook in self.case_done_hooks:
+            try:
+                hook(run, tc, results, server_timed)
+            except Exception as exc:  # must never change or lose the run
+                log.warning("case-done hook failed", extra={"ctx": {"run": run.id, "case": tc.id, "error": str(exc)}})
+
+    def _case_state(self, results: list[StepResult], test_case_id: str) -> str:
+        """``passed``, ``not_passed`` or ``pending`` for one case of a run."""
+        mine = [r for r in results if r.test_case_id == test_case_id]
+        if any(r.status is StepStatus.PENDING for r in mine):
+            return "pending"
+        return "passed" if all(r.status is StepStatus.PASSED for r in mine) else "not_passed"
+
+    def _check_host_dependency(
+        self, run_id: str, pending: dict[str, StepResult], rec: StepResult, status: StepStatus
+    ) -> None:
+        if rec.provenance.get("reason") == "dependency_not_met":
+            raise SafetyError(
+                "This step was blocked by the server because a case it depends on did not pass.",
+                code="dependency_not_met",
+            )
+        if status is not StepStatus.PASSED:
+            return
+        results = list(pending.values())
+        deps = self._dependencies(self.ctx.repo.get_test_case(rec.test_case_id))
+        waiting = [d for d in deps if self._case_state(results, d) == "pending"]
+        if waiting:
+            raise SafetyError(
+                f"Report the case(s) this one depends on first ({', '.join(waiting)}); a step cannot pass before its "
+                "dependencies did.",
+                code="dependency_pending",
+            )
+
+    def _block_unmet_dependents(self, run_id: str) -> None:
+        """Server-established: once a dependency finished without passing, its dependents' unreported steps are
+        blocked (repeated, because blocking one case can make its own dependents unmet)."""
+        changed = True
+        while changed:
+            changed = False
+            results = self.ctx.repo.list_step_results(run_id)
+            for case_id in {r.test_case_id for r in results}:
+                deps = self._dependencies(self.ctx.repo.get_test_case(case_id))
+                failed = [d for d in deps if self._case_state(results, d) == "not_passed"]
+                if not failed:
+                    continue
+                for r in results:
+                    if r.test_case_id == case_id and r.status is StepStatus.PENDING:
+                        self.ctx.repo.save_step_result(
+                            r.model_copy(
+                                update={
+                                    "status": StepStatus.BLOCKED,
+                                    "error": f"Not run: dependency {', '.join(failed)} did not pass",
+                                    "recorded_at": utcnow(),
+                                    "provenance": {"reporter": "server", "reason": "dependency_not_met"},
+                                }
+                            )
+                        )
+                        changed = True
 
     def _host_screenshot(self, rec: StepResult, path: str | None, source_tool: str) -> Evidence | None:
         """A screenshot reported by the host: copied into the artifact store and re-hashed (verified ingestion).
@@ -608,7 +734,7 @@ class ExecutionEngine:
         self.ctx.repo.save_run(run)
         who = f"executed by the server with {run.summary.get('engine')}" if direct else "reported by the host"
         basis = f" Pass basis: {pass_basis}." if pass_basis else ""
-        return result(
+        out = result(
             ExecutionState.EXECUTED,
             f"All steps {who}. Outcome: {outcome}.{basis}",
             run_id=run.id,
@@ -618,6 +744,17 @@ class ExecutionEngine:
             verification_counts=verification,
             rule_updates=rule_updates,
         )
+        for finish_hook in self.finish_hooks:
+            try:
+                extra = dict(finish_hook(run, results) or {})
+            except Exception as exc:  # the run's outcome is already decided and saved
+                log.warning("finish hook failed", extra={"ctx": {"run": run.id, "error": str(exc)}})
+                out.setdefault("finish_hook_errors", []).append(f"{type(exc).__name__}: {exc}")
+                continue
+            if note := extra.pop("message_note", None):
+                out["message"] = f"{out['message']} {note}"
+            out.update(extra)
+        return out
 
     def _update_rules(self, tc: TestCase, results: list[StepResult], run_id: str) -> list[dict[str, Any]]:
         """Decide rules from their *mapped assertion step* only (finding E).

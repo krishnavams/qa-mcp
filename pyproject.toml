@@ -19,6 +19,8 @@ dependencies = [
 playwright = ["playwright>=1.40"]
 selenium = ["selenium>=4.15"]
 all-engines = ["playwright>=1.40", "selenium>=4.15"]
+# Read-only PostgreSQL for business outcome checks.
+postgres = ["psycopg[binary]>=3.1"]
 
 [project.scripts]
 coded-qa = "coded_autonomous_qa.cli:main"

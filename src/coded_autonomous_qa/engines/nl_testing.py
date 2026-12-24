@@ -15,6 +15,7 @@ from typing import Any
 
 from coded_autonomous_qa.adapters.browser.semantic import parse_assertion, target_for_step, to_playwright_selector
 from coded_autonomous_qa.adapters.code_index import name_similarity
+from coded_autonomous_qa.business.report import acceptance_lines
 from coded_autonomous_qa.engines.context import EngineContext, result
 from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.values import probes_for
@@ -507,6 +508,12 @@ class NaturalLanguageTestingEngine:
                         f"{mask_text(r.actual or r.error or '').replace('|', '/')[:200]} | {ev} |"
                     )
                 data["test_cases"].append({"test_case": tc.model_dump(), "results": [r.model_dump() for r in rs]})
+            acceptance = run.summary.get("business_acceptance")
+            if acceptance:  # only runs with business test cases; other reports are unchanged
+                lines += acceptance_lines(self.ctx.repo, run.id, run.outcome, acceptance)
+                data["business_outcomes"] = [
+                    o.model_dump(mode="json") for o in self.ctx.repo.list_business_outcomes(run.id)
+                ]
         lines += [
             "",
             "_Evidence marked ✓ was hashed by the server; other references are recorded as reported by the host. "

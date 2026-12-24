@@ -46,6 +46,7 @@ All settings are environment variables, normally set in the Coded MCP block (see
 | `CODED_QA_TEST_RUNNER_CMD` | `python -m pytest` | Your runner; `{junit}` is replaced by the JUnit output path. |
 | `CODED_QA_SCRIPT_GENERATOR_SKILL` / `CODED_QA_POM_GENERATOR_SKILL` | `automation-script-generator` | Skill names for hand-offs. |
 | `CODED_QA_APP_DB_PATHS` | *(none)* | SQLite files `query_application_data` may read (read-only). |
+| `CODED_QA_APP_DATABASES` | *(none)* | PostgreSQL databases by name, read-only: `loans=postgresql://reader@host:5432/loans` (comma-separated; no password — use `~/.pgpass`; the host must be in `CODED_QA_ALLOWED_HOSTS`). Needs `uv sync --extra postgres`. |
 | `CODED_QA_ALLOW_SECRET_INJECTION` | `false` | Resolve `${secret:NAME}` into execution requests. |
 | `CODED_QA_DESTRUCTIVE_KEYWORDS` | — | Extra words that make a step need approval. |
 | `CODED_QA_APPROVAL_TTL_MINUTES` | `120` | How long an approval stays valid. |

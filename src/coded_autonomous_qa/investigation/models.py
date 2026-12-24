@@ -4,7 +4,7 @@ by id (artifact, run, test case, step), never copied."""
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -94,9 +94,10 @@ class FindingKind(StrEnum):
 
 
 class EvidenceRef(Strict):
-    """A stable pointer into existing records: an artifact id, a step id, a run id or a capture-issue id."""
+    """A stable pointer into existing records: an artifact id, a step id, a run id, a capture-issue id or a business
+    outcome id (``locator`` names the check)."""
 
-    type: str = Field(pattern="^(artifact|step|run|issue)$")
+    type: str = Field(pattern="^(artifact|step|run|issue|outcome)$")
     id: str
     locator: str | None = Field(default=None, description="e.g. 'line 12' or 'entry 3' inside the artifact.")
 
@@ -110,6 +111,9 @@ class Finding(Strict):
     derived_from: list[str] = Field(default_factory=list, description="Finding ids an inference rests on.")
     trust: str = Field(default="server_captured", description="server_captured | host_supplied | derived")
     impact: str | None = Field(default=None, description="For unknowns: what the gap means for the investigation.")
+    http_status: int | None = Field(
+        default=None, ge=0, le=999, description="For a HAR entry: its response status as captured (0: no response)."
+    )
 
     @model_validator(mode="after")
     def _honest(self) -> Finding:
@@ -177,6 +181,10 @@ class ReproductionPlan(Strict):
     content_hash: str | None = None
     approval_id: str | None = None
     failing_index: int | None = Field(default=None, description="Position of the original failing step in the plan.")
+    business_outcome_id: str | None = Field(
+        default=None, description="The rejected business outcome under investigation; its checks decide recurrence."
+    )
+    business_rejected_check_ids: list[str] = Field(default_factory=list)
 
 
 class ReproductionOutcome(StrEnum):
@@ -188,6 +196,25 @@ class ReproductionOutcome(StrEnum):
 
 
 # ----------------------------------------------------------------------------- root cause
+class Classification(StrEnum):
+    """What a hypothesis says about the failure. Derived by the server from the hypothesis's rule and status; never
+    declared by the host."""
+
+    CONFIRMED_DEFECT = "confirmed_defect"  # a defect rule whose every confirmation criterion holds
+    PROBABLE_DEFECT = "probable_defect"  # supported, and the business outcome independently did not hold
+    ENVIRONMENTAL = "environmental"  # supported by environment signals (5xx cluster, connection error, setup)
+    TEST_DATA = "test_data"  # supported by test-data signals (duplicate, unique, validation messages)
+    PERMISSION = "permission"  # supported by permission signals (401/403, refusal text) where none was expected
+    UNVERIFIED_HYPOTHESIS = "unverified_hypothesis"
+
+
+SIGNAL_CLASSES = {
+    "environment_signal": Classification.ENVIRONMENTAL,
+    "test_data_signal": Classification.TEST_DATA,
+    "permission_signal": Classification.PERMISSION,
+}
+
+
 class HypothesisStatus(StrEnum):
     UNVERIFIED = "unverified"
     SUPPORTED = "supported"
@@ -211,6 +238,7 @@ class Hypothesis(Strict):
     next_action: str
     status: HypothesisStatus = HypothesisStatus.UNVERIFIED
     criteria: dict[str, bool] = Field(default_factory=dict, description="Confirmation criteria and whether each holds.")
+    classification: Classification = Classification.UNVERIFIED_HYPOTHESIS
 
     @model_validator(mode="after")
     def _confirmed_needs_criteria(self) -> Hypothesis:
@@ -218,6 +246,18 @@ class Hypothesis(Strict):
             raise ValueError("a hypothesis can only be confirmed when every confirmation criterion holds")
         if self.status is HypothesisStatus.SUPPORTED and not self.supporting:
             raise ValueError("a supported hypothesis needs supporting evidence references")
+        c = self.classification
+        if c is not Classification.UNVERIFIED_HYPOTHESIS and self.origin != "server":
+            raise ValueError("only a server rule can classify a hypothesis; host input stays unverified_hypothesis")
+        if c is Classification.CONFIRMED_DEFECT and self.status is not HypothesisStatus.CONFIRMED:
+            raise ValueError("confirmed_defect needs a confirmed hypothesis")
+        if c is not Classification.UNVERIFIED_HYPOTHESIS and self.status not in (
+            HypothesisStatus.SUPPORTED,
+            HypothesisStatus.CONFIRMED,
+        ):
+            raise ValueError(f"{c.value} needs a supported or confirmed hypothesis")
+        if c in SIGNAL_CLASSES.values() and SIGNAL_CLASSES.get(self.rule or "") is not c:
+            raise ValueError(f"{c.value} can only come from its own signal rule")
         return self
 
 
@@ -252,3 +292,24 @@ class TestProposal(Strict):
     ready_for_approval: bool = True
     status: str = Field(default="proposed", pattern="^(proposed)$")
     content_hash: str = ""
+
+
+DECLARABLE_CLASSES = tuple(c.value for c in SIGNAL_CLASSES.values())  # what a declared signal may point at
+
+
+class FailureSignal(Strict):
+    """A phrase or error code that a person declared means a permission, test data or environment problem in one
+    application, for applications that do not use the wording the built-in rules know.
+
+    A declared signal only lets the server's own signal rule fire on evidence that contains it; it never classifies a
+    failure by itself, and the classifications it can lead to rank below a defect."""
+
+    id: str = Field(default_factory=lambda: new_id("fsig"))
+    app_id: str
+    classification: Literal["permission", "test_data", "environmental"]
+    match: Literal["phrase", "code"] = Field(
+        description="phrase: any letter case, any whitespace between words; code: exact letter case."
+    )
+    value: str = Field(min_length=3, max_length=200)
+    note: str = Field(default="", max_length=500, description="Why it means this, e.g. where it was documented.")
+    created_at: str = Field(default_factory=utcnow)

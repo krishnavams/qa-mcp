@@ -146,6 +146,11 @@ class ReproductionPlanner:
             if s.action in (StepAction.FILL, StepAction.SELECT) and s.value and not SECRET_REF.search(s.value)
         )
         failing_step = steps[idx] if idx is not None else None
+        business = analysis.get("business") or {}
+        rejected = business.get("rejected_check_ids") or [] if business.get("verdict") == "rejected" else []
+        if rejected:  # the steps passed; recurrence is decided by the same business checks
+            names = [c["description"] for c in business.get("checks", []) if c["check_id"] in rejected]
+            blockers_note = "business check(s) rejected again: " + "; ".join(names)
         plan = ReproductionPlan(
             investigation_id=inv.id,
             defect_id=inv.defect_id,
@@ -174,7 +179,11 @@ class ReproductionPlanner:
             ],
             expected_result=mask_text(
                 (failing_step.expected if failing_step and failing_step.expected else "")
-                or "the failing step completes without the error recorded originally"
+                or (
+                    "every step passes and the business outcome is accepted"
+                    if rejected
+                    else "the failing step completes without the error recorded originally"
+                )
             )[:500],
             failure_indicators=[
                 x
@@ -203,8 +212,72 @@ class ReproductionPlanner:
             ),
             blockers=blockers,
             failing_index=idx,
+            business_outcome_id=business.get("outcome_id") if rejected else None,
+            business_rejected_check_ids=list(rejected),
         )
         return plan, steps
+
+
+def business_evaluation(
+    plan: ReproductionPlan, evaluation: dict[str, Any], outcome: Any, dropped: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """For a business defect, recurrence is the business outcome, not the steps: the same required check rejected
+    again is ``reproduced``; an accepted outcome is ``not_reproduced``; anything undecided is ``inconclusive``. A
+    replay that could not be set up, or was blocked, keeps the step-level result.
+
+    ``dropped`` are the checks a partial replay could not carry (their assertion step was not replayed). They are
+    always reported, and when one of them is a check that was rejected originally, the replay cannot show that the
+    failure is gone: an accepted outcome is then ``inconclusive``, not ``not_reproduced``."""
+    if not plan.business_outcome_id:
+        return evaluation
+    if evaluation["outcome"] in (ReproductionOutcome.SETUP_FAILED.value, ReproductionOutcome.BLOCKED.value):
+        return evaluation
+    if evaluation["outcome"] == ReproductionOutcome.INCONCLUSIVE.value and "did not finish" in evaluation["reason"]:
+        return evaluation
+    dropped = list(dropped or [])
+    missing = [d for d in dropped if d.get("check_id") in plan.business_rejected_check_ids]
+    gap = (
+        "; the replay did not include the originally rejected check(s) "
+        + ", ".join(f"{d['check_id']} ({mask_text(d.get('description', ''))[:80]})" for d in missing)
+        + " because their steps were not replayed"
+        if missing
+        else ""
+    )
+    steps = {k: v for k, v in evaluation.items() if k not in ("outcome", "reason", "same_failure")}
+    steps["dropped_checks"] = dropped
+    if outcome is None:
+        return {
+            **steps,
+            "outcome": ReproductionOutcome.INCONCLUSIVE.value,
+            "reason": "the replay has no business outcome (its outcome checks were not evaluated)" + gap,
+            "business_verdict": None,
+        }
+    again = [c.check_id for c in outcome.checks if c.verdict.value == "rejected" and c.required]
+    same = sorted(set(again) & set(plan.business_rejected_check_ids))
+    common = {**steps, "business_outcome_id": outcome.id, "business_verdict": outcome.verdict.value}
+    if outcome.verdict.value == "rejected" and same:
+        independent = all(
+            c.verification.value == "independently_verified" for c in outcome.checks if c.check_id in same
+        )
+        return {
+            **common,
+            "outcome": ReproductionOutcome.REPRODUCED.value,
+            "same_failure": True,
+            "business_independently_verified": independent,
+            "reason": f"the business outcome was rejected again by the same check(s): {', '.join(same)}" + gap,
+        }
+    if outcome.verdict.value == "accepted" and not missing:
+        return {
+            **common,
+            "outcome": ReproductionOutcome.NOT_REPRODUCED.value,
+            "reason": "every required business check held in the replay (independently verified)",
+        }
+    return {
+        **common,
+        "outcome": ReproductionOutcome.INCONCLUSIVE.value,
+        "same_failure": False,
+        "reason": f"the replay's business outcome was {outcome.verdict.value}: {mask_text(outcome.reason)[:200]}" + gap,
+    }
 
 
 def _norm(text: str | None) -> str:

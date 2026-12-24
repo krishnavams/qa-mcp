@@ -62,3 +62,21 @@ If a step contains "transfer", "delete", "pay", … step 3 returns `requires_app
 ## 6. Data check against a test database (read-only)
 
 `query_application_data(db_path="/Users/you/work/automation/fixtures/qa.sqlite", sql="select status from loan_applications where ref = ?", params=["LA-1001"])` — single SELECT, read-only connection, masked output, only for files in `CODED_QA_APP_DB_PATHS`.
+
+PostgreSQL: set `CODED_QA_APP_DATABASES="loans=postgresql://qa_reader@uat-db.qa.mybank.internal:5432/loans?sslmode=require"` (no password in the URL; put it in `~/.pgpass`) and the host in `CODED_QA_ALLOWED_HOSTS`, then `query_application_data(database="loans", sql="select status from loan_applications where ref = %s", params=["LA-1001"])`. Outcome checks use `"database": "loans"` in place of `db_path`. `get_server_status` lists each configured database and whether it passed the host checks.
+
+## 7. Business scenarios from a business process
+
+> "Plan the maker-checker tests for the loan approval process."
+
+1. Learn the app and its rules (sections 1 and 2), then `discover_workflows(app_id)`.
+2. `register_business_actor` for each actor, with `permissions`, `forbidden` and `login_ref` (a secret **name**, e.g. `MAKER` → `${secret:MAKER_USERNAME}` / `${secret:MAKER_PASSWORD}`).
+3. `propose_business_process(app_id, process, origin="human_declared", …)` with steps linked to observed screens and controls, business states, and transitions with allowed and forbidden actors.
+4. `generate_business_scenarios(process_id)` → `planned` plan id and scenarios: positive, negative, boundary, role-based, maker-checker, state transition, cross-module, duplicate submission, failure/recovery, authorization. Read `limitations` and `not_generated`.
+5. `execute_test_plan(plan_id)` → `requires_approval` (the plan has state-changing steps). A person checks the target is an approved non-production environment and runs `coded-qa approve <approval_id>`; then `execute_test_plan(plan_id, approval_id=…)`.
+6. Cases run in plan order. A case whose dependency did not pass is `blocked`, never run. Passing steps are not a business acceptance.
+7. The run's last result carries `business_acceptance`: per case and scenario `accepted`, `rejected`, `unverified` or `blocked`, decided from the outcome checks declared on the process steps' postconditions (for example `SELECT status FROM applications WHERE customer = ?` with `{field:customer}` → equals `Approved`; `SELECT amount FROM accounts …` → `equals_number` `{field:amount}` ± 0.01; a `POST /approvals/approve` answered 303 in the HAR). `get_business_acceptance(run_id)` shows every check's expected and observed value. Configure the read-only database with `CODED_QA_APP_DB_PATHS` and call `verify_business_outcome(run_id)` to decide again; report checks only the host can make with `record_business_check_result` (it can reject, never accept).
+8. A rejected case: `create_defect_report(run_id)` (category `business`, even when every step passed), `start_bug_investigation`, an approved `run_bug_reproduction`, then `analyse_root_cause` → a `classification` such as `probable_defect` or `environmental`, with its basis.
+9. Overview: read `qa://processes/<process_id>`, `qa://runs/<run_id>/acceptance` or `qa://applications/<app_id>/business-report`, or call `export_business_report(app_id, html=true)` for Markdown, JSON and a static HTML page under `reports/`. The prompts `business_process_discovery`, `business_scenario_testing` and `business_failure_investigation` chain these steps.
+
+Details: [business-intelligence/README.md](business-intelligence/README.md).

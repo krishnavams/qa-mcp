@@ -216,5 +216,5 @@ def test_v2_database_migrates_in_place(tmp_path):
     repo = SQLiteKnowledgeRepository(path)
     names = {r["name"] for r in repo._rows("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"investigations", "investigation_events", "investigation_records"} <= names
-    assert repo._rows("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "3"
+    assert repo._rows("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "4"
     assert repo.stats()["investigations"] == 0

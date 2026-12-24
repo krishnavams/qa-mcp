@@ -221,12 +221,14 @@ class CaseSession:
         for kind, stage, message in capture.issues:
             self.rec.record_issue(self.run_id, self.tc.id, stage, message, kind)
         drop_heavy = not failed and self.rec.settings.evidence.keep_passed != "all"
+        # evidence the case's business outcome checks read is kept whatever the outcome (planned by the scenarios)
+        needed = {str(k) for k in self.tc.context.get("outcome_evidence_kinds") or []}
         for captured in capture.files:
-            if drop_heavy and captured.kind in HEAVY_KINDS:
+            if drop_heavy and captured.kind in HEAVY_KINDS and captured.kind.value not in needed:
                 self._discard(captured)
                 continue
             self._store_captured(captured)
-        if failed:
+        if failed or EvidenceKind.BACKEND_LOG.value in needed:
             self._collect_backend(capture, ended_at)
         self._store_generated(
             EvidenceKind.ENVIRONMENT_METADATA,
@@ -244,7 +246,8 @@ class CaseSession:
         self.store.write_manifest(self.run_id, self.tc.id)
 
     def _collect_backend(self, capture: CaseCapture, ended_at: str) -> None:
-        """Failed cases only, and only when the operator configured a log file. Never raises."""
+        """Failed cases, and cases whose outcome checks read the backend log; only when the operator configured a
+        log file. Never raises."""
         try:
             result = collect_backend_logs(self.rec.settings, self.started_at, ended_at, capture.correlation_ids)
             if result is None:

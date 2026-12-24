@@ -92,12 +92,30 @@ ENGINES = [
             "get_investigation_timeline",
             "plan_bug_reproduction",
             "run_bug_reproduction",
+            "declare_failure_signals",
             "analyse_root_cause",
             "generate_regression_test",
             "verify_regression_test",
             "export_investigation_report",
         ],
     ),
+    (
+        "Business process intelligence",
+        [
+            "register_business_actor",
+            "list_business_actors",
+            "propose_business_process",
+            "derive_business_process",
+            "get_business_process",
+            "list_business_processes",
+        ],
+    ),
+    ("Business scenario intelligence", ["generate_business_scenarios"]),
+    (
+        "Business outcome validation",
+        ["verify_business_outcome", "record_business_check_result", "get_business_acceptance"],
+    ),
+    ("Business QA reports", ["export_business_report"]),
     ("Administration", ["get_server_status", "list_pending_approvals", "get_audit_log", "query_application_data"]),
 ]
 TIER = {

@@ -90,7 +90,7 @@ class TestMigration:
         con.close()
         repo = SQLiteKnowledgeRepository(db)
         assert repo.list_evidence("defect", "bug_1")[0]["summary"] == "legacy"  # old row untouched
-        assert repo._rows("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "3"
+        assert repo._rows("SELECT value FROM meta WHERE key='schema_version'")[0]["value"] == "4"
         repo.close()
         SQLiteKnowledgeRepository(db).close()  # re-opening an upgraded database is a no-op
 

@@ -76,7 +76,7 @@ def click_step(c: ControlObservation) -> TestStep:
         action=StepAction.CLICK,
         target=c.label,
         selector=c.selector,
-        element=ElementTarget(css=c.selector, name=c.label, role="button"),
+        element=ElementTarget(css=c.selector, name=c.label, role="link" if c.kind == "link" or c.href else "button"),
     )
 
 
