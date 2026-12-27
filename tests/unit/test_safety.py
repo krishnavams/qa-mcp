@@ -67,6 +67,15 @@ class TestGuards:
                 validate_app_url(bad, s)
             assert e.value.code == code
 
+    def test_wildcard_allowlist_does_not_bypass_production_markers(self, tmp_path, workspace):
+        s = make_settings(tmp_path, workspace, allowed_hosts=["*.example.com"])
+        assert validate_app_url("https://qa.example.com/", s)
+        with pytest.raises(SafetyError) as e:
+            validate_app_url("https://prod.example.com/", s)
+        assert e.value.code == "production_host"
+        exact = make_settings(tmp_path, workspace, allowed_hosts=["prod.example.com"])
+        assert validate_app_url("https://prod.example.com/", exact)
+
     def test_test_environment_only(self, tmp_path, workspace):
         s = make_settings(tmp_path, workspace)
         assert require_test_environment(s) == "qa"

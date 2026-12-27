@@ -37,6 +37,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
+from urllib.parse import urlsplit
+
+from pydantic import ValidationError
 
 from coded_autonomous_qa.business.models import (
     INVERSE_OP,
@@ -282,7 +285,11 @@ class ScenarioPlanner:
                     break
                 b = _CaseBuilder(self, process, k, kind)
                 b.probe(pstep, probe, state_steps)
-                rejected = "rejected" in (probe.steps[-1].expected or "")
+                last_step = probe.steps[-1]
+                if last_step.assertion is not None:
+                    rejected = last_step.assertion.kind.value == "input_rejected"
+                else:
+                    rejected = "rejected" in (last_step.expected or "")
                 outcomes = [probe.steps[-1].expected or probe.title]
                 if rejected and any(s.may_change_state for s in state_steps):
                     outcomes.append("The business state does not change: no item is created or moved by this input.")
@@ -448,6 +455,10 @@ class ScenarioPlanner:
                     "limitations": [*s.limitations, f"Shares the test cases of the end-to-end scenario {s.id}."],
                 }
             )
+            for tc in positive.cases:
+                tc.context.setdefault("shared_scenarios", []).append(
+                    {"scenario_id": scenario.id, "scenario_kind": scenario.kind.value}
+                )
             return _Built(scenario)
         b = _CaseBuilder(self, process, k, ScenarioKind.CROSS_MODULE)
         b.flow(_segments(steps, k))
@@ -551,7 +562,7 @@ class ScenarioPlanner:
     # ------------------------------------------------------------------ helpers
     def _not_allowed(self, process: BusinessProcess, k: _Knowledge, pstep: ProcessStep) -> list[BusinessActor]:
         """Process actors (other than the step's own) that the knowledge says may not take this step."""
-        transition = _transition_of(process, pstep)
+        transitions = _transitions_of(process, pstep)
         text = _words(f"{pstep.name} {pstep.action}")
         out: list[BusinessActor] = []
         for actor_id in process.actor_ids:
@@ -559,9 +570,9 @@ class ScenarioPlanner:
             if actor is None or actor_id == pstep.actor_id:
                 continue
             forbidden_action = any(_words(f.replace("_", " ")) <= text for f in actor.forbidden if _words(f))
-            excluded = transition is not None and (
-                actor_id in transition.forbidden_actor_ids
-                or (transition.allowed_actor_ids and actor_id not in transition.allowed_actor_ids)
+            excluded = any(
+                actor_id in t.forbidden_actor_ids or (t.allowed_actor_ids and actor_id not in t.allowed_actor_ids)
+                for t in transitions
             )
             if forbidden_action or excluded:
                 out.append(actor)
@@ -605,8 +616,8 @@ class _Knowledge:
         screen = self.refs.screens.get(pstep.screen_id or "")
         if screen is None:
             return None
-        path = screen.url.split("://", 1)[-1].split("/", 1)
-        return (path[1].split("/")[0] or None) if len(path) > 1 else None
+        first = urlsplit(screen.url).path.strip("/").split("/")[0]
+        return first or None
 
     def after_click(self, screen_id: str, label: str) -> str | None:
         """The screen an observed navigation edge says this click leads to."""
@@ -636,7 +647,7 @@ class _Knowledge:
         )
 
 
-_OBSERVES = {"source", "ui", "query", "params", "db_path", "database", "when", "har", "log", "expect"}
+_OBSERVES = {"source", "ui", "query", "params", "db_path", "database", "when", "har", "api", "log", "expect"}
 
 
 def _check_key(check: OutcomeCheck) -> str:
@@ -697,6 +708,7 @@ class _CaseBuilder:
                 new, loc = self._actions(pstep, loc, reuse=final and abandon_last)
                 steps += new
                 if final and repeat_last:
+                    attempt_from = len(steps)
                     again_at = None
                     if n and pstep.screen_id not in self.values:  # no form to refill: find the same item again
                         steps += self._locate(pstep)
@@ -709,7 +721,7 @@ class _CaseBuilder:
                     "opens its screen and fills it; a refusal shows only if the application blocks the screen."
                 )
             attempt = [st.id for st in steps[attempt_from:]] if attempt_from is not None else []
-            self._case(seg, steps, start_url, attempt=attempt)
+            self._case(seg, steps, start_url, attempt=attempt, expects_refusal=seg.attempt or (last and repeat_last))
 
     def probe(self, pstep: ProcessStep, probe: TestCase, same_screen: list[ProcessStep]) -> None:
         """A negative/boundary probe from the bug hunter, signed in as the step's actor."""
@@ -898,10 +910,12 @@ class _CaseBuilder:
         title: str | None = None,
         tags: list[str] | None = None,
         attempt: list[str] | None = None,
+        expects_refusal: bool | None = None,
     ) -> None:
         if not steps:
             self.limit("A segment produced no steps.")
             return
+        refusal = seg.attempt if expects_refusal is None else expects_refusal
         checks = self._checks(seg, steps)
         self.check_count += len(checks)
         kinds = sorted({_EVIDENCE_OF[c.source] for c in checks if c.source in _EVIDENCE_OF})
@@ -913,7 +927,7 @@ class _CaseBuilder:
             title=_clip(f"{prefix}{self.process.name} / {self.kind.value} / {who}: {title or names}"),
             kind=self.kind.value,
             origin="business_process",
-            priority=2 if seg.attempt or self.state_changing else 3,
+            priority=2 if refusal or self.state_changing else 3,
             start_url=start_url,
             preconditions=[c.description for s in seg.steps for c in s.preconditions],
             steps=steps,
@@ -925,13 +939,13 @@ class _CaseBuilder:
                 "process_version": self.process.version,
                 "process_step_ids": [s.id for s in seg.steps],
                 "actor_id": seg.actor.id if seg.actor else None,
-                "expects_refusal": seg.attempt,
+                "expects_refusal": refusal,
                 "test_data_token": self.token,
                 "depends_on_case_ids": [c.id for c in self.cases],
                 "outcome_checks": [c.model_dump(mode="json") for c in checks],
                 "outcome_evidence_kinds": kinds,
                 "attempt_step_ids": list(attempt or []),
-                "attempt_process_step_id": seg.steps[-1].id if seg.attempt else None,
+                "attempt_process_step_id": seg.steps[-1].id if refusal else None,
             },
         )
         self.cases.append(tc)
@@ -975,32 +989,41 @@ class _CaseBuilder:
     def _fill(self, check: OutcomeCheck, pstep: ProcessStep) -> OutcomeCheck | None:
         values = {f.name: v for vals in self.values.values() for f, v in vals}
 
-        def sub(text: str) -> str:
+        def sub(text: str, *, escape_regex: bool = False) -> str:
             def one(m: re.Match[str]) -> str:
                 key = m.group(1)
                 if key == "token":
-                    return self.token
-                if key == "marker":
+                    val = self.token
+                elif key == "marker":
                     if self.marker is None:
                         raise LookupError("{marker} (no generated value identifies the item)")
-                    return self.marker
-                name = key.split(":", 1)[1]
-                if name not in values:
-                    raise LookupError(f"{{field:{name}}} (the scenario fills no field '{name}')")
-                return values[name]
+                    val = self.marker
+                else:
+                    name = key.split(":", 1)[1]
+                    if name not in values:
+                        raise LookupError(f"{{field:{name}}} (the scenario fills no field '{name}')")
+                    val = values[name]
+                return re.escape(val) if escape_regex else val
 
             return _PLACEHOLDER.sub(one, text)
 
         data = check.model_dump(mode="json")
+        is_regex = bool(data.get("expect") and data["expect"].get("op") in ("matches", "not_matches"))
         try:
             data["params"] = [sub(p) if isinstance(p, str) else p for p in data["params"]]
-            for outer, inner in (("har", "url_contains"), ("log", "contains"), ("ui", "value"), ("expect", "value")):
+            for outer, inner in (
+                ("har", "url_contains"),
+                ("api", "url"),
+                ("log", "contains"),
+                ("ui", "value"),
+                ("expect", "value"),
+            ):
                 if data.get(outer) and isinstance(data[outer].get(inner), str):
-                    data[outer][inner] = sub(data[outer][inner])
-        except LookupError as missing:
+                    data[outer][inner] = sub(data[outer][inner], escape_regex=is_regex and outer == "expect")
+            return OutcomeCheck.model_validate(data)
+        except (LookupError, ValidationError) as missing:
             self.limit(f"Check '{check.description}' of '{pstep.name}' is left out: it uses {missing}.")
             return None
-        return OutcomeCheck.model_validate(data)
 
     def _invert(self, check: OutcomeCheck, pstep: ProcessStep) -> OutcomeCheck | None:
         """The check that holds when the attempted step was refused: its postcondition must not hold."""
@@ -1098,13 +1121,12 @@ def _segments(steps: list[ProcessStep], k: _Knowledge) -> list[_Segment]:
     return out
 
 
-def _transition_of(process: BusinessProcess, pstep: ProcessStep) -> StateTransition | None:
-    return next((t for t in process.transitions if t.step_id == pstep.id), None)
+def _transitions_of(process: BusinessProcess, pstep: ProcessStep) -> list[StateTransition]:
+    return [t for t in process.transitions if t.step_id == pstep.id]
 
 
 def _forbidden_on(process: BusinessProcess, pstep: ProcessStep) -> list[str]:
-    t = _transition_of(process, pstep)
-    return list(t.forbidden_actor_ids) if t else []
+    return list(dict.fromkeys(aid for t in _transitions_of(process, pstep) for aid in t.forbidden_actor_ids))
 
 
 def _maker_checker_pair(process: BusinessProcess, steps: list[ProcessStep], i: int, actor_id: str) -> bool:

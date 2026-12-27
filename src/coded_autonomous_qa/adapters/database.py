@@ -59,9 +59,12 @@ def parse_database(name: str, dsn: str) -> DatabaseTarget:
         raise bad("the name must be lowercase letters, digits and underscores, starting with a letter.")
     try:
         parts = urlsplit(dsn)
-        port = parts.port or 5432
+        raw_port = parts.port
     except ValueError as exc:
         raise bad(f"not a valid postgresql:// URL ({exc}).") from exc
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        raise bad("port must be between 1 and 65535.")
+    port = 5432 if raw_port is None else raw_port
     if parts.scheme not in ("postgresql", "postgres"):
         raise bad("use a postgresql:// URL.")
     if parts.password is not None:
@@ -75,6 +78,10 @@ def parse_database(name: str, dsn: str) -> DatabaseTarget:
     extra = sorted(set(params) - ALLOWED_PARAMS)
     if extra:
         raise bad(f"connection parameter(s) {', '.join(extra)} are not allowed (only {sorted(ALLOWED_PARAMS)}).")
+    if "connect_timeout" in params:
+        raw_timeout = params["connect_timeout"]
+        if not re.fullmatch(r"[0-9]+", raw_timeout) or int(raw_timeout) < 1:
+            raise bad("connect_timeout must be a positive integer (seconds).")
     return DatabaseTarget(
         name=name,
         host=parts.hostname.lower(),

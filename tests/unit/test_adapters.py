@@ -126,11 +126,23 @@ class TestFramework:
         c.commit()
         c.close()
         assert run_readonly_query(db, "select count(*) from customers")["rows"] == [[1]]
-        for sql in ["delete from customers", "select 1; drop table customers", "update customers set id=2"]:
+        for sql in [
+            "delete from customers",
+            "select 1; drop table customers",
+            "update customers set id=2",
+            "explain select * from customers",
+        ]:
             with pytest.raises(ReadOnlyQueryError):
                 run_readonly_query(db, sql)
         with pytest.raises(ReadOnlyQueryError):
             run_readonly_query(db, "with x as (select 1) insert into customers values(2,'x')")
+        special = tmp_path / "app#1?v=2%.db"
+        c = sqlite3.connect(special)
+        c.execute("create table t(n int)")
+        c.execute("insert into t values(7)")
+        c.commit()
+        c.close()
+        assert run_readonly_query(special, "select n from t")["rows"] == [[7]]
 
     def test_locate_skill(self, workspace):
         d = workspace / ".idfc" / "skills" / "automation-script-generator"

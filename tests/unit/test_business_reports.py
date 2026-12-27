@@ -368,3 +368,25 @@ class TestHistory:
         _positive_run(svc, pid, db)
         page = Path(svc.reports.export(ids["app"], html_report=True)["html_path"]).read_text(encoding="utf-8")
         assert "<h2>Since the previous export (" in page and "<li>processes verified: +1</li>" in page
+
+
+class TestReportReviewFixes:
+    def test_shared_cross_module_scenario_is_tracked_in_report(self, loan):
+        svc, ids, pid, db = loan
+        out = svc.scenarios.generate(pid, [ScenarioKind.POSITIVE, ScenarioKind.CROSS_MODULE])
+        checker = [svc.repo.get_test_case(c) for c in out["scenarios"][0]["test_case_ids"]][-1]
+        from tests.unit.business_outcome_support import _seed_approved
+
+        _seed_approved(db, checker)
+        rid = _start(svc, out["plan_id"])
+        _report_all(svc, rid)
+        p = _proc(svc.reports.application_report(ids["app"]), pid)
+        assert p["scenario_kinds"]["cross_module"]["planned"] == 1
+        assert p["scenario_kinds"]["cross_module"]["evaluated"] == 1
+        assert p["scenario_kinds"]["cross_module"]["verdicts"] == {"accepted": 1}
+        assert "cross_module" not in p["not_planned"]
+
+    def test_mermaid_label_sanitizes_newlines_and_delimiters(self):
+        from coded_autonomous_qa.business.process import BusinessProcessEngine
+
+        assert BusinessProcessEngine._label('A\nB;C:D"[]') == "A B C D"

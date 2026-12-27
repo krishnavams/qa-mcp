@@ -149,8 +149,8 @@ class ReproductionPlanner:
         business = analysis.get("business") or {}
         rejected = business.get("rejected_check_ids") or [] if business.get("verdict") == "rejected" else []
         if rejected:  # the steps passed; recurrence is decided by the same business checks
-            names = [c["description"] for c in business.get("checks", []) if c["check_id"] in rejected]
-            blockers_note = "business check(s) rejected again: " + "; ".join(names)
+            check_names = [c["description"] for c in business.get("checks", []) if c["check_id"] in rejected]
+            blockers_note = "business check(s) rejected again: " + "; ".join(check_names)
         plan = ReproductionPlan(
             investigation_id=inv.id,
             defect_id=inv.defect_id,

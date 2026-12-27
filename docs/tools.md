@@ -94,6 +94,28 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `generate_regression_test` | discovery | `investigation_id`*, `host_test` | Propose a Python/Pytest regression test for a diagnosed investigation. Proposal-only: it is stored, never written into a repository, committed or overwritten. Code uses only names discovered in the configured POM/test directories (POM classes, locator keys, conftest fixtures); anything that cannot be grounded is listed under `limitations` and left as `# NOT GENERATED`; literal and secret values are never emitted. A ready proposal needs a person's approval (`coded-qa approve <approval_id>`), bound to its content hash. `host_test` ({code, title?}, max 20 KB) is optional untrusted input: it must parse, may not import os/sys/subprocess/network modules or call eval/exec/open, may not contain secret-like text, and any POM/fixture name that was not discovered keeps it from approval. |
 | `verify_regression_test` | execution | `investigation_id`*, `approval_id`*, `run_approval_id`, `new_attempt` | After the operator changed the system under test (outside QA-MCP), replay the recorded recipe through the existing engine (execution mode, test environments only) and compare the ORIGINAL, REPRODUCTION and VERIFICATION executions. Needs `approval_id`: the approved test proposal (hash must still match). If a step is not demonstrably read-only, the verification run's plan needs its own approval (`run_approval_id`). Verdict: still_reproducible | not_reproducible_after_change | inconclusive | blocked. A pass only counts as not_reproducible_after_change when the same recipe was shown to fail first and the server itself established the pass. The approved test code is not executed; the application is never modified. `new_attempt` starts another verification after a previous one finished. |
 | `export_investigation_report` | discovery | `investigation_id`* | Export the developer report for an investigation as Markdown and structured JSON, with these sections: defect, investigation, environment, original failure, evidence inventory, chronological timeline, reproduction outcome, root-cause hypotheses, supporting and contradicting evidence, regression-test proposal, verification outcome, remaining risks and unanswered questions. Built only from stored records; it shows each hypothesis, proposal and verdict at its recorded status and says what is still unknown. Both files are stored through the evidence store (hashed, linked to the defect); a changed investigation gets a new version and earlier exports are kept. The investigation itself is not changed. |
+| `export_fix_brief` | discovery | `investigation_id`* | Export a masked Markdown + JSON fix brief for any coding agent: classification, expected vs actual, server-observed facts, unknowns, proposed regression test, and the red -> fix -> green verify_fix loop. |
+
+## Self-healing locators
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `propose_locator_heal` | discovery | `app_id`*, `screen_id`*, `broken_selector`*, `target_description`*, `expected_role`, `expected_label`, `limit` | Propose self-healing locator replacements from observed screen components with read-only POM patch previews. Never edits your repository; proposals start 'inferred' (confidence capped at 0.6) until verified. |
+| `record_locator_heal_outcome` | discovery | `app_id`*, `proposal_id`*, `status`*, `note` | Record the outcome of a locator-heal proposal. Host reports stay 'host_reported' and never promote a proposal to 'verified' without independent server execution. |
+| `list_locator_heal_history` | discovery | `app_id`*, `limit` | Audit trail of locator-heal proposals and outcomes for an application. |
+
+## Visual and accessibility audits
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `compare_visual_baseline` | discovery | `app_id`*, `screen_id`*, `image_path`*, `threshold`, `save_baseline`, `mask_regions` | Compare a screen PNG against its stored visual baseline (pure-Python pixel diff with optional rectangular mask_regions for dynamic content; SHA-256 fallback for unsupported PNG encodings). Set save_baseline=true to store or replace the baseline explicitly. |
+| `audit_accessibility` | discovery | `app_id`*, `screen_id`* | Run a deterministic static WCAG audit on a screen's stored observation (labels, accessible names, duplicate field names, headings, document title). Clearly distinguished from a live axe-core browser scan. |
+
+## Release readiness gate
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `assess_release_readiness` | discovery | `repo_path`*, `base`, `head`, `app_id`, `run_limit` | PR / diff-driven Release Readiness Gate. Combines read-only git diff, regression risk, impacted screens and business processes, latest scenario verdicts and blocking defects into a Go / Conditional Go / No-Go / Insufficient Evidence card (Markdown + JSON). |
 
 ## Business process intelligence
 
@@ -159,3 +181,4 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 - `business_process_discovery` — Model an application's business processes from what was discovered.
 - `business_scenario_testing` — Plan, run and judge business scenarios for a process.
 - `business_failure_investigation` — Investigate a rejected business outcome down to a classified failure.
+- `fix_and_verify_defect` — Fix an investigated defect using its brief and prove red -> fix -> green.

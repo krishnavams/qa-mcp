@@ -8,6 +8,7 @@ process cannot point at invented things.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -466,11 +467,14 @@ class BusinessProcessEngine:
 
     @staticmethod
     def _label(text: str, limit: int = 40) -> str:
-        return "".join(ch for ch in text if ch not in '"|[]{}<>`')[:limit]
+        cleaned = re.sub(r"[\r\n\t]+", " ", text)
+        cleaned = "".join(" " if ch in ";:" else ch for ch in cleaned if ch not in '"|[]{}<>`')
+        return " ".join(cleaned.split())[:limit]
 
     def _mermaid_flow(self, process: BusinessProcess) -> str:
         lines = ["flowchart LR"]
-        actors = {a: self.ctx.repo.get_actor(a).name for a in process.actor_ids}
+        all_actors = {a.id: a.name for a in self.ctx.repo.list_actors(process.app_id)}
+        actors = {a: all_actors.get(a, a) for a in process.actor_ids}
         ids = {s.id: f"P{s.order}" for s in process.steps}
         for s in process.ordered_steps():
             who = actors.get(s.actor_id or "", "actor unknown")
@@ -497,7 +501,7 @@ class BusinessProcessEngine:
 #: Outcome-check fields added after processes were first stored, with their defaults. A check at its default is hashed
 #: without the key, so adding a field does not change the content hash of earlier processes (re-proposing an unchanged
 #: process would otherwise make a new version).
-_LATER_CHECK_DEFAULTS: dict[str, Any] = {"database": None, "when": "end_of_run"}
+_LATER_CHECK_DEFAULTS: dict[str, Any] = {"database": None, "when": "end_of_run", "api": None}
 
 
 def _without_new_defaults(step: dict[str, Any]) -> dict[str, Any]:

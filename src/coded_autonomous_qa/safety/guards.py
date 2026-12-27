@@ -96,8 +96,9 @@ def validate_app_url(url: str, settings: Settings) -> str:
     host = host.rstrip(".")
     if not _HOST_CHARS.match(host) and not _is_ip(host):
         raise SafetyError(f"URL host {raw_host!r} contains characters that are not allowed.", code="invalid_url")
+    explicit_hosts = {p.lower() for p in settings.allowed_hosts if not p.startswith("*.")}
     for marker in settings.blocked_host_markers:
-        if marker and marker in host and not _host_allowed(host, settings.allowed_hosts):
+        if marker and marker in host and host not in explicit_hosts:
             raise SafetyError(
                 f"Host {host!r} looks like production (matches {marker!r}). Only test environments may be used.",
                 code="production_host",

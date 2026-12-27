@@ -33,9 +33,13 @@ from coded_autonomous_qa.engines.context import EngineContext, result
 from coded_autonomous_qa.engines.evidence import EvidenceEngine, HostEvidenceItem
 from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.explorer import ExplorerEngine
+from coded_autonomous_qa.engines.healing import LocatorHealingEngine
 from coded_autonomous_qa.engines.nl_testing import NaturalLanguageTestingEngine
 from coded_autonomous_qa.engines.regression import RegressionEngine
+from coded_autonomous_qa.engines.release_gate import ReleaseGateEngine
 from coded_autonomous_qa.engines.submission import SubmissionEngine
+from coded_autonomous_qa.engines.visual_a11y import VisualA11yEngine
+from coded_autonomous_qa.investigation.fix_brief import FixBriefBuilder
 from coded_autonomous_qa.investigation.models import RecordKind, ReproductionPlan
 from coded_autonomous_qa.investigation.orchestrator import InvestigationEngine
 from coded_autonomous_qa.investigation.signals import FailureSignalRegistry
@@ -129,6 +133,10 @@ class Services:
         self.scenarios = ScenarioPlanner(self.ctx, self.execution, self.bugs)
         self.outcomes = OutcomeValidator(self.ctx, self.execution)
         self.reports = BusinessReporter(self.ctx, self.processes)
+        self.healing = LocatorHealingEngine(self.ctx)
+        self.visual_a11y = VisualA11yEngine(self.ctx)
+        self.release_gate = ReleaseGateEngine(self.ctx, self.regression, self.reports)
+        self.fix_brief = FixBriefBuilder(self.ctx)
 
 
 def _postgres_status(settings: Settings) -> list[dict[str, Any]]:
@@ -1078,6 +1086,89 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         100 per application). Reads stored records only; nothing is executed or re-evaluated."""
         return svc.reports.export(app_id, html, run_limit)
 
+    # ======================================================================
+    # Hero capabilities: healing, visual/a11y, release gate, fix-brief loop
+    # ======================================================================
+    @tool("discovery", RECORDING)
+    def propose_locator_heal(
+        app_id: AppId,
+        screen_id: str,
+        broken_selector: str,
+        target_description: str,
+        expected_role: str | None = None,
+        expected_label: str | None = None,
+        limit: Annotated[int, Field(ge=1, le=20)] = 5,
+    ) -> dict[str, Any]:
+        """Propose self-healing locator replacements from observed screen components with read-only POM patch
+        previews. Never edits your repository; proposals start 'inferred' (confidence capped at 0.6) until verified."""
+        return svc.healing.propose(
+            app_id,
+            screen_id,
+            broken_selector,
+            target_description,
+            expected_role=expected_role,
+            expected_label=expected_label,
+            limit=limit,
+        )
+
+    @tool("discovery", RECORDING)
+    def record_locator_heal_outcome(
+        app_id: AppId,
+        proposal_id: str,
+        status: Literal["verified", "rejected"],
+        note: Annotated[str, Field(max_length=500)] = "",
+    ) -> dict[str, Any]:
+        """Record the outcome of a locator-heal proposal. Host reports stay 'host_reported' and never promote a
+        proposal to 'verified' without independent server execution."""
+        return svc.healing.record_outcome(app_id, proposal_id, status, verification="host_reported", note=note)
+
+    @tool("discovery", READ_ONLY)
+    def list_locator_heal_history(app_id: AppId, limit: Annotated[int, Field(ge=1, le=200)] = 50) -> dict[str, Any]:
+        """Audit trail of locator-heal proposals and outcomes for an application."""
+        return svc.healing.history(app_id, limit)
+
+    @tool("discovery", RECORDING)
+    def compare_visual_baseline(
+        app_id: AppId,
+        screen_id: str,
+        image_path: str,
+        threshold: Annotated[float, Field(ge=0.0, le=1.0)] = 0.02,
+        save_baseline: bool = False,
+        mask_regions: list[dict[str, int]] | None = None,
+    ) -> dict[str, Any]:
+        """Compare a screen PNG against its stored visual baseline (pure-Python pixel diff with optional rectangular
+        mask_regions for dynamic content; SHA-256 fallback for unsupported PNG encodings). Set save_baseline=true to
+        store or replace the baseline explicitly."""
+        return svc.visual_a11y.compare_visual_baseline(
+            app_id, screen_id, image_path, threshold=threshold, save_baseline=save_baseline, mask_regions=mask_regions
+        )
+
+    @tool("discovery", READ_ONLY)
+    def audit_accessibility(app_id: AppId, screen_id: str) -> dict[str, Any]:
+        """Run a deterministic static WCAG audit on a screen's stored observation (labels, accessible names,
+        duplicate field names, headings, document title). Clearly distinguished from a live axe-core browser scan."""
+        return svc.visual_a11y.audit_accessibility(app_id, screen_id)
+
+    @tool("discovery", RECORDING)
+    def assess_release_readiness(
+        repo_path: str,
+        base: str = "HEAD~1",
+        head: str | None = "HEAD",
+        app_id: AppId | None = None,
+        run_limit: Annotated[int, Field(ge=1, le=500)] = 50,
+    ) -> dict[str, Any]:
+        """PR / diff-driven Release Readiness Gate. Combines read-only git diff, regression risk, impacted screens
+        and business processes, latest scenario verdicts and blocking defects into a Go / Conditional Go / No-Go /
+        Insufficient Evidence card (Markdown + JSON)."""
+        return svc.release_gate.assess(repo_path, base=base, head=head, app_id=app_id, run_limit=run_limit)
+
+    @tool("discovery", RECORDING)
+    def export_fix_brief(investigation_id: str) -> dict[str, Any]:
+        """Export a masked Markdown + JSON fix brief for any coding agent: classification, expected vs actual,
+        server-observed facts, unknowns, proposed regression test, and the red -> fix -> green verify_fix loop."""
+        inv = svc.repo.get_investigation(investigation_id)
+        return svc.fix_brief.export(inv)
+
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
         """Configuration, integration readiness (host profile, skills, POM dirs) and knowledge-base counts."""
@@ -1311,6 +1402,19 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             "4. analyse_root_cause. Report the classification and its basis exactly as returned, with the competing "
             "classifications; say 'no root cause is established' unless root_cause_established is true.\n"
             "5. export_investigation_report, then export_business_report for the application overview."
+        )
+
+    @mcp.prompt(description="Fix an investigated defect using its brief and prove red -> fix -> green.")
+    def fix_and_verify_defect(investigation_id: str) -> str:
+        return (
+            f"Fix and verify investigation {investigation_id}.\n"
+            "1. Call export_fix_brief(investigation_id) to read the classification, expected vs actual, observed "
+            "facts, unknowns and proposed regression test.\n"
+            "2. Fix the root cause in the application repository without weakening tests or checks.\n"
+            "3. Ensure the failure was reproduced first (red): plan_bug_reproduction -> approve if needed -> "
+            "run_bug_reproduction.\n"
+            "4. After deploying/restarting the fixed test environment, call verify_fix(investigation_id). "
+            "Only report the defect fixed when verify_fix returns 'not_reproducible_after_change'."
         )
 
     if svc.settings.permission_mode is PermissionMode.DISCOVERY:
