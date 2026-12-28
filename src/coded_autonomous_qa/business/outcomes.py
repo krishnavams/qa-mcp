@@ -236,6 +236,8 @@ class OutcomeValidator:
         host = run.summary.get("business_host_checks") or {}
         outcomes: list[BusinessOutcome] = []
         for tc in cases:
+            if not is_business_case(tc):
+                continue
             mine = [r for r in results if r.test_case_id == tc.id]
             outcome = self._case(run, tc, mine, host.get(tc.id) or {})
             outcomes.append(self.ctx.repo.save_business_outcome(outcome))
@@ -333,6 +335,11 @@ class OutcomeValidator:
                 return CheckResult(**common, **self._database(c))
             if c.source is OutcomeSource.API_HAR:
                 return CheckResult(**common, **self._artifacts(run, tc, c, EvidenceKind.HAR))
+            if c.source is OutcomeSource.API_GET:
+                from coded_autonomous_qa.business.api_checks import run_api_check
+
+                assert c.api is not None and c.expect is not None
+                return CheckResult(**common, **run_api_check(c.api, c.expect, self.ctx.settings))
             if c.source is OutcomeSource.BACKEND_LOG:
                 return CheckResult(**common, **self._artifacts(run, tc, c, EvidenceKind.BACKEND_LOG))
             return CheckResult(**common, **self._host(c, host.get(c.id)))
@@ -449,7 +456,7 @@ class OutcomeValidator:
             data = run()
         except ReadOnlyQueryError as exc:
             return unverified(f"the read-only query failed: {exc}", "query_failed")
-        verdict, observed, reason = _compare_rows(c.expect, data["rows"])
+        verdict, observed, reason = _compare_rows(c.expect, data["rows"], truncated=bool(data.get("truncated")))
         return {
             "verdict": verdict,
             "verification": IV,
@@ -602,10 +609,18 @@ def _reached(tc: TestCase, checks: list[OutcomeCheck], by_step: dict[str, StepRe
     return True, ""
 
 
-def _compare_rows(expect: Expectation | None, rows: list[list[Any]]) -> tuple[AcceptanceVerdict, str | None, str]:
+def _compare_rows(
+    expect: Expectation | None, rows: list[list[Any]], *, truncated: bool = False
+) -> tuple[AcceptanceVerdict, str | None, str]:
     assert expect is not None  # guaranteed by OutcomeCheck for database checks
     n = len(rows)
     if expect.op in COUNT_OPS:
+        if truncated and expect.op is ExpectOp.COUNT_EQUALS:
+            return (
+                A.UNVERIFIED,
+                f">= {n} row(s)",
+                f"query result was truncated at {n} rows; use COUNT(*) or narrow the query",
+            )
         verdict, reason = _compare_count(expect, n)
         return verdict, f"{n} row(s)", reason
     if n == 0:
@@ -627,6 +642,8 @@ def _compare_rows(expect: Expectation | None, rows: list[list[Any]]) -> tuple[Ac
         ok = re.search(expect.value or "", text) is None
     else:  # EQUALS_NUMBER
         got, want = decimal_of(value), decimal_of(expect.value)
+        if want is None and "{" in (expect.value or ""):
+            return A.UNVERIFIED, shown, f"unresolved placeholder in expected value {expect.value!r}"
         if got is None or want is None:
             return A.REJECTED, shown, "the value is not a number"
         tolerance = decimal_of(expect.tolerance) or Decimal(0)

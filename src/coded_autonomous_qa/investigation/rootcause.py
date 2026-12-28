@@ -457,7 +457,10 @@ class RootCauseAnalyzer:
             check = next((c for c in o.checks if ref.locator == f"check {c.check_id}"), None)
             if check is None:
                 return "business_outcome", True
-            return f"business_{check.source.value}", check.verification.value == "independently_verified"
+            kind = {"api_har": "har", "backend_log": "backend_log"}.get(
+                check.source.value, f"business_{check.source.value}"
+            )
+            return kind, check.verification.value == "independently_verified"
         return {"step": "step_result", "run": "run_record", "issue": "capture_issue"}[ref.type], True
 
     def _build(

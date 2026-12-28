@@ -54,6 +54,9 @@ class TestParse:
             ("loans", "mysql://reader@db/loans", "postgresql://"),
             ("Loans", "postgresql://reader@db/loans", "lowercase"),
             ("loans", "postgresql://reader@db:99999/loans", "not a valid"),
+            ("loans", "postgresql://reader@db:0/loans", "between 1 and 65535"),
+            ("loans", "postgresql://reader@db/loans?connect_timeout=abc", "positive integer"),
+            ("loans", "postgresql://reader@db/loans?connect_timeout=0", "positive integer"),
         ],
     )
     def test_unsafe_or_malformed_configuration_is_refused(self, name, dsn, why):

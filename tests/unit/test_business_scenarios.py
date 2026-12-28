@@ -439,3 +439,65 @@ class TestPlanningRecord:
         second = _generate(svc, pid, ScenarioKind.NEGATIVE)
         assert [p.id for p in svc.repo.list_scenario_plannings(pid)] == [first["planning_id"], second["planning_id"]]
         assert svc.repo.list_scenario_plannings("proc_unknown") == []
+
+
+class TestScenarioReviewFixes:
+    def test_duplicate_submission_marks_repeat_as_expects_refusal(self, loan):
+        svc, _ids, pid = loan
+        dup = _of(_generate(svc, pid, ScenarioKind.DUPLICATE_SUBMISSION), ScenarioKind.DUPLICATE_SUBMISSION)
+        submit = next(s for s in dup if "Submit" in s["title"])
+        (tc,) = _cases(svc, submit)
+        assert tc.context["expects_refusal"] is True
+        assert tc.context["attempt_step_ids"]
+        assert tc.context["attempt_process_step_id"] == submit["process_step_ids"][-1]
+        clicks = [st for st in tc.steps if st.target == "Submit application"]
+        assert clicks[0].id not in tc.context["attempt_step_ids"]
+        assert clicks[1].id in tc.context["attempt_step_ids"]
+
+    def test_module_of_strips_query_string(self):
+        from coded_autonomous_qa.business.scenarios import _Knowledge
+        from coded_autonomous_qa.knowledge.models import ScreenObservation
+
+        class _FakeRefs:
+            def __init__(self):
+                self.screens = {
+                    "scr_1": type(
+                        "S",
+                        (),
+                        {
+                            "url": "http://localhost:3000/loans?tab=open",
+                            "last_observation": ScreenObservation(
+                                url="http://localhost:3000/loans?tab=open", source_tool="browser"
+                            ),
+                        },
+                    )()
+                }
+                self.rules = {}
+
+        k = _Knowledge(_FakeRefs())
+        step = type("PS", (), {"screen_id": "scr_1"})()
+        assert k.module_of(step) == "loans"
+
+    def test_regex_placeholder_value_is_escaped(self, loan):
+        import re
+
+        from coded_autonomous_qa.business.models import Expectation, OutcomeCheck
+        from coded_autonomous_qa.business.process import _AppRefs
+        from coded_autonomous_qa.business.scenarios import _CaseBuilder, _Knowledge
+
+        svc, ids, pid = loan
+        app = svc.repo.get_application(ids["app"])
+        process = svc.repo.get_process(pid)
+        b = _CaseBuilder(svc.scenarios, process, _Knowledge(_AppRefs(svc.ctx, app)), ScenarioKind.POSITIVE)
+        b.marker = "ACME (test)+1.0[a]"
+        chk = OutcomeCheck(
+            description="Contains marker",
+            source="database",
+            db_path="/tmp/x.db",
+            query="SELECT name FROM t",
+            expect=Expectation(op="matches", value="^{marker}$"),
+        )
+        filled = b._fill(chk, process.steps[0])
+        assert filled is not None
+        assert re.search(filled.expect.value, b.marker) is not None
+        assert re.search(filled.expect.value, "ACME test10a") is None

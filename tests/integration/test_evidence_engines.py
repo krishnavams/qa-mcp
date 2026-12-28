@@ -70,6 +70,7 @@ def test_selenium_captures_what_it_can_and_never_claims_the_rest(selenium_svc, s
 
 
 def test_failed_case_gets_matching_redacted_backend_log(tmp_path, workspace, site):
+    pytest.importorskip("playwright")
     log = workspace / "backend.log"
     svc = make_services(tmp_path, workspace, backend_log_file=log, backend_log_window_s=60)
     log.write_text(
@@ -93,6 +94,7 @@ def test_failed_case_gets_matching_redacted_backend_log(tmp_path, workspace, sit
 
 
 def test_unmatched_backend_log_is_reported_as_not_found_and_passing_cases_skip_it(tmp_path, workspace, site):
+    pytest.importorskip("playwright")
     log = workspace / "backend.log"
     log.write_text("2001-01-01T00:00:00Z INFO nothing relevant\n")
     svc = make_services(tmp_path, workspace, backend_log_file=log)
@@ -105,6 +107,7 @@ def test_unmatched_backend_log_is_reported_as_not_found_and_passing_cases_skip_i
 
 
 def test_unconfigured_backend_logs_are_never_read(tmp_path, workspace, site):
+    pytest.importorskip("playwright")
     svc = make_services(tmp_path, workspace)
     out = run_cases(svc, site, ("Login is denied", login_steps("pw-1234", DENIED)))
     comp = svc.evidence.completeness(run_id=out["run_id"])["cases"][0]
@@ -112,6 +115,7 @@ def test_unconfigured_backend_logs_are_never_read(tmp_path, workspace, site):
 
 
 def test_log_outside_allowed_roots_is_a_capture_issue_not_a_failure(tmp_path, workspace, site):
+    pytest.importorskip("playwright")
     outside = tmp_path / "outside.log"
     outside.write_text("req-abc-123 secret stuff\n")
     svc = make_services(tmp_path, workspace, backend_log_file=outside)

@@ -76,6 +76,7 @@ class OutcomeSource(StrEnum):
     UI = "ui"  # a structured UI assertion step added to the case (independently verified only by direct engines)
     DATABASE = "database"  # a read-only SELECT: an allow-listed SQLite file or a configured PostgreSQL database
     API_HAR = "api_har"  # requests in the case's HAR, as captured by the server
+    API_GET = "api_get"  # read-only HTTP GET (with optional bounded async polling), run by the server
     BACKEND_LOG = "backend_log"  # lines in the case's backend-log window, as collected by the server
     HOST = "host"  # reported by the host with record_business_check_result: never more than host_reported
 
@@ -133,7 +134,7 @@ class Expectation(Strict):
             raise ValueError(f"'{self.op.value}' takes no value.")
         if self.op is ExpectOp.EQUALS_NUMBER and decimal_of(self.value) is None and "{" not in (self.value or ""):
             raise ValueError("equals_number needs a decimal value (or a placeholder).")
-        if self.op is ExpectOp.COUNT_EQUALS and not str(self.value).isdigit():
+        if self.op is ExpectOp.COUNT_EQUALS and not re.fullmatch(r"[0-9]+", str(self.value)):
             raise ValueError("count_equals needs a non-negative integer.")
         if self.op in (ExpectOp.MATCHES, ExpectOp.NOT_MATCHES):
             if len(self.value or "") > 500:
@@ -163,6 +164,30 @@ class LogMatch(Strict):
     contains: str = Field(min_length=1, max_length=500, description="Literal text a log line must contain.")
 
 
+class ApiCheck(Strict):
+    """A read-only HTTP GET request (with optional bounded async polling) evaluated by the server itself."""
+
+    url: str = Field(min_length=8, max_length=2048, description="Absolute http(s) URL (validated by allowed_hosts).")
+    json_path: str | None = Field(
+        default=None,
+        max_length=300,
+        pattern=r"^[A-Za-z0-9_.\-]+$",
+        description="Optional dotted JSON path (e.g. 'data.status' or 'items.0.state').",
+    )
+    expected_status: int | None = Field(
+        default=200, ge=100, le=599, description="Required HTTP status (None = any <500)."
+    )
+    poll_timeout_s: float = Field(
+        default=0.0, ge=0.0, le=60.0, description="Async eventual-consistency wait (max 60s)."
+    )
+    poll_interval_s: float = Field(default=1.0, ge=0.2, le=10.0, description="Seconds between poll attempts.")
+    auth_secret_ref: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9_]{1,64}$",
+        description="Optional secret NAME for Authorization: Bearer (resolved only when allow_secret_injection=true).",
+    )
+
+
 class OutcomeCheck(Strict):
     """A machine-checkable business expectation, decided by the server after the case ran.
 
@@ -183,6 +208,7 @@ class OutcomeCheck(Strict):
         description="A configured PostgreSQL database by name (CODED_QA_APP_DATABASES); use %s placeholders.",
     )
     har: HarMatch | None = None
+    api: ApiCheck | None = None
     log: LogMatch | None = None
     expect: Expectation | None = None
     required: bool = True
@@ -200,10 +226,11 @@ class OutcomeCheck(Strict):
             OutcomeSource.UI: {"ui"},
             OutcomeSource.DATABASE: {"query", "db_path", "database", "expect"},
             OutcomeSource.API_HAR: {"har", "expect"},
+            OutcomeSource.API_GET: {"api", "expect"},
             OutcomeSource.BACKEND_LOG: {"log", "expect"},
             OutcomeSource.HOST: {"expect"},
         }[self.source]
-        for name in ("ui", "query", "db_path", "database", "har", "log", "expect"):
+        for name in ("ui", "query", "db_path", "database", "har", "api", "log", "expect"):
             present = getattr(self, name) is not None
             if present and name not in allowed:
                 raise ValueError(f"A {self.source.value} check takes no '{name}'.")

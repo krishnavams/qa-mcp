@@ -512,3 +512,42 @@ class TestUnchanged:
         assert svc.repo.stats()["business_outcomes"] == 2
         acc = svc.outcomes.acceptance(rid)
         assert acc["execution_outcome"] == "passed" and acc["business_acceptance"]["verdict"] == "accepted"
+
+
+class TestReviewFixes:
+    def test_truncated_count_equals_is_unverified(self):
+        from coded_autonomous_qa.business.outcomes import _compare_rows
+
+        verdict, observed, reason = _compare_rows(
+            Expectation(op="count_equals", value="60"), [["x"]] * 50, truncated=True
+        )
+        assert verdict is AcceptanceVerdict.UNVERIFIED
+        assert observed == ">= 50 row(s)" and "truncated" in reason
+
+    def test_unexpanded_equals_number_placeholder_is_unverified(self):
+        from coded_autonomous_qa.business.outcomes import _compare_rows
+
+        verdict, _observed, reason = _compare_rows(Expectation(op="equals_number", value="{field:amount}"), [["10"]])
+        assert verdict is AcceptanceVerdict.UNVERIFIED and "unresolved placeholder" in reason
+
+    def test_unicode_digits_rejected_for_count_equals(self):
+        with pytest.raises(ValidationError):
+            Expectation(op="count_equals", value="²")
+
+    def test_mixed_run_ignores_plain_non_business_cases(self, loan):
+        svc, ids, pid, db = loan
+        out = _plan(svc, pid, ScenarioKind.POSITIVE)
+        s = _scenario(out, ScenarioKind.POSITIVE)
+        maker, checker = _cases(svc, s)
+        plain = TestCase(
+            app_id=ids["app"],
+            title="Plain non-business check",
+            start_url=SCREENS["queue"].url,
+            steps=[TestStep(action=StepAction.CLICK, target="Open")],
+        )
+        plan = svc.execution.create_plan(ids["app"], "mixed", [maker, checker, plain])
+        _seed_approved(db, checker)
+        rid = _start(svc, plan.id)
+        last = _report_all(svc, rid)
+        assert last["business_acceptance"]["verdict"] == "accepted"
+        assert len(svc.repo.list_business_outcomes(rid)) == 2

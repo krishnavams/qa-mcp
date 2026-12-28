@@ -95,7 +95,8 @@ class BusinessReporter:
         view = self.processes.get_process(process_id, version)
         p = BusinessProcess.model_validate(view["process"])
         repo = self.ctx.repo
-        actors = {a: repo.get_actor(a) for a in p.actor_ids}
+        all_actors = {a.id: a for a in repo.list_actors(p.app_id)}
+        actors = {a: all_actors[a] for a in p.actor_ids if a in all_actors}
         screens = {s.id: s.name for s in repo.list_screens(p.app_id)}
         knowledge = view["knowledge"]
         lines = [
@@ -192,11 +193,22 @@ class BusinessReporter:
         runs = repo.list_runs(app.id, run_limit)
         outcomes = [o for r in runs for o in repo.list_business_outcomes(r.id)]
         planned: dict[str, dict[str, str]] = defaultdict(dict)  # process id -> scenario id -> kind
+        aliases: dict[str, list[tuple[str, str]]] = defaultdict(list)  # test_case_id -> [(scenario_id, kind)]
         for tc in repo.list_test_cases(app.id):
             pid, sid = tc.context.get("process_id"), tc.context.get("scenario_id")
             if pid and sid:
                 planned[pid][sid] = str(tc.context.get("scenario_kind") or "unknown")
-        latest = self._latest_by_scenario(outcomes)
+            for shared in tc.context.get("shared_scenarios") or []:
+                sh_id, sh_kind = shared.get("scenario_id"), shared.get("scenario_kind")
+                if pid and sh_id and sh_kind:
+                    planned[pid][sh_id] = str(sh_kind)
+                    aliases[tc.id].append((sh_id, str(sh_kind)))
+        expanded: list[BusinessOutcome] = list(outcomes)
+        for o in outcomes:
+            for sh_id, sh_kind in aliases.get(o.test_case_id, []):
+                expanded.append(o.model_copy(update={"scenario_id": sh_id, "scenario_kind": sh_kind}))
+        latest = self._latest_by_scenario(expanded)
+        actor_names = {a.id: a.name for a in repo.list_actors(app.id)}
         defects = [d for d in repo.list_defects(app.id) if d.process_id or d.business_outcome_id]
         data = {
             "app_id": app.id,
@@ -205,7 +217,7 @@ class BusinessReporter:
             "environment": self.ctx.settings.environment,
             "runs_considered": len(runs),
             "run_limit": run_limit,
-            "processes": [self._process_entry(p, planned.get(p.id, {}), latest) for p in processes],
+            "processes": [self._process_entry(p, planned.get(p.id, {}), latest, actor_names) for p in processes],
             "defects": [self._defect_entry(d) for d in defects],
         }
         data["summary"] = self._summary(data)
@@ -305,7 +317,11 @@ class BusinessReporter:
         return latest
 
     def _process_entry(
-        self, p: BusinessProcess, planned: dict[str, str], latest: dict[str, list[BusinessOutcome]]
+        self,
+        p: BusinessProcess,
+        planned: dict[str, str],
+        latest: dict[str, list[BusinessOutcome]],
+        actor_names: dict[str, str],
     ) -> dict[str, Any]:
         kinds: dict[str, dict[str, Any]] = {}
         for kind in [k.value for k in ScenarioKind] + sorted(set(planned.values()) - {k.value for k in ScenarioKind}):
@@ -332,7 +348,7 @@ class BusinessReporter:
             "origin": p.origin.value,
             "confidence": p.confidence,
             "steps": len(p.steps),
-            "actors": [self.ctx.repo.get_actor(a).name for a in p.actor_ids],
+            "actors": [actor_names.get(a, a) for a in p.actor_ids],
             "claims_verified": sum(1 for c in claims if c is RuleStatus.VERIFIED),
             "claims_refuted": sum(1 for c in claims if c is RuleStatus.REFUTED),
             "claims_total": len(claims),
@@ -559,10 +575,40 @@ def render_markdown(data: dict[str, Any]) -> str:
 
 
 _CSS = (
-    "body{font-family:system-ui,sans-serif;margin:2rem;max-width:72rem;color:#1b1b1b}"
-    "table{border-collapse:collapse;margin:.5rem 0 1rem}th,td{border:1px solid #ccc;padding:.3rem .6rem;"
-    "text-align:left;vertical-align:top}th{background:#f2f2f2}.note{color:#555;font-size:.9rem}"
-    ".v-accepted{color:#156b2f}.v-rejected{color:#a1161a;font-weight:600}.v-unverified,.v-blocked{color:#8a5a00}"
+    "*{box-sizing:border-box}"
+    "body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:2rem;background:#f7f8fa;color:#1b1f24}"
+    ".wrap{max-width:78rem;margin:0 auto}"
+    "header{margin-bottom:1.5rem}h1{margin:0 0 .25rem;font-size:1.75rem}"
+    "h2{margin:1.5rem 0 .75rem;font-size:1.15rem}"
+    ".note{color:#57606a;font-size:.875rem;margin:.3rem 0}"
+    ".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;margin:1rem 0}"
+    ".kpi{background:#fff;border:1px solid #d0d7de;border-radius:10px;padding:.9rem 1rem}"
+    ".kpi .lbl{font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;color:#57606a}"
+    ".kpi .val{font-size:1.75rem;font-weight:700;margin:.15rem 0}"
+    ".kpi .sub{font-size:.8rem;color:#57606a}"
+    ".card{background:#fff;border:1px solid #d0d7de;border-radius:10px;padding:1rem 1.25rem;margin:1rem 0}"
+    "details.card summary{cursor:pointer;font-weight:600;list-style:none;"
+    "display:flex;justify-content:space-between;align-items:center}"
+    "details.card summary::-webkit-details-marker{display:none}"
+    "table{border-collapse:collapse;width:100%;margin:.6rem 0}th,td{border:1px solid #e1e4e8;padding:.4rem .6rem;"
+    "text-align:left;vertical-align:top;font-size:.875rem}th{background:#f3f4f6;font-weight:600}"
+    ".hm td{text-align:center;font-size:.75rem;padding:.35rem .3rem;min-width:68px}"
+    ".hm th.kind{font-size:.72rem;text-align:center;white-space:nowrap}"
+    ".c-accepted{background:#dafbe1;color:#116329;font-weight:600}"
+    ".c-rejected{background:#ffebe9;color:#a40e26;font-weight:700}"
+    ".c-unverified,.c-blocked{background:#fff8c5;color:#7d4e00}"
+    ".c-planned{background:#ddf4ff;color:#0969da}"
+    ".c-skipped{background:#f3f4f6;color:#6e7781}"
+    ".c-never{background:#fff;color:#afb8c1}"
+    ".badge{display:inline-block;padding:.12rem .45rem;border-radius:999px;font-size:.75rem;font-weight:600}"
+    ".v-accepted{color:#116329}.v-rejected{color:#a40e26;font-weight:600}.v-unverified,.v-blocked{color:#7d4e00}"
+    ".b-confirmed_defect,.b-rejected,.b-critical,.b-high{background:#ffebe9;color:#a40e26}"
+    ".b-probable_defect,.b-medium{background:#fff1e5;color:#bc4c00}"
+    ".b-verified,.b-accepted{background:#dafbe1;color:#116329}"
+    ".b-permission,.b-test_data,.b-environmental{background:#ddf4ff;color:#0969da}"
+    ".b-inferred,.b-unverified_hypothesis,.b-low,.b-none{background:#f3f4f6;color:#57606a}"
+    ".legend{display:flex;flex-wrap:wrap;gap:.5rem;margin:.5rem 0;font-size:.75rem}"
+    ".legend span{padding:.15rem .45rem;border-radius:4px;border:1px solid #d0d7de}"
 )
 
 
@@ -574,18 +620,57 @@ def _verdict_spans(verdicts: dict[str, int]) -> str:
     return ", ".join(f'<span class="v-{_e(k)}">{_e(k)} {v}</span>' for k, v in verdicts.items()) or "-"
 
 
+def _heatmap_cell(k: dict[str, Any], why: dict[str, Any] | None) -> str:
+    if not k["planned"]:
+        if why and why.get("status") == "skipped":
+            return f'<td class="c-skipped" title="{_e(why_text(why))}">skipped</td>'
+        if why and why.get("status") == "cases_missing":
+            return f'<td class="c-unverified" title="{_e(why_text(why))}">missing</td>'
+        return '<td class="c-never" title="never requested">—</td>'
+    if not k["evaluated"]:
+        return f'<td class="c-planned" title="{_e(k["planned"])} planned, 0 evaluated">plan {k["planned"]}</td>'
+    verdicts = k["verdicts"]
+    for key in ("rejected", "blocked", "unverified", "accepted"):
+        if verdicts.get(key):
+            return (
+                f'<td class="c-{_e(key)}" title="{_e(_verdicts_text(verdicts))}">'
+                f"{_e(key[:4])} {verdicts[key]}/{k['planned']}</td>"
+            )
+    return f'<td class="c-planned">{k["evaluated"]}/{k["planned"]}</td>'
+
+
+def _badge(label: str) -> str:
+    cls = re.sub(r"[^a-z0-9_]+", "_", label.lower())
+    return f'<span class="badge b-{_e(cls)}">{_e(label)}</span>'
+
+
 def render_html(data: dict[str, Any]) -> str:
-    """A self-contained static page: inline CSS, no script, no external resource, every value escaped."""
+    """A self-contained, script-free interactive dashboard: KPI cards, coverage heatmap, collapsible process cards."""
     s = data["summary"]
+    sv = s["scenario_verdicts"]
+    kinds = [k.value for k in ScenarioKind]
     out = [
         "<!DOCTYPE html>",
         '<html lang="en"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">",
-        f"<title>Business QA report — {_e(data['app_name'])}</title><style>{_CSS}</style></head><body>",
-        f"<h1>Business QA report — {_e(data['app_name'])}</h1>",
-        f'<p class="note">Generated {_e(data["generated_at"])} · environment {_e(data["environment"])} · '
-        f"{_e(data['runs_considered'])} most recent run(s) considered</p>",
-        "<h2>Summary</h2><ul>",
+        f"<title>Business QA Dashboard — {_e(data['app_name'])}</title><style>{_CSS}</style></head><body>",
+        '<div class="wrap"><header>',
+        f"<h1>Business QA Dashboard — {_e(data['app_name'])}</h1>",
+        f'<p class="note">Generated {_e(data["generated_at"])} · environment <strong>{_e(data["environment"])}</strong>'
+        f" · {_e(data['runs_considered'])} most recent run(s) considered</p>",
+        "</header>",
+        '<section class="kpis">',
+        f'<div class="kpi"><div class="lbl">Processes</div><div class="val">{_e(s["processes"])}</div>'
+        f'<div class="sub">{_e(s["processes_verified"])} verified · {_e(s["processes_refuted"])} refuted</div></div>',
+        f'<div class="kpi"><div class="lbl">Scenarios</div><div class="val">{_e(s["scenarios_planned"])}</div>'
+        f'<div class="sub">{_e(s["scenarios_evaluated"])} evaluated</div></div>',
+        f'<div class="kpi"><div class="lbl">Accepted</div><div class="val v-accepted">{_e(sv.get("accepted", 0))}</div>'
+        f'<div class="sub">{_e(sv.get("rejected", 0))} rejected · {_e(sv.get("unverified", 0))} unverified</div></div>',
+        f'<div class="kpi"><div class="lbl">Business Defects</div><div class="val">{_e(s["defects"])}</div>'
+        f'<div class="sub">{_e(_verdicts_text(s["defects_by_classification"]))}</div></div>',
+        "</section>",
+        '<div class="card"><h2>Summary &amp; Honesty Rules</h2><ul>',
         f"<li>Processes: {_e(s['processes'])} ({_e(s['processes_verified'])} verified, "
         f"{_e(s['processes_refuted'])} refuted)</li>",
         f"<li>Scenarios: {_e(s['scenarios_planned'])} planned, {_e(s['scenarios_evaluated'])} evaluated; latest "
@@ -593,22 +678,45 @@ def render_html(data: dict[str, Any]) -> str:
         f"<li>Business defects: {_e(s['defects'])}; by classification: "
         f"{_e(_verdicts_text(s['defects_by_classification']))}</li></ul>",
         "".join(f'<p class="note">{_e(line)}</p>' for line in _HONESTY),
+        "</div>",
     ]
     ch = data.get("since_previous_export") or {}
     out.append(
-        "<h2>Since the previous export"
+        '<div class="card"><h2>Since the previous export'
         + (f" ({_e(ch['previous_export_at'])})" if ch.get("previous_export_at") else "")
         + "</h2><ul>"
         + "".join(f"<li>{_e(x)}</li>" for x in change_lines(ch))
-        + "</ul>"
+        + "</ul></div>"
     )
+    if data["processes"]:
+        out.append('<div class="card"><h2>Scenario Coverage Matrix</h2>')
+        out.append(
+            '<div class="legend">'
+            '<span class="c-accepted">accepted</span><span class="c-rejected">rejected</span>'
+            '<span class="c-unverified">unverified / blocked</span><span class="c-planned">planned</span>'
+            '<span class="c-skipped">skipped</span><span class="c-never">never requested</span></div>'
+        )
+        out.append(
+            '<table class="hm"><tr><th>Process</th>'
+            + "".join(f'<th class="kind">{_e(k.replace("_", " "))}</th>' for k in kinds)
+            + "</tr>"
+        )
+        for p in data["processes"]:
+            out.append(f'<tr><th title="v{_e(p["version"])}">{_e(p["name"])}</th>')
+            for k in kinds:
+                entry = p["scenario_kinds"].get(k) or {"planned": 0, "evaluated": 0, "verdicts": {}}
+                out.append(_heatmap_cell(entry, p["not_planned_reasons"].get(k)))
+            out.append("</tr>")
+        out.append("</table></div>")
+
     for p in data["processes"]:
         confidence = f"{p['confidence']:.2f}"
         out += [
-            f"<h2>{_e(p['name'])} (v{_e(p['version'])})</h2>",
-            f"<p>Status: <strong>{_e(p['status'])}</strong> (origin {_e(p['origin'])}, confidence "
-            f"{_e(confidence)}); claims verified {_e(p['claims_verified'])}/{_e(p['claims_total'])}, "
-            f"refuted {_e(p['claims_refuted'])}. Actors: {_e(', '.join(p['actors']) or 'none')}.</p>",
+            '<details class="card" open>',
+            f"<summary><span>{_e(p['name'])} (v{_e(p['version'])})</span><span>{_badge(p['status'])}</span></summary>",
+            f'<p class="note">Origin {_e(p["origin"])} · confidence {_e(confidence)} · claims verified '
+            f"{_e(p['claims_verified'])}/{_e(p['claims_total'])}, refuted {_e(p['claims_refuted'])} · "
+            f"Actors: {_e(', '.join(p['actors']) or 'none')}.</p>",
             "<table><tr><th>Scenario kind</th><th>Planned</th><th>Evaluated</th><th>Latest verdicts</th>"
             "<th>On an older version</th></tr>",
         ]
@@ -625,9 +733,11 @@ def render_html(data: dict[str, Any]) -> str:
             out.append("</ul>")
         if p["never_evaluated"]:
             out.append(f'<p class="note">Planned but never evaluated: {_e(", ".join(p["never_evaluated"]))}</p>')
-    out.append("<h2>Business defects</h2>")
+        out.append("</details>")
+
+    out.append('<div class="card"><h2>Business defects</h2>')
     if not data["defects"]:
-        out.append("<p>No defect linked to a business process or outcome.</p>")
+        out.append('<p class="note">No defect linked to a business process or outcome.</p>')
     else:
         out.append(
             "<table><tr><th>Defect</th><th>Title</th><th>Severity</th><th>Status</th><th>Investigation</th>"
@@ -635,12 +745,13 @@ def render_html(data: dict[str, Any]) -> str:
         )
         for d in data["defects"]:
             est = {True: "yes", False: "no", None: "-"}[d["root_cause_established"]]
+            cls_label = d["classification"] or "not analysed"
             out.append(
-                f"<tr><td>{_e(d['id'])}</td><td>{_e(d['title'])}</td><td>{_e(d['severity'])}</td>"
-                f"<td>{_e(d['status'])}</td><td>{_e(d['investigation_id'] or '-')} "
-                f"({_e(d['investigation_state'] or 'none')})</td><td>{_e(d['classification'] or 'not analysed')}</td>"
-                f"<td>{_e(est)}</td></tr>"
+                f"<tr><td><code>{_e(d['id'])}</code></td><td>{_e(d['title'])}</td>"
+                f"<td>{_badge(d['severity'])}</td><td>{_e(d['status'])}</td>"
+                f"<td>{_e(d['investigation_id'] or '-')} ({_e(d['investigation_state'] or 'none')})</td>"
+                f"<td>{_badge(cls_label)}</td><td>{_e(est)}</td></tr>"
             )
         out.append("</table>")
-    out.append("</body></html>")
+    out.append("</div></div></body></html>")
     return "\n".join(out) + "\n"

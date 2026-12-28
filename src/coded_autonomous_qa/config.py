@@ -157,7 +157,7 @@ class Settings(BaseModel):
     )
     blocked_host_markers: list[str] = Field(
         default_factory=lambda: ["prod", "production", "live", "www."],
-        description="Host substrings that mark production; always refused.",
+        description="Host substrings that mark production; refused unless explicitly listed by exact host.",
     )
     allowed_roots: list[Path] = Field(
         default_factory=list, description="Directories the server may read (repos, POMs, results, evidence)."

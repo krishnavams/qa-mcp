@@ -114,14 +114,14 @@ class ReadOnlyQueryError(Exception):
     pass
 
 
-_ALLOWED_START = re.compile(r"^\s*(select|with|explain)\b", re.IGNORECASE)
+_ALLOWED_START = re.compile(r"^\s*(select|with)\b", re.IGNORECASE)
 
 
 def run_readonly_query(db_path: Path, sql: str, params: list | None = None, max_rows: int = 200) -> dict:
     """Execute a single SELECT against a SQLite file opened with ``mode=ro`` plus an authorizer."""
     if not _ALLOWED_START.match(sql) or ";" in sql.strip().rstrip(";"):
         raise ReadOnlyQueryError("Only a single SELECT/WITH statement is allowed.")
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
     try:
         allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
 

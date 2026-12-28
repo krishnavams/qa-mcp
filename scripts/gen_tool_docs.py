@@ -97,8 +97,18 @@ ENGINES = [
             "generate_regression_test",
             "verify_regression_test",
             "export_investigation_report",
+            "export_fix_brief",
         ],
     ),
+    (
+        "Self-healing locators",
+        ["propose_locator_heal", "record_locator_heal_outcome", "list_locator_heal_history"],
+    ),
+    (
+        "Visual and accessibility audits",
+        ["compare_visual_baseline", "audit_accessibility"],
+    ),
+    ("Release readiness gate", ["assess_release_readiness"]),
     (
         "Business process intelligence",
         [

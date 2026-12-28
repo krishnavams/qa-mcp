@@ -401,3 +401,48 @@ class TestPartialReplay:
     def test_reproduced_by_a_carried_check_still_names_the_dropped_one(self):
         out = self._eval("rejected", ["chk_db"], self.DROPPED)
         assert out["outcome"] == "reproduced" and "chk_db" in out["reason"] and "chk_ui" in out["reason"]
+
+
+class TestInvestigationReviewFixes:
+    def test_reproduction_plan_preserves_secret_names_for_business_defects(self, loan):
+        svc, _ids, pid, db = loan
+        _out, _s, _maker, _checker, rid, _last = _rejected_business_run(svc, pid, db)
+        d = _defect(svc, rid)["defect"]
+        inv, _analysis, _rc = _investigate(svc, d["id"])
+        plan = svc.investigator.plan_reproduction(inv.id)["record"].payload
+        assert plan["test_data_requirements"]["secret_names"] == ["CHECKER_PASSWORD", "CHECKER_USERNAME"]
+
+    def test_har_and_backend_log_outcome_checks_share_artifact_evidence_kind(self, loan):
+        from coded_autonomous_qa.business.models import BusinessOutcome, CheckResult, OutcomeSource
+        from coded_autonomous_qa.investigation.models import EvidenceRef
+        from coded_autonomous_qa.investigation.rootcause import RootCauseAnalyzer
+        from coded_autonomous_qa.knowledge.models import VerificationLevel
+
+        svc, _ids, _pid, _db = loan
+        outcome = BusinessOutcome(
+            run_id="run_1",
+            test_case_id="tc_1",
+            execution_outcome="passed",
+            verdict=AcceptanceVerdict.REJECTED,
+            reason="failed",
+            checks=[
+                CheckResult(
+                    check_id="c_har",
+                    description="HAR check",
+                    source=OutcomeSource.API_HAR,
+                    verdict=AcceptanceVerdict.REJECTED,
+                    verification=VerificationLevel.INDEPENDENTLY_VERIFIED,
+                ),
+                CheckResult(
+                    check_id="c_log",
+                    description="Log check",
+                    source=OutcomeSource.BACKEND_LOG,
+                    verdict=AcceptanceVerdict.REJECTED,
+                    verification=VerificationLevel.INDEPENDENTLY_VERIFIED,
+                ),
+            ],
+        )
+        svc.repo.save_business_outcome(outcome)
+        rca = RootCauseAnalyzer(svc.ctx)
+        assert rca._kind(EvidenceRef(type="outcome", id=outcome.id, locator="check c_har")) == ("har", True)
+        assert rca._kind(EvidenceRef(type="outcome", id=outcome.id, locator="check c_log")) == ("backend_log", True)
