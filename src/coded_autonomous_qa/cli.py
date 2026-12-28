@@ -121,7 +121,13 @@ def cmd_doctor(_: argparse.Namespace) -> int:
 
     print(f"coded-autonomous-qa {__version__} (python {sys.version.split()[0]})")
     line(sys.version_info >= (3, 11), "Python 3.11+")
-    line(True, f"data dir {s.data_dir}")
+    line(True, f"data dir {s.data_dir}" + (" (.qa-mcp project-local)" if s.data_dir.name == ".qa-mcp" else ""))
+    if s.data_dir.name == ".qa-mcp":
+        gi = s.data_dir / ".gitignore"
+        line(
+            gi.is_file(),
+            f".qa-mcp/.gitignore present ({'ignores all' if s.gitignore_all else 'ignores proofs/DB/logs'})",
+        )
     line(s.is_test_environment, f"environment '{s.environment}' is a test environment")
     line(bool(s.allowed_hosts), f"allowed hosts: {', '.join(s.allowed_hosts)}")
     line(

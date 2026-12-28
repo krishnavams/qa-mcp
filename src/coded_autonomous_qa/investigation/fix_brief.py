@@ -88,9 +88,11 @@ class FixBriefBuilder:
                     "1. Fix the root cause in the application repository (do not weaken checks or tests).",
                     "2. Ensure the defect was reproduced first (red): "
                     f"plan_bug_reproduction(investigation_id='{inv.id}') -> approve if needed -> run_bug_reproduction.",
-                    f"3. After deploying/restarting the fixed test app, call verify_fix(investigation_id='{inv.id}') "
+                    "3. After deploying/restarting the fixed test app, call "
+                    f"verify_regression_test(investigation_id='{inv.id}', ...) "
                     "to prove red -> fix -> green via an isolated server-established replay.",
-                    "4. Only treat the fix as verified when verify_fix returns 'not_reproducible_after_change'.",
+                    "4. Only treat the fix as verified when verify_regression_test returns "
+                    "'not_reproducible_after_change'.",
                 ],
             }
         )

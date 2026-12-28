@@ -94,7 +94,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `generate_regression_test` | discovery | `investigation_id`*, `host_test` | Propose a Python/Pytest regression test for a diagnosed investigation. Proposal-only: it is stored, never written into a repository, committed or overwritten. Code uses only names discovered in the configured POM/test directories (POM classes, locator keys, conftest fixtures); anything that cannot be grounded is listed under `limitations` and left as `# NOT GENERATED`; literal and secret values are never emitted. A ready proposal needs a person's approval (`coded-qa approve <approval_id>`), bound to its content hash. `host_test` ({code, title?}, max 20 KB) is optional untrusted input: it must parse, may not import os/sys/subprocess/network modules or call eval/exec/open, may not contain secret-like text, and any POM/fixture name that was not discovered keeps it from approval. |
 | `verify_regression_test` | execution | `investigation_id`*, `approval_id`*, `run_approval_id`, `new_attempt` | After the operator changed the system under test (outside QA-MCP), replay the recorded recipe through the existing engine (execution mode, test environments only) and compare the ORIGINAL, REPRODUCTION and VERIFICATION executions. Needs `approval_id`: the approved test proposal (hash must still match). If a step is not demonstrably read-only, the verification run's plan needs its own approval (`run_approval_id`). Verdict: still_reproducible | not_reproducible_after_change | inconclusive | blocked. A pass only counts as not_reproducible_after_change when the same recipe was shown to fail first and the server itself established the pass. The approved test code is not executed; the application is never modified. `new_attempt` starts another verification after a previous one finished. |
 | `export_investigation_report` | discovery | `investigation_id`* | Export the developer report for an investigation as Markdown and structured JSON, with these sections: defect, investigation, environment, original failure, evidence inventory, chronological timeline, reproduction outcome, root-cause hypotheses, supporting and contradicting evidence, regression-test proposal, verification outcome, remaining risks and unanswered questions. Built only from stored records; it shows each hypothesis, proposal and verdict at its recorded status and says what is still unknown. Both files are stored through the evidence store (hashed, linked to the defect); a changed investigation gets a new version and earlier exports are kept. The investigation itself is not changed. |
-| `export_fix_brief` | discovery | `investigation_id`* | Export a masked Markdown + JSON fix brief for any coding agent: classification, expected vs actual, server-observed facts, unknowns, proposed regression test, and the red -> fix -> green verify_fix loop. |
+| `export_fix_brief` | discovery | `investigation_id`* | Export a masked Markdown + JSON fix brief for any coding agent: classification, expected vs actual, server-observed facts, unknowns, proposed regression test, and the red -> fix -> green verify_regression_test loop. |
 
 ## Self-healing locators
 
@@ -116,6 +116,21 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | Tool | Tier | Parameters | Description |
 |---|---|---|---|
 | `assess_release_readiness` | discovery | `repo_path`*, `base`, `head`, `app_id`, `run_limit` | PR / diff-driven Release Readiness Gate. Combines read-only git diff, regression risk, impacted screens and business processes, latest scenario verdicts and blocking defects into a Go / Conditional Go / No-Go / Insufficient Evidence card (Markdown + JSON). |
+
+## Feature taxonomy and incremental graph
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `build_feature_graph` | discovery | `app_id`*, `home_screen_id`, `feature_hints` | Build or incrementally update the app's feature taxonomy & Home->Feature graph under <data_dir>/graph/ (e.g. .qa-mcp/graph/). Untouched modules, features, screens and components are preserved verbatim; removed items are marked 'stale' instead of deleted; every change bumps the version and saves JSON/MD/Mermaid. |
+| `upsert_feature_node` | discovery | `app_id`*, `feature_name`*, `module`, `screen_ids`, `component_ids`, `description`, `tags` | Add or update a single feature node in the incremental feature graph without changing any untouched module, feature, screen, or component. |
+| `get_feature_path` | discovery | `app_id`*, `feature_query`* | Return a feature's taxonomy breadcrumb, shortest observed navigation path from Home, and every linked component's full definition plus how to get/locate it (selector, vision description, POM ref, Home path). |
+
+## Workspace storage and memory
+
+| Tool | Tier | Parameters | Description |
+|---|---|---|---|
+| `get_storage_layout` | discovery | — | Report the .qa-mcp (or configured data_dir) folder layout: sizes/counts for proofs (HAR, screenshots, videos, traces, logs), SQLite memory, memory snapshots, feature graph, reports, and .gitignore status. |
+| `export_memory_snapshot` | discovery | `app_id`* | Write a masked JSON + Markdown memory snapshot of an application into <data_dir>/memory/. |
 
 ## Business process intelligence
 
@@ -171,6 +186,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 - `qa://processes/{process_id}` — A business process: steps, actors, Mermaid flow and state diagrams, facts vs claims.
 - `qa://runs/{run_id}/acceptance` — A run's execution outcome and business acceptance, with every outcome check.
 - `qa://applications/{app_id}/business-report` — Business QA report: process status, scenario coverage, latest verdicts, classified defects.
+- `qa://applications/{app_id}/feature-graph` — Feature taxonomy, Home->Feature shortest paths, component definitions & Mermaid graph.
 
 ## Prompts
 
