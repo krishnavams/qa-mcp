@@ -33,12 +33,14 @@ from coded_autonomous_qa.engines.context import EngineContext, result
 from coded_autonomous_qa.engines.evidence import EvidenceEngine, HostEvidenceItem
 from coded_autonomous_qa.engines.execution import ExecutionEngine
 from coded_autonomous_qa.engines.explorer import ExplorerEngine
+from coded_autonomous_qa.engines.feature_graph import FeatureGraphEngine
 from coded_autonomous_qa.engines.healing import LocatorHealingEngine
 from coded_autonomous_qa.engines.nl_testing import NaturalLanguageTestingEngine
 from coded_autonomous_qa.engines.regression import RegressionEngine
 from coded_autonomous_qa.engines.release_gate import ReleaseGateEngine
 from coded_autonomous_qa.engines.submission import SubmissionEngine
 from coded_autonomous_qa.engines.visual_a11y import VisualA11yEngine
+from coded_autonomous_qa.engines.workspace_memory import WorkspaceMemoryEngine
 from coded_autonomous_qa.investigation.fix_brief import FixBriefBuilder
 from coded_autonomous_qa.investigation.models import RecordKind, ReproductionPlan
 from coded_autonomous_qa.investigation.orchestrator import InvestigationEngine
@@ -137,6 +139,8 @@ class Services:
         self.visual_a11y = VisualA11yEngine(self.ctx)
         self.release_gate = ReleaseGateEngine(self.ctx, self.regression, self.reports)
         self.fix_brief = FixBriefBuilder(self.ctx)
+        self.feature_graph = FeatureGraphEngine(self.ctx)
+        self.workspace_memory = WorkspaceMemoryEngine(self.ctx)
 
 
 def _postgres_status(settings: Settings) -> list[dict[str, Any]]:
@@ -1165,9 +1169,63 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     @tool("discovery", RECORDING)
     def export_fix_brief(investigation_id: str) -> dict[str, Any]:
         """Export a masked Markdown + JSON fix brief for any coding agent: classification, expected vs actual,
-        server-observed facts, unknowns, proposed regression test, and the red -> fix -> green verify_fix loop."""
+        server-observed facts, unknowns, proposed regression test, and the red -> fix -> green
+        verify_regression_test loop."""
         inv = svc.repo.get_investigation(investigation_id)
         return svc.fix_brief.export(inv)
+
+    # ======================================================================
+    # Feature taxonomy & incremental graph, workspace storage & memory
+    # ======================================================================
+    @tool("discovery", RECORDING)
+    def build_feature_graph(
+        app_id: AppId,
+        home_screen_id: str | None = None,
+        feature_hints: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Build or incrementally update the app's feature taxonomy & Home->Feature graph under <data_dir>/graph/
+        (e.g. .qa-mcp/graph/). Untouched modules, features, screens and components are preserved verbatim; removed
+        items are marked 'stale' instead of deleted; every change bumps the version and saves JSON/MD/Mermaid."""
+        return svc.feature_graph.build(app_id, home_screen_id=home_screen_id, feature_hints=feature_hints)
+
+    @tool("discovery", RECORDING)
+    def upsert_feature_node(
+        app_id: AppId,
+        feature_name: str,
+        module: str | None = None,
+        screen_ids: list[str] | None = None,
+        component_ids: list[str] | None = None,
+        description: str = "",
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Add or update a single feature node in the incremental feature graph without changing any untouched
+        module, feature, screen, or component."""
+        return svc.feature_graph.upsert_feature(
+            app_id,
+            feature_name,
+            module=module,
+            screen_ids=screen_ids,
+            component_ids=component_ids,
+            description=description,
+            tags=tags,
+        )
+
+    @tool("discovery", READ_ONLY)
+    def get_feature_path(app_id: AppId, feature_query: str) -> dict[str, Any]:
+        """Return a feature's taxonomy breadcrumb, shortest observed navigation path from Home, and every linked
+        component's full definition plus how to get/locate it (selector, vision description, POM ref, Home path)."""
+        return svc.feature_graph.get_feature_path(app_id, feature_query)
+
+    @tool("discovery", READ_ONLY)
+    def get_storage_layout() -> dict[str, Any]:
+        """Report the .qa-mcp (or configured data_dir) folder layout: sizes/counts for proofs (HAR, screenshots,
+        videos, traces, logs), SQLite memory, memory snapshots, feature graph, reports, and .gitignore status."""
+        return svc.workspace_memory.storage_layout()
+
+    @tool("discovery", RECORDING)
+    def export_memory_snapshot(app_id: AppId) -> dict[str, Any]:
+        """Write a masked JSON + Markdown memory snapshot of an application into <data_dir>/memory/."""
+        return svc.workspace_memory.export_memory_snapshot(app_id)
 
     @tool("discovery", READ_ONLY)
     def get_server_status() -> dict[str, Any]:
@@ -1312,6 +1370,14 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     def business_report_resource(app_id: str) -> str:
         return svc.reports.report(app_id)["markdown"]
 
+    @mcp.resource(
+        "qa://applications/{app_id}/feature-graph",
+        mime_type="text/markdown",
+        description="Feature taxonomy, Home->Feature shortest paths, component definitions & Mermaid graph.",
+    )
+    def feature_graph_resource(app_id: str) -> str:
+        return svc.feature_graph.markdown(app_id)
+
     # ======================================================================
     # Prompts
     # ======================================================================
@@ -1413,8 +1479,8 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             "2. Fix the root cause in the application repository without weakening tests or checks.\n"
             "3. Ensure the failure was reproduced first (red): plan_bug_reproduction -> approve if needed -> "
             "run_bug_reproduction.\n"
-            "4. After deploying/restarting the fixed test environment, call verify_fix(investigation_id). "
-            "Only report the defect fixed when verify_fix returns 'not_reproducible_after_change'."
+            "4. After deploying/restarting the fixed test environment, call verify_regression_test(investigation_id, "
+            "...). Only report the defect fixed when verify_regression_test returns 'not_reproducible_after_change'."
         )
 
     if svc.settings.permission_mode is PermissionMode.DISCOVERY:

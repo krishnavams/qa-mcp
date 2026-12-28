@@ -140,7 +140,7 @@ class TestFixBrief:
         assert out["execution_state"] == "analyzed"
         assert out["brief"]["classification"] == "probable_defect"
         assert out["brief"]["server_observed_facts"]
-        assert any("verify_fix" in step for step in out["brief"]["verification_loop"])
+        assert any("verify_regression_test" in step for step in out["brief"]["verification_loop"])
         assert Path(out["report_path"]).is_file()
         assert Path(out["json_path"]).is_file()
         assert "## Red -> Fix -> Green verification loop" in out["markdown"]

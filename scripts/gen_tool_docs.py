@@ -110,6 +110,14 @@ ENGINES = [
     ),
     ("Release readiness gate", ["assess_release_readiness"]),
     (
+        "Feature taxonomy and incremental graph",
+        ["build_feature_graph", "upsert_feature_node", "get_feature_path"],
+    ),
+    (
+        "Workspace storage and memory",
+        ["get_storage_layout", "export_memory_snapshot"],
+    ),
+    (
         "Business process intelligence",
         [
             "register_business_actor",
