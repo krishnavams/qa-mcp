@@ -35,10 +35,35 @@ def _paeth(a: int, b: int, c: int) -> int:
     return b if pb <= pc else c
 
 
-def decode_png_rgb(path: Path) -> tuple[int, int, bytes] | None:
-    """Decode a non-interlaced 8-bit RGB or RGBA PNG into ``(width, height, rgb_bytes)``.
+def _validate_png_header(path: Path) -> tuple[int, int]:
+    """Verify PNG signature and valid IHDR chunk; raise SafetyError for non-PNG or corrupt images."""
+    if path.stat().st_size > MAX_PNG_BYTES:
+        raise SafetyError("Image exceeds the 25 MB limit.", code="file_too_large")
+    raw = path.read_bytes()
+    if not raw.startswith(PNG_SIG) or len(raw) < 33:
+        raise SafetyError(f"File '{path.name}' is not a valid PNG image.", code="invalid_image")
+    length = struct.unpack(">I", raw[8:12])[0]
+    ctype = raw[12:16]
+    if ctype != b"IHDR" or length < 13 or len(raw) < 16 + length:
+        raise SafetyError(f"File '{path.name}' has a malformed PNG header.", code="invalid_image")
+    width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", raw[16:29])
+    if (
+        width <= 0
+        or height <= 0
+        or comp != 0
+        or filt != 0
+        or interlace not in (0, 1)
+        or bit_depth not in (1, 2, 4, 8, 16)
+        or color_type not in (0, 2, 3, 4, 6)
+    ):
+        raise SafetyError(f"File '{path.name}' has invalid PNG header dimensions or encoding.", code="invalid_image")
+    return width, height
 
-    Returns ``None`` if the file is not a supported PNG format (e.g. interlaced, indexed palette, 16-bit, or non-PNG).
+
+def decode_png_rgb(path: Path) -> tuple[int, int, bytes] | None:
+    """Decode a non-interlaced 8-bit PNG (grayscale, RGB, indexed PLTE, gray+alpha, or RGBA) into ``(w, h, rgb_bytes)``.
+
+    Returns ``None`` if the PNG uses an encoding not supported for pixel diff (e.g. interlaced or <8/16-bit depth).
     """
     if path.stat().st_size > MAX_PNG_BYTES:
         return None
@@ -48,20 +73,27 @@ def decode_png_rgb(path: Path) -> tuple[int, int, bytes] | None:
     pos = 8
     width = height = bit_depth = color_type = interlace = 0
     idat = bytearray()
+    plte = b""
     while pos + 8 <= len(raw):
         length = struct.unpack(">I", raw[pos : pos + 4])[0]
         ctype = raw[pos + 4 : pos + 8]
+        if pos + 12 + length > len(raw):
+            return None
         data = raw[pos + 8 : pos + 8 + length]
         pos += 12 + length
         if ctype == b"IHDR" and len(data) >= 13:
             width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", data[:13])
+        elif ctype == b"PLTE":
+            plte = data
         elif ctype == b"IDAT":
             idat.extend(data)
         elif ctype == b"IEND":
             break
-    if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0 or color_type not in (2, 6):
+    if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0 or color_type not in (0, 2, 3, 4, 6):
         return None
-    bpp = 3 if color_type == 2 else 4
+    if color_type == 3 and len(plte) < 3:
+        return None
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
     stride = width * bpp
     try:
         inflated = zlib.decompress(bytes(idat))
@@ -94,17 +126,64 @@ def decode_png_rgb(path: Path) -> tuple[int, int, bytes] | None:
             else:
                 return None
             recon[dst_off + i] = out
-    if bpp == 3:
+    if color_type == 2:
         return width, height, bytes(recon)
-    # Strip alpha channel to RGB for consistent pixel comparison
     rgb = bytearray(width * height * 3)
     j = 0
-    for i in range(0, len(recon), 4):
-        rgb[j] = recon[i]
-        rgb[j + 1] = recon[i + 1]
-        rgb[j + 2] = recon[i + 2]
-        j += 3
+    if color_type == 6:
+        for i in range(0, len(recon), 4):
+            rgb[j] = recon[i]
+            rgb[j + 1] = recon[i + 1]
+            rgb[j + 2] = recon[i + 2]
+            j += 3
+    elif color_type == 0:
+        for g in recon:
+            rgb[j] = rgb[j + 1] = rgb[j + 2] = g
+            j += 3
+    elif color_type == 4:
+        for i in range(0, len(recon), 2):
+            g = recon[i]
+            rgb[j] = rgb[j + 1] = rgb[j + 2] = g
+            j += 3
+    else:  # color_type == 3 (indexed palette)
+        max_idx = (len(plte) // 3) - 1
+        for idx in recon:
+            if idx > max_idx:
+                return None
+            p = idx * 3
+            rgb[j] = plte[p]
+            rgb[j + 1] = plte[p + 1]
+            rgb[j + 2] = plte[p + 2]
+            j += 3
     return width, height, bytes(rgb)
+
+
+def _validate_mask_regions(mask_regions: list[dict[str, Any]] | None) -> list[dict[str, int]]:
+    if not mask_regions:
+        return []
+    validated: list[dict[str, int]] = []
+    for i, region in enumerate(mask_regions):
+        if not isinstance(region, dict) or not {"x", "y", "width", "height"} <= set(region):
+            raise SafetyError(
+                f"mask_regions[{i}] must be a dict with integer keys x, y, width, height.",
+                code="invalid_mask_region",
+            )
+        clean: dict[str, int] = {}
+        for k in ("x", "y", "width", "height"):
+            v = region[k]
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise SafetyError(
+                    f"mask_regions[{i}].{k} must be an integer.",
+                    code="invalid_mask_region",
+                )
+            clean[k] = v
+        if clean["x"] < 0 or clean["y"] < 0 or clean["width"] <= 0 or clean["height"] <= 0:
+            raise SafetyError(
+                f"mask_regions[{i}] must have x >= 0, y >= 0, width > 0, height > 0.",
+                code="invalid_mask_region",
+            )
+        validated.append(clean)
+    return validated
 
 
 def _in_mask(x: int, y: int, masks: list[dict[str, int]]) -> bool:
@@ -119,13 +198,24 @@ def diff_images(
     channel_tolerance: int = 8,
 ) -> dict[str, Any]:
     """Compare two PNG images pixel-by-pixel (with optional mask rectangles); fall back to SHA-256 otherwise."""
+    masks = _validate_mask_regions(mask_regions)
+    _validate_png_header(baseline)
+    _validate_png_header(current)
     b_sha = hashlib.sha256(baseline.read_bytes()).hexdigest()
     c_sha = hashlib.sha256(current.read_bytes()).hexdigest()
     if b_sha == c_sha:
         return {"method": "sha256_exact", "diff_ratio": 0.0, "changed_pixels": 0, "total_pixels": None}
     b_img, c_img = decode_png_rgb(baseline), decode_png_rgb(current)
     if b_img is None or c_img is None:
-        return {"method": "sha256_only", "diff_ratio": 1.0, "changed_pixels": None, "total_pixels": None}
+        out: dict[str, Any] = {
+            "method": "sha256_only",
+            "diff_ratio": 1.0,
+            "changed_pixels": None,
+            "total_pixels": None,
+        }
+        if masks:
+            out["mask_applied"] = False
+        return out
     bw, bh, brgb = b_img
     cw, ch, crgb = c_img
     if (bw, bh) != (cw, ch):
@@ -135,7 +225,6 @@ def diff_images(
             "baseline_size": [bw, bh],
             "current_size": [cw, ch],
         }
-    masks = [m for m in (mask_regions or []) if {"x", "y", "width", "height"} <= set(m)]
     changed = 0
     total = 0
     for y in range(bh):
@@ -187,9 +276,9 @@ class VisualA11yEngine:
             raise SafetyError(f"Screen {screen_id} does not belong to application '{app.name}'.", code="foreign_screen")
         if not 0.0 <= threshold <= 1.0:
             raise SafetyError("threshold must be between 0.0 and 1.0.", code="invalid_threshold")
+        _validate_mask_regions(mask_regions)
         current = resolve_readable_path(image_path, self.ctx.settings)
-        if current.stat().st_size > MAX_PNG_BYTES:
-            raise SafetyError("Image exceeds the 25 MB limit.", code="file_too_large")
+        _validate_png_header(current)
         baseline = self._baseline_path(app.id, screen.id)
         if save_baseline:
             baseline.parent.mkdir(parents=True, exist_ok=True)
@@ -298,7 +387,9 @@ class VisualA11yEngine:
                 )
 
         for c in obs.controls:
-            if not (c.label or "").strip():
+            label_text = (c.label or "").strip()
+            label_low = label_text.lower()
+            if not label_text:
                 add(
                     "critical",
                     "4.1.2",
@@ -307,13 +398,30 @@ class VisualA11yEngine:
                     f"Interactive {c.kind} has no accessible label or text.",
                     "Provide visible button/link text or an aria-label attribute.",
                 )
-            elif (c.label or "").strip().lower() in {"click here", "here", "more", "read more", "submit"}:
+            elif c.kind == "link" and label_low in {
+                "click here",
+                "here",
+                "more",
+                "read more",
+                "learn more",
+                "submit",
+                "link",
+            }:
                 add(
                     "minor",
                     "2.4.4",
                     "generic-control-label",
-                    c.label,
-                    f"Control label '{c.label}' is generic out of context.",
+                    label_text,
+                    f"Link label '{label_text}' is generic out of context.",
+                    "Use a descriptive link text describing the destination or action.",
+                )
+            elif c.kind != "link" and label_low in {"click here", "here", "more", "read more"}:
+                add(
+                    "minor",
+                    "2.4.6",
+                    "generic-control-label",
+                    label_text,
+                    f"Control label '{label_text}' is generic out of context.",
                     "Use a label describing the action (e.g. 'Submit loan application').",
                 )
 

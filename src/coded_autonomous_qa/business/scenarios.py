@@ -37,7 +37,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from pydantic import ValidationError
 
@@ -989,7 +989,7 @@ class _CaseBuilder:
     def _fill(self, check: OutcomeCheck, pstep: ProcessStep) -> OutcomeCheck | None:
         values = {f.name: v for vals in self.values.values() for f, v in vals}
 
-        def sub(text: str, *, escape_regex: bool = False) -> str:
+        def sub(text: str, *, escape_regex: bool = False, url_encode: bool = False) -> str:
             def one(m: re.Match[str]) -> str:
                 key = m.group(1)
                 if key == "token":
@@ -1003,6 +1003,8 @@ class _CaseBuilder:
                     if name not in values:
                         raise LookupError(f"{{field:{name}}} (the scenario fills no field '{name}')")
                     val = values[name]
+                if url_encode:
+                    return quote(val, safe="")
                 return re.escape(val) if escape_regex else val
 
             return _PLACEHOLDER.sub(one, text)
@@ -1019,7 +1021,11 @@ class _CaseBuilder:
                 ("expect", "value"),
             ):
                 if data.get(outer) and isinstance(data[outer].get(inner), str):
-                    data[outer][inner] = sub(data[outer][inner], escape_regex=is_regex and outer == "expect")
+                    data[outer][inner] = sub(
+                        data[outer][inner],
+                        escape_regex=is_regex and outer == "expect",
+                        url_encode=outer == "api" and inner == "url",
+                    )
             return OutcomeCheck.model_validate(data)
         except (LookupError, ValidationError) as missing:
             self.limit(f"Check '{check.description}' of '{pstep.name}' is left out: it uses {missing}.")
@@ -1038,6 +1044,8 @@ class _CaseBuilder:
         update: dict[str, Any] = {"description": _clip(f"Not: {check.description}", 1000)}
         if check.expect is not None:
             update["expect"] = check.expect.model_copy(update={"op": INVERSE_OP[check.expect.op]})
+        if check.source is OutcomeSource.API_GET and check.api is not None and check.api.expected_status != 404:
+            update["api"] = check.api.model_copy(update={"expected_status": None, "not_found_as_absent": True})
         return OutcomeCheck.model_validate(check.model_copy(update=update).model_dump())
 
     def finish(

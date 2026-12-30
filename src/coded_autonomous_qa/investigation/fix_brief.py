@@ -39,11 +39,39 @@ class FixBriefBuilder:
         ][:12]
         unknowns = [m.get("impact") or m.get("kind") for m in (analysis.get("missing_evidence") or [])][:10]
         business = analysis.get("business")
+        warnings: list[str] = []
+        if not analysis:
+            warnings.append(
+                "Evidence analysis has not been run yet "
+                f"(run analyze_failure_evidence(investigation_id='{inv.id}') first)."
+            )
+        if not rc:
+            warnings.append(
+                "Root-cause hypotheses have not been generated yet (classification below is an unverified default)."
+            )
+        prop_info = inv.summary.get("test_proposal") or {}
+        approval_id = prop_info.get("approval_id")
+        if approval_id:
+            verify_step = (
+                f"3. After deploying/restarting the fixed test app, approve the regression test "
+                f"(`coded-qa approve {approval_id}`) if still pending, then call "
+                f"verify_regression_test(investigation_id='{inv.id}', approval_id='{approval_id}', ...) "
+                "to prove red -> fix -> green via an isolated server-established replay."
+            )
+        else:
+            verify_step = (
+                "3. Generate and approve a regression test "
+                f"(generate_regression_test(investigation_id='{inv.id}') -> coded-qa approve <approval_id>), "
+                "then after deploying/restarting the fixed test app call "
+                f"verify_regression_test(investigation_id='{inv.id}', approval_id='<approval_id>', ...) "
+                "to prove red -> fix -> green via an isolated server-established replay."
+            )
 
         brief: dict[str, Any] = mask_value(
             {
                 "generated_at": utcnow(),
                 "investigation_id": inv.id,
+                "warnings": warnings,
                 "defect": {
                     "id": defect.id,
                     "title": defect.title,
@@ -77,6 +105,7 @@ class FixBriefBuilder:
                         "test_name": test_prop.get("test_name"),
                         "code": test_prop.get("code"),
                         "limitations": test_prop.get("limitations", []),
+                        "approval_id": approval_id,
                     }
                     if test_prop
                     else None
@@ -88,9 +117,7 @@ class FixBriefBuilder:
                     "1. Fix the root cause in the application repository (do not weaken checks or tests).",
                     "2. Ensure the defect was reproduced first (red): "
                     f"plan_bug_reproduction(investigation_id='{inv.id}') -> approve if needed -> run_bug_reproduction.",
-                    "3. After deploying/restarting the fixed test app, call "
-                    f"verify_regression_test(investigation_id='{inv.id}', ...) "
-                    "to prove red -> fix -> green via an isolated server-established replay.",
+                    verify_step,
                     "4. Only treat the fix as verified when verify_regression_test returns "
                     "'not_reproducible_after_change'.",
                 ],
@@ -124,6 +151,8 @@ def _render_markdown(b: dict[str, Any]) -> str:
     ]
     if b["competing_classifications"]:
         lines.append(f"- Competing classifications: {', '.join(b['competing_classifications'])}")
+    if b.get("warnings"):
+        lines += ["", "## Warnings", ""] + [f"- {w}" for w in b["warnings"]]
     lines += [
         "",
         "## Expected vs Actual",
@@ -149,6 +178,10 @@ def _render_markdown(b: dict[str, Any]) -> str:
         lines += [f"- {u}" for u in b["unknowns_and_missing_evidence"]]
     if prop := b["regression_test_proposal"]:
         lines += ["", "## Proposed regression test (do not commit blindly — review first)", ""]
+        if prop.get("approval_id"):
+            lines.append(
+                f"- Approval ID: `{prop['approval_id']}` (approve via `coded-qa approve {prop['approval_id']}`)"
+            )
         if prop.get("code"):
             lines += ["```python", prop["code"].rstrip(), "```"]
         if prop.get("limitations"):

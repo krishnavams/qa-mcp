@@ -101,6 +101,26 @@ def _bfs_paths(home_id: str | None, edges: list[NavigationEdge]) -> dict[str, li
     return paths
 
 
+def _pick_entry_screen(sids: list[str], paths: dict[str, list[dict[str, Any]]]) -> str | None:
+    """Pick the screen reachable from Home in the fewest observed steps (tie-break by id)."""
+    reachable = [s for s in sids if s in paths]
+    if reachable:
+        return min(reachable, key=lambda sid: (len(paths[sid]), sid))
+    return sids[0] if sids else None
+
+
+def _unique_fid(base_slug: str, taken: dict[str, Any], suffix_seed: str) -> str:
+    fid = f"feat:{base_slug}"
+    if fid not in taken:
+        return fid
+    return f"feat:{base_slug[:40]}-{_slug(suffix_seed, 7)}"
+
+
+def _md_cell(value: Any) -> str:
+    cleaned = re.sub(r"[\r\n\t]+", " ", "" if value is None else str(value))
+    return cleaned.replace("|", "\\|").strip()
+
+
 def _component_definition(
     comp: Component,
     screen: Screen,
@@ -110,10 +130,19 @@ def _component_definition(
 ) -> dict[str, Any]:
     d = dict(comp.data or {})
     pom_refs = []
+    cand_names = {
+        re.sub(r"[^a-z0-9]+", "_", str(v).lower()).strip("_")
+        for v in (d.get("name"), d.get("label"), d.get("test_id"), comp.name)
+        if v
+    }
+    sel = str(d.get("selector") or "").strip()
     for pom in poms_by_screen.get(screen.id, []):
         for key, loc in pom.locators.items():
-            target = str(d.get("selector") or d.get("name") or comp.name).lower()
-            if key.lower() == target.replace(" ", "_") or (d.get("selector") and str(d["selector"]) in loc):
+            key_norm = re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_")
+            loc_str = str(loc)
+            name_hit = key_norm in cand_names or any(key_norm.startswith(f"{n}_") for n in cand_names if len(n) >= 3)
+            sel_hit = bool(sel) and (sel == loc_str or sel in loc_str)
+            if name_hit or sel_hit:
                 pom_refs.append(
                     {"pom_class": pom.class_name, "file_path": pom.file_path, "locator_key": key, "value": loc}
                 )
@@ -282,7 +311,9 @@ class FeatureGraphEngine:
 
         for sc in screens:
             mod = _module_of(sc.url)
-            fresh_modules.setdefault(mod, {"id": f"mod:{mod}", "name": mod, "screen_ids": [], "feature_ids": []})
+            fresh_modules.setdefault(
+                mod, {"id": f"mod:{mod}", "name": mod, "screen_ids": [], "feature_ids": [], "status": "active"}
+            )
             fresh_modules[mod]["screen_ids"].append(sc.id)
             hp = paths.get(sc.id)
             sc_comps = comp_by_screen.get(sc.id, [])
@@ -307,12 +338,12 @@ class FeatureGraphEngine:
 
         # Derive features from BusinessProcesses first (richest semantics)
         for p in processes:
-            fid = f"feat:{_slug(p.name)}"
+            fid = _unique_fid(_slug(p.name), fresh_features, p.id)
             mod = p.modules[0].lower() if p.modules else "general"
             sids = sorted({st.screen_id for st in p.steps if st.screen_id})
             cids = sorted({cid for st in p.steps for cid in st.component_ids})
             rids = sorted({rid for st in p.steps for rid in st.rule_ids})
-            target_screen = next((s for s in sids if s in paths), sids[0] if sids else None)
+            target_screen = _pick_entry_screen(sids, paths)
             fresh_features[fid] = {
                 "id": fid,
                 "name": p.name,
@@ -331,18 +362,17 @@ class FeatureGraphEngine:
                 "verification_status": p.status.value,
                 "status": "active",
             }
-            fresh_modules.setdefault(mod, {"id": f"mod:{mod}", "name": mod, "screen_ids": [], "feature_ids": []})
-            fresh_modules[mod]["feature_ids"].append(fid)
 
         # Derive additional features from discovered workflows not already covered by a process
         covered_screens = {sid for f in fresh_features.values() for sid in f["screen_ids"]}
         for wf in workflows:
-            fid = f"feat:{_slug(wf.name)}"
-            if fid in fresh_features:
+            base_fid = f"feat:{_slug(wf.name)}"
+            if base_fid in fresh_features and fresh_features[base_fid].get("origin") == "business_process":
                 continue
+            fid = _unique_fid(_slug(wf.name), fresh_features, wf.id)
             sids = [sid for sid in wf.screen_ids if sid in screen_by_id]
             mod = _module_of(screen_by_id[sids[0]].url) if sids else "general"
-            target_screen = next((s for s in sids if s in paths), sids[0] if sids else None)
+            target_screen = _pick_entry_screen(sids, paths)
             fresh_features[fid] = {
                 "id": fid,
                 "name": wf.name,
@@ -361,16 +391,12 @@ class FeatureGraphEngine:
                 "status": "active",
             }
             covered_screens.update(sids)
-            fresh_modules.setdefault(mod, {"id": f"mod:{mod}", "name": mod, "screen_ids": [], "feature_ids": []})
-            fresh_modules[mod]["feature_ids"].append(fid)
 
         # Ensure every remaining observed screen maps to at least one screen-level feature node
         for sc in screens:
             if sc.id in covered_screens:
                 continue
-            fid = f"feat:{_slug(sc.name)}"
-            if fid in fresh_features:
-                continue
+            fid = _unique_fid(_slug(sc.name), fresh_features, sc.id)
             mod = _module_of(sc.url)
             fresh_features[fid] = {
                 "id": fid,
@@ -388,8 +414,44 @@ class FeatureGraphEngine:
                 "verification_status": "observed",
                 "status": "active",
             }
-            fresh_modules.setdefault(mod, {"id": f"mod:{mod}", "name": mod, "screen_ids": [], "feature_ids": []})
-            fresh_modules[mod]["feature_ids"].append(fid)
+
+        # Preserve manual upsert_feature enrichments (module, description, tags, pinned screens/components)
+        old = existing or {"modules": {}, "features": {}, "screens": {}, "components": {}, "version": 0}
+        old_features = old.get("features") or {}
+        for fid, derived in list(fresh_features.items()):
+            prev = old_features.get(fid)
+            if not prev or prev.get("origin") != "user_declared":
+                continue
+            merged_sids = sorted(
+                {*derived["screen_ids"], *(sid for sid in (prev.get("screen_ids") or []) if sid in screen_by_id)}
+            )
+            merged_cids = sorted(
+                {
+                    *derived["component_ids"],
+                    *(cid for cid in (prev.get("component_ids") or []) if cid in fresh_components),
+                }
+            )
+            merged_rids = sorted(
+                {*derived["rule_ids"], *(rid for sid in merged_sids for rid in fresh_screens[sid]["rule_ids"])}
+            )
+            target_screen = _pick_entry_screen(merged_sids, paths)
+            updated_node = {
+                **derived,
+                "name": prev.get("name") or derived["name"],
+                "module": prev.get("module") or derived["module"],
+                "origin": "user_declared",
+                "description": prev.get("description") or derived["description"],
+                "screen_ids": merged_sids,
+                "component_ids": merged_cids,
+                "rule_ids": merged_rids,
+                "entry_screen_id": target_screen,
+                "reachable_from_home": bool(target_screen and target_screen in paths),
+                "home_path": paths.get(target_screen or "", []),
+                "home_path_readable": self._readable_path(home, paths.get(target_screen or ""), screen_by_id),
+            }
+            if "tags" in prev:
+                updated_node["tags"] = list(prev["tags"])
+            fresh_features[fid] = updated_node
 
         # Optional explicit feature hints from the caller
         for hint in feature_hints or []:
@@ -402,8 +464,8 @@ class FeatureGraphEngine:
             cids = list(hint.get("component_ids") or [])
             if not cids and sids:
                 cids = sorted(cid for sid in sids for cid in fresh_screens[sid]["component_ids"])
-            target_screen = next((s for s in sids if s in paths), sids[0] if sids else None)
-            fresh_features[fid] = {
+            target_screen = _pick_entry_screen(sids, paths)
+            hint_node: dict[str, Any] = {
                 "id": fid,
                 "name": fname,
                 "module": mod,
@@ -419,24 +481,33 @@ class FeatureGraphEngine:
                 "verification_status": "inferred",
                 "status": "active",
             }
-            fresh_modules.setdefault(mod, {"id": f"mod:{mod}", "name": mod, "screen_ids": [], "feature_ids": []})
-            if fid not in fresh_modules[mod]["feature_ids"]:
-                fresh_modules[mod]["feature_ids"].append(fid)
+            if hint.get("tags"):
+                hint_node["tags"] = sorted({str(t) for t in hint["tags"]})
+            fresh_features[fid] = hint_node
+
+        # Preserve manually declared features even when build() runs later, then derive modules across all active ones
+        merged_features, f_diff = _merge_bucket(
+            old_features,
+            fresh_features,
+            label="features",
+            now=now,
+            preserve_unseen_as_active=True,
+        )
+        for feat in merged_features.values():
+            if feat.get("status") == "stale":
+                continue
+            mod = feat["module"]
+            mod_entry = fresh_modules.setdefault(
+                mod, {"id": f"mod:{mod}", "name": mod, "screen_ids": [], "feature_ids": [], "status": "active"}
+            )
+            mod_entry["feature_ids"].append(feat["id"])
+            mod_entry["screen_ids"].extend(sid for sid in feat.get("screen_ids", []) if sid in fresh_screens)
 
         # Normalize module lists for deterministic hashing
         for m in fresh_modules.values():
             m["screen_ids"] = sorted(set(m["screen_ids"]))
             m["feature_ids"] = sorted(set(m["feature_ids"]))
 
-        old = existing or {"modules": {}, "features": {}, "screens": {}, "components": {}, "version": 0}
-        # Preserve manually declared features even when build() runs later
-        merged_features, f_diff = _merge_bucket(
-            old.get("features") or {},
-            fresh_features,
-            label="features",
-            now=now,
-            preserve_unseen_as_active=True,
-        )
         merged_modules, m_diff = _merge_bucket(old.get("modules") or {}, fresh_modules, label="modules", now=now)
         merged_screens, s_diff = _merge_bucket(old.get("screens") or {}, fresh_screens, label="screens", now=now)
         merged_components, c_diff = _merge_bucket(
@@ -541,9 +612,21 @@ class FeatureGraphEngine:
         home = _pick_home_screen(screens, graph.get("home_screen_id"))
         paths = _bfs_paths(home.id if home else None, edges)
 
-        sids = [sid for sid in (screen_ids or []) if sid in screen_by_id]
-        if screen_ids and not sids:
-            raise SafetyError("None of the provided screen_ids exists in this application.", code="invalid_reference")
+        unknown_screens = [sid for sid in (screen_ids or []) if sid not in screen_by_id]
+        if unknown_screens:
+            raise SafetyError(
+                f"Unknown screen_ids for this application: {', '.join(unknown_screens)}.",
+                code="invalid_reference",
+            )
+        sids = list(dict.fromkeys(screen_ids or []))
+        if component_ids:
+            valid_cids = {c.id for c in repo.list_components(app.id)}
+            unknown_comps = [cid for cid in component_ids if cid not in valid_cids]
+            if unknown_comps:
+                raise SafetyError(
+                    f"Unknown component_ids for this application: {', '.join(unknown_comps)}.",
+                    code="invalid_reference",
+                )
 
         fid = f"feat:{_slug(feature_name)}"
         prev = graph["features"].get(fid)
@@ -559,7 +642,7 @@ class FeatureGraphEngine:
                 or []
             )
         )
-        target_screen = next((s for s in merged_sids if s in paths), merged_sids[0] if merged_sids else None)
+        target_screen = _pick_entry_screen(merged_sids, paths)
         node = mask_value(
             {
                 "id": fid,
@@ -585,9 +668,14 @@ class FeatureGraphEngine:
         unchanged = prev is not None and prev.get("content_hash") == digest
         if not unchanged:
             graph["features"][fid] = {**node, "content_hash": digest, "updated_at": now}
+            for other_key, other_mod in graph["modules"].items():
+                if other_key != mod and fid in (other_mod.get("feature_ids") or []):
+                    other_mod["feature_ids"] = [x for x in other_mod["feature_ids"] if x != fid]
             mod_entry = graph["modules"].setdefault(
                 mod, {"id": f"mod:{mod}", "name": mod, "screen_ids": [], "feature_ids": [], "status": "active"}
             )
+            mod_entry["status"] = "active"
+            mod_entry.pop("stale_since", None)
             mod_entry["feature_ids"] = sorted({*mod_entry.get("feature_ids", []), fid})
             mod_entry["screen_ids"] = sorted({*mod_entry.get("screen_ids", []), *merged_sids})
             graph["version"] += 1
@@ -637,6 +725,20 @@ class FeatureGraphEngine:
                 matches=[],
                 available_features=sorted(f["name"] for f in graph["features"].values()),
             )
+
+        def _match_rank(f: dict[str, Any]) -> tuple[int, int, str]:
+            fid_l = f["id"].lower()
+            name_l = f["name"].lower()
+            stale_rank = 1 if f.get("status") == "stale" else 0
+            if q in (fid_l, name_l):
+                tier = 0
+            elif name_l.startswith(q) or fid_l.startswith(q):
+                tier = 1
+            else:
+                tier = 2
+            return (stale_rank, tier, name_l)
+
+        matches.sort(key=_match_rank)
         feat = matches[0]
         comps = [graph["components"][cid] for cid in feat.get("component_ids", []) if cid in graph["components"]]
         screens = [graph["screens"][sid] for sid in feat.get("screen_ids", []) if sid in graph["screens"]]
@@ -733,8 +835,9 @@ def render_feature_graph_markdown(graph: dict[str, Any]) -> str:
     ]
     for f in sorted(graph["features"].values(), key=lambda x: (x["module"], x["name"])):
         lines.append(
-            f"| {f['module']} | {f['name']} | {'yes' if f['reachable_from_home'] else 'no'} | "
-            f"{f['home_path_readable']} | {len(f.get('component_ids', []))} | {f['verification_status']} |"
+            f"| {_md_cell(f['module'])} | {_md_cell(f['name'])} | {'yes' if f['reachable_from_home'] else 'no'} | "
+            f"{_md_cell(f['home_path_readable'])} | {len(f.get('component_ids', []))} | "
+            f"{_md_cell(f['verification_status'])} |"
         )
     lines += [
         "",
@@ -749,8 +852,9 @@ def render_feature_graph_markdown(graph: dict[str, Any]) -> str:
         pom = ", ".join(f"{p['pom_class']}.{p['locator_key']}" for p in how.get("pom_refs", [])) or "-"
         cons = ", ".join(f"{k}={v}" for k, v in (defn.get("constraints") or {}).items()) or "-"
         lines.append(
-            f"| {c['name']} | {c['screen_name']} | {defn.get('type', '-')} | "
-            f"`{how.get('selector') or '-'}` | {pom} | {cons} | {c.get('status', 'active')} |"
+            f"| {_md_cell(c['name'])} | {_md_cell(c['screen_name'])} | {_md_cell(defn.get('type', '-'))} | "
+            f"`{_md_cell(how.get('selector') or '-')}` | {_md_cell(pom)} | {_md_cell(cons)} | "
+            f"{_md_cell(c.get('status', 'active'))} |"
         )
     lines += [
         "",

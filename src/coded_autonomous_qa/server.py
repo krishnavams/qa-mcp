@@ -1126,6 +1126,12 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         proposal to 'verified' without independent server execution."""
         return svc.healing.record_outcome(app_id, proposal_id, status, verification="host_reported", note=note)
 
+    @tool("execution", EXECUTION)
+    def verify_locator_heal(app_id: AppId, proposal_id: str) -> dict[str, Any]:
+        """Independently verify a proposed replacement locator on the live page using a direct browser engine
+        (execution mode, test environments only; requires playwright or selenium)."""
+        return svc.healing.verify_proposal(app_id, proposal_id)
+
     @tool("discovery", READ_ONLY)
     def list_locator_heal_history(app_id: AppId, limit: Annotated[int, Field(ge=1, le=200)] = 50) -> dict[str, Any]:
         """Audit trail of locator-heal proposals and outcomes for an application."""

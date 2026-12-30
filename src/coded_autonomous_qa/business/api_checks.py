@@ -123,7 +123,8 @@ def _fetch_once(url: str, headers: dict[str, str], settings: Settings) -> tuple[
             status = int(getattr(resp, "status", resp.getcode()))
             body = resp.read(MAX_API_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read(MAX_API_BYTES + 1)
+        status = int(exc.code)
+        body = exc.read(MAX_API_BYTES + 1)
     if len(body) > MAX_API_BYTES:
         raise ValueError(f"response exceeded {MAX_API_BYTES} bytes")
     return status, body
@@ -186,20 +187,37 @@ def run_api_check(api: ApiCheck, expect: Expectation, settings: Settings) -> dic
                 "reason_code": "api_error",
             }
         else:
-            if api.expected_status is not None and status != api.expected_status:
-                last = {
-                    "verdict": A.REJECTED,
-                    "expected": f"HTTP {api.expected_status}; {expected}",
-                    "observed": f"HTTP {status}",
-                    "reason": f"expected HTTP {api.expected_status}, got HTTP {status}",
-                }
-            elif status >= 500:
+            if status == 404 and api.not_found_as_absent:
+                if expect.op in (ExpectOp.ABSENT, ExpectOp.NOT_EQUALS, ExpectOp.NOT_MATCHES) or (
+                    expect.op is ExpectOp.COUNT_EQUALS and str(expect.value) == "0"
+                ):
+                    last = {
+                        "verdict": A.ACCEPTED,
+                        "expected": expected,
+                        "observed": "HTTP 404 (not found)",
+                        "reason": "resource is absent (HTTP 404)",
+                    }
+                else:
+                    last = {
+                        "verdict": A.REJECTED,
+                        "expected": expected,
+                        "observed": "HTTP 404 (not found)",
+                        "reason": "resource does not exist (HTTP 404)",
+                    }
+            elif status >= 500 and api.expected_status != status:
                 last = {
                     "verdict": A.UNVERIFIED,
                     "expected": expected,
                     "observed": f"HTTP {status}",
                     "reason": f"server returned HTTP {status}",
                     "reason_code": "api_server_error",
+                }
+            elif api.expected_status is not None and status != api.expected_status:
+                last = {
+                    "verdict": A.REJECTED,
+                    "expected": f"HTTP {api.expected_status}; {expected}",
+                    "observed": f"HTTP {status}",
+                    "reason": f"expected HTTP {api.expected_status}, got HTTP {status}",
                 }
             else:
                 try:

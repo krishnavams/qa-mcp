@@ -102,6 +102,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 |---|---|---|---|
 | `propose_locator_heal` | discovery | `app_id`*, `screen_id`*, `broken_selector`*, `target_description`*, `expected_role`, `expected_label`, `limit` | Propose self-healing locator replacements from observed screen components with read-only POM patch previews. Never edits your repository; proposals start 'inferred' (confidence capped at 0.6) until verified. |
 | `record_locator_heal_outcome` | discovery | `app_id`*, `proposal_id`*, `status`*, `note` | Record the outcome of a locator-heal proposal. Host reports stay 'host_reported' and never promote a proposal to 'verified' without independent server execution. |
+| `verify_locator_heal` | execution | `app_id`*, `proposal_id`* | Independently verify a proposed replacement locator on the live page using a direct browser engine (execution mode, test environments only; requires playwright or selenium). |
 | `list_locator_heal_history` | discovery | `app_id`*, `limit` | Audit trail of locator-heal proposals and outcomes for an application. |
 
 ## Visual and accessibility audits
