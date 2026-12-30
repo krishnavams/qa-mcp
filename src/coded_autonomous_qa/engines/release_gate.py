@@ -31,10 +31,12 @@ def _decide_verdict(
     impacted_processes: list[dict[str, Any]],
     blocking_defects: list[dict[str, Any]],
     any_impacted_screens: bool,
+    *,
+    impact_available: bool = True,
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
     if blocking_defects:
-        reasons.append(f"{len(blocking_defects)} blocking defect(s) (confirmed/probable or open business rejection)")
+        reasons.append(f"{len(blocking_defects)} blocking defect(s) (confirmed/probable or open critical/business)")
     rejected_procs = [p for p in impacted_processes if p["verdicts"].get("rejected", 0) > 0]
     if rejected_procs:
         names = ", ".join(p["name"] for p in rejected_procs[:5])
@@ -49,6 +51,7 @@ def _decide_verdict(
             for p in impacted_processes
             if p["verdicts"].get("unverified", 0) > 0 or p["verdicts"].get("blocked", 0) > 0
         ]
+        no_positive = [p for p in impacted_processes if p["evaluated"] > 0 and p.get("positive_accepted", 0) == 0]
         if len(unevaluated) == len(impacted_processes):
             return (
                 "insufficient_evidence",
@@ -56,6 +59,9 @@ def _decide_verdict(
             )
         if unevaluated:
             reasons.append(f"{len(unevaluated)} impacted process(es) have no evaluated scenario")
+        if no_positive:
+            names = ", ".join(p["name"] for p in no_positive[:5])
+            reasons.append(f"{len(no_positive)} impacted process(es) have no accepted positive scenario: {names}")
         if unverified:
             reasons.append(f"{len(unverified)} impacted process(es) have unverified or blocked verdicts")
         if risk_level in ("high", "critical"):
@@ -64,7 +70,12 @@ def _decide_verdict(
             return "conditional_go", reasons
         return "go", ["all impacted processes have accepted business outcomes and no blocking defects"]
 
-    if risk_level in ("high", "critical") or any_impacted_screens:
+    if risk_level in ("high", "critical") or any_impacted_screens or not impact_available:
+        if not impact_available and not any_impacted_screens and risk_level not in ("high", "critical"):
+            return (
+                "insufficient_evidence",
+                ["dependency map unavailable (run map_test_dependencies) and no impacted business process matched"],
+            )
         return (
             "insufficient_evidence",
             [
@@ -99,6 +110,7 @@ class ReleaseGateEngine:
         change_id = diff["change_id"]
         risk = self.regression.calculate_regression_risk(change_id)
         impact = self.regression.identify_impacted_components(change_id)
+        impact_available = impact["execution_state"] == ExecutionState.ANALYZED.value
         impacted_screen_ids = set((impact.get("screens") or {}).keys())
         changed_paths = [f["path"] for f in diff.get("files") or []]
         changed_tokens = {Path(p).stem.lower() for p in changed_paths} | {
@@ -129,6 +141,8 @@ class ReleaseGateEngine:
                     evaluated += k["evaluated"]
                     for v, n in k["verdicts"].items():
                         verdicts[v] = verdicts.get(v, 0) + n
+                pos_entry = p_entry["scenario_kinds"].get("positive", {})
+                pos_accepted = (pos_entry.get("verdicts") or {}).get("accepted", 0)
                 why = "linked screen impacted" if screen_hit else "module name matches changed path"
                 impacted_processes.append(
                     {
@@ -141,6 +155,7 @@ class ReleaseGateEngine:
                         "impact_basis": why,
                         "planned": planned,
                         "evaluated": evaluated,
+                        "positive_accepted": pos_accepted,
                         "verdicts": verdicts,
                     }
                 )
@@ -154,16 +169,28 @@ class ReleaseGateEngine:
                     {"process_id": proc.id, "process_name": proc.name, "kinds": missing_kinds or ["positive"]}
                 )
             impacted_pids = {p["id"] for p in impacted_processes if p["app_id"] == app.id}
-            for d in report["defects"]:
-                if d.get("process_id") not in impacted_pids:
+            report_defects = {d["id"]: d for d in report["defects"]}
+            for raw_d in self.ctx.repo.list_defects(app.id):
+                entry = report_defects.get(raw_d.id) or self.reporter._defect_entry(raw_d)
+                pid = entry.get("process_id")
+                if pid is not None and pid not in impacted_pids:
                     continue
-                if d.get("classification") in ("confirmed_defect", "probable_defect") or (
-                    d.get("status") in ("suspected", "reproduced") and d.get("category") == "business"
+                if entry.get("status") not in ("suspected", "reproduced"):
+                    continue
+                cls = entry.get("classification")
+                if (
+                    cls in ("confirmed_defect", "probable_defect")
+                    or entry.get("category") == "business"
+                    or (cls is None and entry.get("severity") in ("critical", "high"))
                 ):
-                    blocking_defects.append(d)
+                    blocking_defects.append(entry)
 
         verdict, reasons = _decide_verdict(
-            risk["level"], impacted_processes, blocking_defects, bool(impacted_screen_ids)
+            risk["level"],
+            impacted_processes,
+            blocking_defects,
+            bool(impacted_screen_ids),
+            impact_available=impact_available,
         )
         card: dict[str, Any] = mask_value(
             {
@@ -176,7 +203,7 @@ class ReleaseGateEngine:
                 "reasons": reasons,
                 "changed_files": len(changed_paths),
                 "regression_risk": {"overall": risk["overall"], "level": risk["level"]},
-                "impact_available": impact["execution_state"] == ExecutionState.ANALYZED.value,
+                "impact_available": impact_available,
                 "impacted_screens": list((impact.get("screens") or {}).values()),
                 "recommended_test_files": sorted((impact.get("tests") or {}).keys())[:30],
                 "impacted_processes": impacted_processes,

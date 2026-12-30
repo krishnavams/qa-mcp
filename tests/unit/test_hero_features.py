@@ -81,7 +81,9 @@ class TestLocatorHealing:
         )
         assert rec["status"] == "inferred" and rec["verification"] == "host_reported"
         hist = services.healing.history(ids["app"])
-        assert len(hist["entries"]) == 2
+        assert len(hist["entries"]) == len(out["proposals"]) + 1
+        logged_ids = {e.get("proposal_id") for e in hist["entries"] if e.get("event") != "outcome"}
+        assert logged_ids == {p["proposal_id"] for p in out["proposals"]}
 
     def test_foreign_screen_refused(self, services):
         ids = build_app(services)

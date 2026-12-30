@@ -8,6 +8,7 @@ are stored only from observations the host actually reports.
 from __future__ import annotations
 
 import re
+from collections import Counter, deque
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -40,6 +41,7 @@ from coded_autonomous_qa.knowledge.models import (
     TestStep,
     Workflow,
     new_id,
+    stable_hash,
     utcnow,
 )
 from coded_autonomous_qa.safety.guards import (
@@ -338,11 +340,40 @@ class ExplorerEngine:
             screen = Screen(
                 app_id=app.id, name=screen_name(obs), url=obs.url, fingerprint=fp, title=obs.title, last_observation=obs
             )
+        existing_ids: dict[tuple[str, str], deque[str]] = {}
+        if existing:
+            for c in self.ctx.repo.list_components(app.id, screen.id):
+                existing_ids.setdefault((c.kind, c.name.lower()), deque()).append(c.id)
+        occ_counts: Counter[tuple[str, str]] = Counter()
+
+        def stable_comp_id(kind: str, name: str) -> str:
+            key = (kind, name.lower())
+            occ = occ_counts[key]
+            occ_counts[key] = occ + 1
+            if q := existing_ids.get(key):
+                return q.popleft()
+            digest = stable_hash({"screen_id": screen.id, "kind": kind, "name": key[1], "occ": occ})[:12]
+            return f"cmp_{digest}"
+
         components = [
-            Component(app_id=app.id, screen_id=screen.id, kind="field", name=f.name, data=f.model_dump())
+            Component(
+                id=stable_comp_id("field", f.name),
+                app_id=app.id,
+                screen_id=screen.id,
+                kind="field",
+                name=f.name,
+                data=f.model_dump(),
+            )
             for f in obs.fields
         ] + [
-            Component(app_id=app.id, screen_id=screen.id, kind="control", name=c.label, data=c.model_dump())
+            Component(
+                id=stable_comp_id("control", c.label),
+                app_id=app.id,
+                screen_id=screen.id,
+                kind="control",
+                name=c.label,
+                data=c.model_dump(),
+            )
             for c in {c.label: c for c in obs.controls}.values()
         ]
         self.ctx.repo.save_screen(screen, components)

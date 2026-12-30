@@ -186,6 +186,10 @@ class ApiCheck(Strict):
         pattern=r"^[A-Za-z0-9_]{1,64}$",
         description="Optional secret NAME for Authorization: Bearer (resolved only when allow_secret_injection=true).",
     )
+    not_found_as_absent: bool = Field(
+        default=False,
+        description="When True (used by refusal inversion), HTTP 404 counts as resource absent rather than a failure.",
+    )
 
 
 class OutcomeCheck(Strict):

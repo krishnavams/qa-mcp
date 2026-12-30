@@ -102,7 +102,7 @@ ENGINES = [
     ),
     (
         "Self-healing locators",
-        ["propose_locator_heal", "record_locator_heal_outcome", "list_locator_heal_history"],
+        ["propose_locator_heal", "record_locator_heal_outcome", "verify_locator_heal", "list_locator_heal_history"],
     ),
     (
         "Visual and accessibility audits",
@@ -139,6 +139,7 @@ ENGINES = [
 TIER = {
     "run_bug_reproduction": "execution",
     "verify_regression_test": "execution",
+    "verify_locator_heal": "execution",
     "verify_business_rules": "execution",
     "execute_test_plan": "execution",
     "run_existing_tests": "execution",

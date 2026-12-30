@@ -592,7 +592,7 @@ _CSS = (
     "details.card summary::-webkit-details-marker{display:none}"
     "table{border-collapse:collapse;width:100%;margin:.6rem 0}th,td{border:1px solid #e1e4e8;padding:.4rem .6rem;"
     "text-align:left;vertical-align:top;font-size:.875rem}th{background:#f3f4f6;font-weight:600}"
-    ".hm td{text-align:center;font-size:.75rem;padding:.35rem .3rem;min-width:68px}"
+    ".hm td{text-align:center;font-size:.75rem;padding:.35rem .45rem;min-width:84px;white-space:nowrap}"
     ".hm th.kind{font-size:.72rem;text-align:center;white-space:nowrap}"
     ".c-accepted{background:#dafbe1;color:#116329;font-weight:600}"
     ".c-rejected{background:#ffebe9;color:#a40e26;font-weight:700}"
@@ -634,7 +634,7 @@ def _heatmap_cell(k: dict[str, Any], why: dict[str, Any] | None) -> str:
         if verdicts.get(key):
             return (
                 f'<td class="c-{_e(key)}" title="{_e(_verdicts_text(verdicts))}">'
-                f"{_e(key[:4])} {verdicts[key]}/{k['planned']}</td>"
+                f"{_e(key)} {verdicts[key]}/{k['planned']}</td>"
             )
     return f'<td class="c-planned">{k["evaluated"]}/{k["planned"]}</td>'
 
@@ -666,7 +666,8 @@ def render_html(data: dict[str, Any]) -> str:
         f'<div class="kpi"><div class="lbl">Scenarios</div><div class="val">{_e(s["scenarios_planned"])}</div>'
         f'<div class="sub">{_e(s["scenarios_evaluated"])} evaluated</div></div>',
         f'<div class="kpi"><div class="lbl">Accepted</div><div class="val v-accepted">{_e(sv.get("accepted", 0))}</div>'
-        f'<div class="sub">{_e(sv.get("rejected", 0))} rejected · {_e(sv.get("unverified", 0))} unverified</div></div>',
+        f'<div class="sub">{_e(sv.get("rejected", 0))} rejected · {_e(sv.get("blocked", 0))} blocked · '
+        f"{_e(sv.get('unverified', 0))} unverified</div></div>",
         f'<div class="kpi"><div class="lbl">Business Defects</div><div class="val">{_e(s["defects"])}</div>'
         f'<div class="sub">{_e(_verdicts_text(s["defects_by_classification"]))}</div></div>',
         "</section>",
@@ -717,16 +718,22 @@ def render_html(data: dict[str, Any]) -> str:
             f'<p class="note">Origin {_e(p["origin"])} · confidence {_e(confidence)} · claims verified '
             f"{_e(p['claims_verified'])}/{_e(p['claims_total'])}, refuted {_e(p['claims_refuted'])} · "
             f"Actors: {_e(', '.join(p['actors']) or 'none')}.</p>",
-            "<table><tr><th>Scenario kind</th><th>Planned</th><th>Evaluated</th><th>Latest verdicts</th>"
-            "<th>On an older version</th></tr>",
         ]
-        out += [
+        planned_rows = [
             f"<tr><td>{_e(kind)}</td><td>{_e(k['planned'])}</td><td>{_e(k['evaluated'])}</td>"
             f"<td>{_verdict_spans(k['verdicts'])}</td><td>{_e(k['evaluated_on_older_version'])}</td></tr>"
             for kind, k in p["scenario_kinds"].items()
             if k["planned"]
         ]
-        out.append("</table>")
+        if planned_rows:
+            out += [
+                "<table><tr><th>Scenario kind</th><th>Planned</th><th>Evaluated</th><th>Latest verdicts</th>"
+                "<th>On an older version</th></tr>",
+                *planned_rows,
+                "</table>",
+            ]
+        else:
+            out.append('<p class="note">No scenarios planned for this process yet.</p>')
         if p["not_planned"]:
             out.append('<p class="note">Not planned:</p><ul class="note">')
             out += [f"<li>{_e(kind)}: {_e(why_text(p['not_planned_reasons'][kind]))}</li>" for kind in p["not_planned"]]

@@ -191,6 +191,7 @@ def cmd_coded_config(args: argparse.Namespace) -> int:
                     "CODED_QA_ENVIRONMENT": "qa",
                     "CODED_QA_PERMISSION_MODE": "discovery",
                     "CODED_QA_ALLOWED_HOSTS": "localhost,127.0.0.1",
+                    "CODED_QA_PROJECT_DIR": root,
                     "CODED_QA_ALLOWED_ROOTS": root,
                     "CODED_QA_POM_DIRS": str(project / "pages"),
                     "CODED_QA_HOST_PROFILE": "coded",

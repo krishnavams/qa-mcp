@@ -338,22 +338,27 @@ def load_settings() -> Settings:
     explicit_data_dir = _env("DATA_DIR")
     local_storage = _env_bool("LOCAL_STORAGE", False)
     project_dir_raw = _env("PROJECT_DIR")
+    resolved_project_dir = Path(project_dir_raw).expanduser().resolve() if project_dir_raw else None
     if explicit_data_dir:
         resolved_data_dir = Path(explicit_data_dir).expanduser().resolve()
-    elif project_dir_raw:
+    elif resolved_project_dir is not None:
         local_storage = True
-        resolved_data_dir = (Path(project_dir_raw).expanduser().resolve() / PROJECT_DATA_DIR_NAME).resolve()
+        resolved_data_dir = (resolved_project_dir / PROJECT_DATA_DIR_NAME).resolve()
     elif local_storage:
         resolved_data_dir = (Path.cwd().resolve() / PROJECT_DATA_DIR_NAME).resolve()
     else:
         resolved_data_dir = default_data_dir().expanduser().resolve()
+    allowed_roots_raw = _env_list("ALLOWED_ROOTS")
+    allowed_roots = _paths(allowed_roots_raw)
+    if resolved_project_dir is not None and not allowed_roots_raw:
+        allowed_roots = [resolved_project_dir]
     kwargs: dict = {
         "data_dir": resolved_data_dir,
         "local_storage": local_storage or resolved_data_dir.name == PROJECT_DATA_DIR_NAME,
         "gitignore_all": _env_bool("GITIGNORE_ALL", False),
         "environment": _env("ENVIRONMENT", "local"),
         "permission_mode": PermissionMode(_env("PERMISSION_MODE", "discovery")),
-        "allowed_roots": _paths(_env_list("ALLOWED_ROOTS")),
+        "allowed_roots": allowed_roots,
         "pom_dirs": _paths(_env_list("POM_DIRS")),
         "test_dirs": _paths(_env_list("TEST_DIRS")),
         "app_db_paths": _paths(_env_list("APP_DB_PATHS")),

@@ -16,8 +16,16 @@ from typing import Any
 
 from coded_autonomous_qa.adapters.code_index import name_similarity
 from coded_autonomous_qa.engines.context import EngineContext, result
-from coded_autonomous_qa.knowledge.models import Component, ExecutionState, new_id, utcnow
-from coded_autonomous_qa.safety.guards import SafetyError, data_path
+from coded_autonomous_qa.knowledge.models import (
+    Assertion,
+    AssertionKind,
+    Component,
+    ElementTarget,
+    ExecutionState,
+    new_id,
+    utcnow,
+)
+from coded_autonomous_qa.safety.guards import SafetyError, data_path, require_execution_permission
 from coded_autonomous_qa.safety.masking import mask_text, mask_value
 
 PROPOSAL_CONFIDENCE_CAP = 0.6
@@ -198,8 +206,8 @@ class LocatorHealingEngine:
             )
         scored.sort(key=lambda x: (-x["confidence"], x["component_name"]))
         top = scored[: max(1, min(limit, 20))]
-        if top:
-            self._append(app.id, top[0])
+        for item in top:
+            self._append(app.id, item)
         return result(
             ExecutionState.ANALYZED,
             (
@@ -215,12 +223,35 @@ class LocatorHealingEngine:
             audit_log=str(self._log_path(app.id)),
         )
 
+    def _proposals_by_id(self, app_id: str) -> dict[str, dict[str, Any]]:
+        path = self._log_path(app_id)
+        out: dict[str, dict[str, Any]] = {}
+        if not path.is_file():
+            return out
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if "event" not in entry and (pid := entry.get("proposal_id")):
+                out[pid] = entry
+        return out
+
     def record_outcome(
         self, app_id: str, proposal_id: str, status: str, *, verification: str = "host_reported", note: str = ""
     ) -> dict[str, Any]:
         """Record whether a proposed heal worked. Host reports stay ``host_reported``; only server runs verify."""
         if status not in ("verified", "rejected"):
             raise SafetyError("Status must be 'verified' or 'rejected'.", code="invalid_status")
+        app = self.ctx.repo.get_application(app_id)
+        if proposal_id not in self._proposals_by_id(app.id):
+            raise SafetyError(
+                f"Unknown locator-heal proposal '{proposal_id}' for application '{app.name}'. "
+                "Run propose_locator_heal first.",
+                code="invalid_reference",
+            )
         if status == "verified" and verification != "independently_verified":
             # Truthfulness invariant: a host report never promotes a heal to verified.
             effective_status = "inferred"
@@ -228,7 +259,6 @@ class LocatorHealingEngine:
         else:
             effective_status = status
             msg = f"Heal proposal {proposal_id} recorded as {effective_status} ({verification})."
-        app = self.ctx.repo.get_application(app_id)
         entry = {
             "proposal_id": proposal_id,
             "event": "outcome",
@@ -240,6 +270,66 @@ class LocatorHealingEngine:
         }
         self._append(app.id, entry)
         return result(ExecutionState.RECORDED, msg, **entry)
+
+    def verify_proposal(self, app_id: str, proposal_id: str) -> dict[str, Any]:
+        """Verify a proposed locator live using a direct browser engine (Playwright or Selenium)."""
+        require_execution_permission(self.ctx.settings)
+        app = self.ctx.repo.get_application(app_id)
+        prop = self._proposals_by_id(app.id).get(proposal_id)
+        if prop is None:
+            raise SafetyError(
+                f"Unknown locator-heal proposal '{proposal_id}' for application '{app.name}'. "
+                "Run propose_locator_heal first.",
+                code="invalid_reference",
+            )
+        spec = self.ctx.engine()
+        if spec.mode != "direct":
+            raise SafetyError(
+                f"Engine '{spec.name}' is host-mediated; independent locator verification requires a direct "
+                "browser engine (set CODED_QA_AUTOMATION_ENGINE=playwright or selenium).",
+                code="direct_engine_required",
+            )
+        screen_id = (prop.get("evidence") or {}).get("screen_id")
+        if not screen_id:
+            raise SafetyError("Proposal is missing screen reference.", code="invalid_reference")
+        screen = self.ctx.repo.get_screen(screen_id)
+        if screen.app_id != app.id:
+            raise SafetyError(f"Screen {screen_id} does not belong to application '{app.name}'.", code="foreign_screen")
+        target_url = self.ctx.resolve_url(screen.url, app.base_url)
+        sel = str(prop.get("after_selector") or "").strip()
+        if not sel:
+            raise SafetyError("Proposal has no replacement selector.", code="invalid_reference")
+        target = (
+            ElementTarget(text=sel[5:], description=prop.get("component_name"))
+            if sel.startswith("text=")
+            else ElementTarget(css=sel, description=prop.get("component_name"))
+        )
+        adapter = self.ctx.direct_adapter(new_id("healchk"))
+        with adapter.session():
+            adapter.navigate(target_url)
+            eval_res = adapter.evaluate(Assertion(kind=AssertionKind.ELEMENT_VISIBLE, target=target))
+        passed = bool(eval_res.get("passed"))
+        outcome_status = "verified" if passed else "rejected"
+        note = (
+            f"Direct engine ({spec.name}) confirmed '{sel}' visible on {target_url}."
+            if passed
+            else f"Direct engine ({spec.name}) did not find '{sel}' visible on {target_url}: "
+            f"{eval_res.get('observed', 'not visible')}."
+        )
+        recorded = self.record_outcome(
+            app.id,
+            proposal_id,
+            outcome_status,
+            verification="independently_verified",
+            note=note,
+        )
+        return {
+            **recorded,
+            "execution_state": ExecutionState.EXECUTED.value,
+            "engine": spec.name,
+            "after_selector": sel,
+            "observed": eval_res.get("observed"),
+        }
 
     def history(self, app_id: str, limit: int = 50) -> dict[str, Any]:
         app = self.ctx.repo.get_application(app_id)
