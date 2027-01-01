@@ -53,7 +53,11 @@ class PlaywrightAdapter(BrowserAdapter):
         self.executable_path = executable_path
         w, h = (int(x) for x in viewport.lower().split("x"))
         self.viewport = {"width": w, "height": h}
-        self._pw = self._browser = self._context = self.page = None
+        # Playwright objects: the package is optional, so they are not typed against it
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self.page: Any = None
         self._scope: CaptureScope | None = None
         self._tracing = False
         self._start_issues: list[tuple[EvidenceKind | None, str, str]] = []
@@ -256,7 +260,7 @@ class PlaywrightAdapter(BrowserAdapter):
             else {}
         )
         # Degrade one capability at a time: no video first (it needs ffmpeg), then no HAR, then plain.
-        attempts = [(video | har, None), (har, "video"), ({}, "video and HAR")]
+        attempts: list[tuple[dict[str, Any], str | None]] = [(video | har, None), (har, "video"), ({}, "video and HAR")]
         for i, (options, _) in enumerate(attempts):
             try:
                 self._open_context(options)

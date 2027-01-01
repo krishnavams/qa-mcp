@@ -266,7 +266,7 @@ class EvidenceAnalyzer:
         """Server-captured content is a fact about what the artifact contains; host-supplied content is never
         promoted above an inference."""
         host = art is not None and art.source is ArtifactSource.HOST
-        if host:
+        if art is not None and host:
             f = Finding(
                 kind=FindingKind.INFERENCE,
                 statement=f"Host-supplied {art.kind.value} contains: {statement}"[:1200],

@@ -454,7 +454,9 @@ def changes_since(previous: dict[str, Any] | None, data: dict[str, Any]) -> dict
     old_v = before.get("scenario_verdicts") if isinstance(before.get("scenario_verdicts"), dict) else {}
     new_v = now["scenario_verdicts"]
     verdicts = {str(v): new_v.get(v, 0) - _n(old_v.get(v)) for v in sorted({*old_v, *new_v})}
-    listed = previous.get("processes") if isinstance(previous.get("processes"), list) else []
+    listed = previous.get("processes")
+    if not isinstance(listed, list):
+        listed = []
     then = {p["id"]: p for p in listed if isinstance(p, dict) and "id" in p}
     statuses = [
         {"id": p["id"], "name": p["name"], "from": then[p["id"]].get("status"), "to": p["status"]}

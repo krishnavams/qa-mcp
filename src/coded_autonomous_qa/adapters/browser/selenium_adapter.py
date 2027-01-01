@@ -138,9 +138,11 @@ class SeleniumAdapter(BrowserAdapter):
     def _options(self) -> Any:
         from selenium import webdriver
 
-        opts = {"chrome": webdriver.ChromeOptions, "edge": webdriver.EdgeOptions, "firefox": webdriver.FirefoxOptions}[
-            self.browser_name
-        ]()
+        opts: Any = {
+            "chrome": webdriver.ChromeOptions,
+            "edge": webdriver.EdgeOptions,
+            "firefox": webdriver.FirefoxOptions,
+        }[self.browser_name]()
         if self.headless:
             opts.add_argument("--headless=new" if self.browser_name != "firefox" else "-headless")
         if self.browser_name != "firefox":

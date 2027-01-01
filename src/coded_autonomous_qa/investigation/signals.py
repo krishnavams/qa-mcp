@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from coded_autonomous_qa.engines.context import EngineContext, result
 from coded_autonomous_qa.investigation.models import DECLARABLE_CLASSES, FailureSignal
@@ -150,7 +150,9 @@ class FailureSignalRegistry:
             raise SafetyError(f"At most {MAX_SIGNALS_PER_APP} signals per application.", code="invalid_signal")
         added = [
             repo.save_failure_signal(
-                FailureSignal(app_id=app.id, classification=classification, match=m, value=v, note=note)
+                FailureSignal(
+                    app_id=app.id, classification=cast(Any, classification), match=cast(Any, m), value=v, note=note
+                )
             )
             for m, v in new
         ]

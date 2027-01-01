@@ -274,8 +274,8 @@ class InvestigationEngine:
                     message="No verified evidence could be analysed; reproduction would be needed to produce some.",
                 )
             return {"investigation": inv, "record": rec, "created": created}
-        rec = self.last_record(inv.id, RecordKind.ANALYSIS)
-        return {"investigation": inv, "record": rec, "created": False}
+        latest = self.last_record(inv.id, RecordKind.ANALYSIS)
+        return {"investigation": inv, "record": latest, "created": False}
 
     def timeline(self, investigation_id: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
         inv = self.get(investigation_id)
@@ -324,7 +324,7 @@ class InvestigationEngine:
             self.transition(inv.id, S.BLOCKED, tool=tool, error_code="no_test_case", message="no test case to replay")
             raise SafetyError("The investigation has no test case to replay.", code="no_test_case")
         try:
-            tc = self.repo.get_test_case(inv.test_case_id)
+            tc = self.repo.get_test_case(inv.test_case_id or "")
         except NotFound as exc:
             self.transition(inv.id, S.BLOCKED, tool=tool, error_code="no_test_case", message="test case missing")
             raise SafetyError(
@@ -497,7 +497,7 @@ class InvestigationEngine:
         direct = run.summary.get("engine_mode") == "direct"
         if not direct and run.state.value != "executed":
             return {"investigation": inv, "awaiting_host": True, "run_id": run.id, "plan": plan}
-        case = self.repo.get_test_case(plan.test_case_id)
+        case = self.repo.get_test_case(plan.test_case_id or "")
         results = [r for r in self.repo.list_step_results(run.id) if r.test_case_id == plan.test_case_id]
         evaluation = evaluate_outcome(plan, results, [s.id for s in case.steps], run.state.value)
         evaluation = business_evaluation(
@@ -518,7 +518,7 @@ class InvestigationEngine:
         if artifacts:  # protects the reproduction's evidence from cleanup exactly like the defect's own
             self.repo.link_defect_artifacts(inv.defect_id, [a.id for a in artifacts])
         completeness = (
-            case_completeness(self.ctx.settings, self.repo, self.ctx.artifacts, run.id, plan.test_case_id)
+            case_completeness(self.ctx.settings, self.repo, self.ctx.artifacts, run.id, plan.test_case_id or "")
             if run
             else {}
         )
@@ -816,7 +816,7 @@ class InvestigationEngine:
         return self._finalise_verification(self.get(inv.id), plan, analysis, tool)
 
     def _start_verification(self, inv: Investigation, analysis: InvestigationRecord, tool: str) -> ReproductionPlan:
-        tc = self.repo.get_test_case(inv.test_case_id)
+        tc = self.repo.get_test_case(inv.test_case_id or "")
         plan, steps = ReproductionPlanner(self.ctx).build(inv, analysis.payload, tc)
         if plan.blockers:
             reason = "; ".join(plan.blockers)[:500]
@@ -868,7 +868,7 @@ class InvestigationEngine:
         direct = run.summary.get("engine_mode") == "direct"
         if not direct and run.state.value != "executed":
             return {"investigation": inv, "awaiting_host": True, "run_id": run.id, "plan": plan}
-        case = self.repo.get_test_case(plan.test_case_id)
+        case = self.repo.get_test_case(plan.test_case_id or "")
         results = [r for r in self.repo.list_step_results(run.id) if r.test_case_id == plan.test_case_id]
         evaluation = evaluate_outcome(plan, results, [s.id for s in case.steps], run.state.value)
         evaluation = business_evaluation(
@@ -880,7 +880,9 @@ class InvestigationEngine:
         artifacts = self.repo.list_artifacts(run_id=run.id, test_case_id=plan.test_case_id)
         if artifacts:
             self.repo.link_defect_artifacts(inv.defect_id, [a.id for a in artifacts])
-        completeness = case_completeness(self.ctx.settings, self.repo, self.ctx.artifacts, run.id, plan.test_case_id)
+        completeness = case_completeness(
+            self.ctx.settings, self.repo, self.ctx.artifacts, run.id, plan.test_case_id or ""
+        )
         repro = self.last_record(inv.id, RecordKind.REPRODUCTION)
         repro_payload = repro.payload if repro and repro.payload.get("stage") == "finished" else None
         comparison = compare(

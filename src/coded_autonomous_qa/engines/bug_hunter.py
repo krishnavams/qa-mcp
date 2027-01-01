@@ -510,7 +510,7 @@ class BugHunterEngine:
                     if kind:
                         by_type[kind.value][message_template(msg, names)].append(f"{name}/{f.label or f.name}: {msg}")
         out = []
-        for kind, templates in by_type.items():
+        for wording_kind, templates in by_type.items():
             if len(templates) > 1:
                 variants = [v[0] for v in templates.values()]
                 out.append(
@@ -519,7 +519,7 @@ class BugHunterEngine:
                         "severity": "low",
                         "screen": "(application)",
                         "screen_id": "",
-                        "title": f"{len(templates)} different wordings for '{kind}' validation",
+                        "title": f"{len(templates)} different wordings for '{wording_kind}' validation",
                         "detail": mask_text(" | ".join(variants))[:2000],
                         "expected": "One consistent message pattern per validation type",
                     }
@@ -780,7 +780,7 @@ class BugHunterEngine:
         business: dict[str, str | None] | None = None,
     ) -> dict[str, Any]:
         existing = self.ctx.repo.find_defects_by_signature(signature)
-        business = {k: v for k, v in (business or {}).items() if v}
+        context: dict[str, Any] = {k: v for k, v in (business or {}).items() if v}
         occurrence = (
             DefectOccurrence(
                 run_id=run_id,
@@ -802,7 +802,7 @@ class BugHunterEngine:
                     "status": status,
                     "evidence": merge_evidence(d.evidence, evidence),
                     "occurrences": merge_occurrence(d.occurrences, occurrence) if occurrence else d.occurrences,
-                    **business,  # the latest execution's business context
+                    **context,  # the latest execution's business context
                 }
             )
         else:
@@ -819,7 +819,7 @@ class BugHunterEngine:
                 run_ids=[run_id] if run_id else [],
                 evidence=evidence,
                 occurrences=[occurrence] if occurrence else [],
-                **business,
+                **context,
             )
         self.ctx.repo.save_defect(d)  # also links every referenced artifact, which protects it from cleanup
         return self.write_defect_report(d).model_dump()

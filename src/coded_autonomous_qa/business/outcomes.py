@@ -270,7 +270,7 @@ class OutcomeValidator:
 
     def _case(self, run: TestRun, tc: TestCase, rs: list[StepResult], host: dict[str, Any]) -> BusinessOutcome:
         ctx = tc.context
-        base = {
+        base: dict[str, Any] = {
             "run_id": run.id,
             "test_case_id": tc.id,
             "scenario_id": ctx.get("scenario_id"),
@@ -319,7 +319,7 @@ class OutcomeValidator:
     def _check(
         self, run: TestRun, tc: TestCase, c: OutcomeCheck, by_step: dict[str, StepResult], host: dict[str, Any]
     ) -> CheckResult:
-        common = {
+        common: dict[str, Any] = {
             "check_id": c.id,
             "description": c.description,
             "source": c.source,
@@ -467,15 +467,16 @@ class OutcomeValidator:
 
     def _artifacts(self, run: TestRun, tc: TestCase, c: OutcomeCheck, kind: EvidenceKind) -> dict[str, Any]:
         what = "HAR" if kind is EvidenceKind.HAR else "backend log"
+        want = c.expect.describe() if c.expect else ""
         if kind is EvidenceKind.HAR and c.har:
             expected = (
                 f"requests to '{c.har.url_contains}'"
                 + (f" {c.har.method}" if c.har.method else "")
                 + (f" with status {c.har.status}" if c.har.status else "")
-                + f": {c.expect.describe()}"
+                + f": {want}"
             )
         else:
-            expected = f"log lines containing '{c.log.contains if c.log else ''}': {c.expect.describe()}"
+            expected = f"log lines containing '{c.log.contains if c.log else ''}': {want}"
         artifacts = self.ctx.repo.list_artifacts(run_id=run.id, test_case_id=tc.id, kind=kind.value)
         if not artifacts:
             return {

@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections import Counter, deque
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -195,7 +196,7 @@ class ExplorerEngine:
                     out = adapter.run_step(
                         TestStep(**st),
                         base_url=item["url"],
-                        resolve_url=lambda t, b=item["url"]: self.ctx.resolve_url(t, b),
+                        resolve_url=partial(self.ctx.resolve_url, base_url=item["url"]),
                         shot_name=f"explore_{n:03d}_step",
                     )
                     if out.status is not StepStatus.PASSED:
@@ -436,7 +437,7 @@ class ExplorerEngine:
                 key = normalise_path(target)
                 if key in queued:
                     continue
-                item = {
+                item: dict[str, Any] = {
                     "key": key,
                     "url": target,
                     "steps": [],
@@ -736,7 +737,7 @@ class ExplorerEngine:
             ExecutionState.PLANNED,
             f"{len(defs)} component definition(s) built from stored observations. "
             f"{len(needs_generation)} screen(s) have no existing POM; generation is delegated to the "
-            f"'{skill.name}' skill ({'found at ' + skill.path if skill.found else 'NOT found under allowed roots'}). "
+            f"'{skill.name}' skill ({f'found at {skill.path}' if skill.found else 'NOT found under allowed roots'}). "
             "No POM file has been written by this server.",
             definitions=defs,
             action_requests=actions,

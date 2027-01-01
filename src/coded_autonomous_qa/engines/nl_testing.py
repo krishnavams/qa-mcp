@@ -185,12 +185,12 @@ class NaturalLanguageTestingEngine:
             m = LOGIN.match(clause)
             if m:
                 who = re.sub(r"\W+", "_", (m.group("who") or "test user")).strip("_").upper()[:40]
-                for s in (
+                for macro in (
                     TestStep(action=StepAction.FILL, target="username", value=f"${{secret:{who}_USERNAME}}"),
                     TestStep(action=StepAction.FILL, target="password", value=f"${{secret:{who}_PASSWORD}}"),
                     TestStep(action=StepAction.CLICK, target="Login"),
                 ):
-                    steps.append({"clause": clause, "step": s, "parsed_by": "login macro"})
+                    steps.append({"clause": clause, "step": macro, "parsed_by": "login macro"})
                 continue
             step = None
             for action, pat in PATTERNS:
@@ -294,6 +294,7 @@ class NaturalLanguageTestingEngine:
             if nav.action is not StepAction.NAVIGATE:
                 continue
             raw = nav.value or nav.target or ""
+            url: str | None
             try:
                 url = self.ctx.resolve_url(raw, app.base_url)
             except SafetyError as exc:

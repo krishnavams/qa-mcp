@@ -18,6 +18,7 @@ collide with the first one's data).
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -62,7 +63,7 @@ class SubmissionEngine:
         self,
         app_id: str,
         screen_id: str,
-        variants: list[str] | None = None,
+        variants: Sequence[str] | None = None,
         max_cases: int = 8,
         execute: bool = False,
         approval_id: str | None = None,
@@ -210,7 +211,7 @@ class SubmissionEngine:
                 source="execution",
                 key=f"workflow_transition:{screen.fingerprint}:valid-submit",
                 evidence=[evidence],
-                verification={"level": evidence.verification.value, "run_id": run_id, "verdict": "verified"},
+                verification={"level": str(evidence.verification), "run_id": run_id, "verdict": "verified"},
             )
             saved, _ = self.ctx.repo.upsert_rule(rule)
             updates.append(

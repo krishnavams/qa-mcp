@@ -21,6 +21,7 @@ import sys
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
+from typing import overload
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -88,6 +89,10 @@ def default_data_dir() -> Path:
     return Path(base) / APP_DIR_NAME
 
 
+@overload
+def _env(name: str) -> str | None: ...
+@overload
+def _env(name: str, default: str) -> str: ...
 def _env(name: str, default: str | None = None) -> str | None:
     value = os.environ.get(ENV_PREFIX + name)
     return value if value not in (None, "") else default

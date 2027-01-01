@@ -63,7 +63,7 @@ from coded_autonomous_qa.safety.masking import mask_value
 try:  # official MCP Python SDK v2
     from mcp.server.mcpserver import MCPServer as _MCPServer
 except ImportError:  # pragma: no cover - SDK v1
-    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[attr-defined,no-redef]
 from mcp.types import ToolAnnotations
 
 log = get_logger("server")
@@ -74,10 +74,16 @@ Tools that need the application return `action_requests`: call the named host to
 `report_with`. Every result has `execution_state`; only host reports move work past `awaiting_host_execution`.
 Destructive plans need a local human approval (`coded-qa approve <id>`); it cannot be granted through MCP."""
 
-READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
-RECORDING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
-EXECUTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
-LOCAL_DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+def _annotations(**hints: bool) -> ToolAnnotations:
+    """The protocol's camelCase names, which SDK v1 and v2 both accept."""
+    return ToolAnnotations.model_validate(hints)
+
+
+READ_ONLY = _annotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+RECORDING = _annotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+EXECUTION = _annotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+LOCAL_DELETE = _annotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 AppId = Annotated[str, Field(description="Application id or registered name.")]
 ProposalOrigin = Annotated[

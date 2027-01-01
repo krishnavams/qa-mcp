@@ -165,6 +165,7 @@ _CHROME_REGIONS = {"header", "nav", "footer"}
 def _extra_components(screen: Screen) -> dict[str, dict[str, Any]]:
     """Tables, dialogs and messages of a page. Graph-only: the test engines act on fields and controls."""
     obs = screen.last_observation
+    found: list[tuple[str, str, str | None, dict[str, Any]]]
     found = [("table", t.name, t.selector, {"columns": t.columns}) for t in obs.tables]
     found += [("dialog", d.title, d.selector, {}) for d in obs.dialogs]
     found += [("message", m, None, {"text": m}) for m in obs.messages if m.strip()]
@@ -611,7 +612,7 @@ class FeatureGraphEngine:
         comp_by_screen: dict[str, list[Component]] = {}
         for c in components:
             comp_by_screen.setdefault(c.screen_id, []).append(c)
-        rules = [r.model_copy(update={"screen_id": alias.get(r.screen_id, r.screen_id)}) for r in rules]
+        rules = [r.model_copy(update={"screen_id": alias.get(r.screen_id or "", r.screen_id)}) for r in rules]
         for old_sid, new_sid in alias.items():
             poms_by_screen.setdefault(new_sid, []).extend(poms_by_screen.pop(old_sid, []))
 

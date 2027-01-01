@@ -313,11 +313,11 @@ class RegressionTestGenerator:
         def bad(why: str) -> SafetyError:
             return SafetyError(f"The test code is not accepted: {why}.", code="invalid_host_test")
 
-        for node in tree.body:
-            if not isinstance(node, ALLOWED_TOP_LEVEL) and not (
-                isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        for top in tree.body:
+            if not isinstance(top, ALLOWED_TOP_LEVEL) and not (
+                isinstance(top, ast.Expr) and isinstance(top.value, ast.Constant)
             ):
-                raise bad(f"top-level {type(node).__name__} statements are not allowed")
+                raise bad(f"top-level {type(top).__name__} statements are not allowed")
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
@@ -370,8 +370,8 @@ class RegressionTestGenerator:
         want = _norm(step.target or "")
         if not want:
             return None
-        hits = [(p, k) for p in conv.poms for k in p.ref.locators if _norm(k) == want]
-        return hits[0] if len(hits) == 1 else None
+        named = [(p, k) for p in conv.poms for k in p.ref.locators if _norm(k) == want]
+        return named[0] if len(named) == 1 else None
 
     def _step_code(
         self, step: TestStep, n: int, conv: Conventions, pom_vars: dict[str, str], used: list[str]

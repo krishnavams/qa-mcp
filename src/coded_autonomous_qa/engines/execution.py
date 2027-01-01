@@ -13,6 +13,8 @@ import re
 import shlex
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from pathlib import Path
 from typing import Any
 
 from coded_autonomous_qa.adapters.browser import AdapterError, StepOutcome, assertion_for_step
@@ -351,8 +353,8 @@ class ExecutionEngine:
             out.actual = (out.actual or "").replace(shown, "'value': '***'")
             out.error = (out.error or "").replace(shown, "'value': '***'")
             observed["value"] = "***"
-        out.actual = redactor.text(out.actual or "") or None
-        out.error = redactor.text(out.error or "") or None
+        out.actual = redactor.text(out.actual or "")
+        out.error = redactor.text(out.error or "")
         out.url = redactor.text(out.url) if out.url else out.url
         out.assertion_result = redactor.scrub(out.assertion_result) if out.assertion_result else None
         out.console_errors = [redactor.text(c) for c in out.console_errors]
@@ -438,7 +440,7 @@ class ExecutionEngine:
                                 step,
                                 base_url=base,
                                 resolve_value=resolve_value,
-                                resolve_url=lambda t, b=base: self.ctx.resolve_url(t, b),
+                                resolve_url=partial(self.ctx.resolve_url, base_url=base),
                                 shot_name=f"{tc.id}_{i:02d}_{step.action.value}",
                             )
                             self._redact_outcome(out, redactor)
@@ -851,7 +853,8 @@ class ExecutionEngine:
             step_id = tc.rule_assertions.get(rule_id)
             step = self._step(tc.id, step_id) if step_id else None
             res = by_step.get(step_id or "")
-            if step is None or res is None or assertion_for_step(step) is None:
+            assertion = assertion_for_step(step) if step else None
+            if not step_id or res is None or assertion is None:
                 updates.append(
                     {
                         "rule_id": rule_id,
@@ -868,7 +871,7 @@ class ExecutionEngine:
                 "run_id": run_id,
                 "test_case_id": tc.id,
                 "step_id": step_id,
-                "assertion": assertion_for_step(step).model_dump(),
+                "assertion": assertion.model_dump(),
                 "engine": res.provenance.get("engine"),
                 "reporter": res.provenance.get("reporter"),
                 "observed": (res.assertion_result or {}).get("observed"),
@@ -952,7 +955,7 @@ class ExecutionEngine:
         if change_id:
             self.ctx.repo.get_change_set(change_id)
         run = TestRun(kind="existing_tests", change_id=change_id, summary={"test_ids": test_ids})
-        junit = self.ctx.settings.results_dir / f"{run.id}.xml"
+        junit: Path | None = self.ctx.settings.results_dir / f"{run.id}.xml"
         cmd = list(self.ctx.settings.test_runner_cmd)
         if any("{junit}" in c for c in cmd):
             cmd = [c.replace("{junit}", str(junit)) for c in cmd]

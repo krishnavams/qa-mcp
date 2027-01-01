@@ -249,7 +249,11 @@ class OutcomeCheck(Strict):
             raise ValueError("Only database checks take params.")
         if self.source is OutcomeSource.DATABASE and not re.match(r"^\s*(select|with)\b", self.query or "", re.I):
             raise ValueError("A database check runs a single read-only SELECT.")
-        if self.source in (OutcomeSource.API_HAR, OutcomeSource.BACKEND_LOG) and self.expect.op not in COUNT_OPS:
+        if (
+            self.source in (OutcomeSource.API_HAR, OutcomeSource.BACKEND_LOG)
+            and self.expect
+            and self.expect.op not in COUNT_OPS
+        ):
             raise ValueError(f"A {self.source.value} check counts matches: use exists, absent or count_equals.")
         return self
 
