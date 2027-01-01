@@ -155,6 +155,105 @@ def _remap_edges(edges: list[NavigationEdge], alias: dict[str, str]) -> list[Nav
     return list(out.values())
 
 
+_EXTRA_KINDS = {"table": "Tables", "dialog": "Dialogs", "message": "Messages"}
+_NAV_KINDS = {"link", "tab", "menu_item"}
+_CHROME_REGIONS = {"header", "nav", "footer"}
+
+
+def _extra_components(screen: Screen) -> dict[str, dict[str, Any]]:
+    """Tables, dialogs and messages of a page. Graph-only: the test engines act on fields and controls."""
+    obs = screen.last_observation
+    found = [("table", t.name, t.selector, {"columns": t.columns}) for t in obs.tables]
+    found += [("dialog", d.title, d.selector, {}) for d in obs.dialogs]
+    found += [("message", m, None, {"text": m}) for m in obs.messages if m.strip()]
+    out: dict[str, dict[str, Any]] = {}
+    for kind, name, selector, extra in found:
+        cid = f"{kind}_{stable_hash([screen.id, kind, name])[:12]}"
+        locators = [{"strategy": "css", "value": selector}] if selector else []
+        out[cid] = mask_value(
+            {
+                "id": cid,
+                "kind": kind,
+                "name": name[:200],
+                "screen_id": screen.id,
+                "screen_name": screen.name,
+                "definition": {"type": kind, "label": name[:200], "constraints": {}, **extra},
+                "how_to_get": {
+                    "page_url": screen.url,
+                    "selector": selector,
+                    "locators": [*locators, {"strategy": "text", "value": name[:200]}],
+                    "pom_refs": [],
+                },
+                "status": "active",
+            }
+        )
+    return out
+
+
+def _mark_shared(components: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Separate page furniture from a feature's own components, and define each shared one once.
+
+    Shared means it sits in a header, nav or footer, or it is a link, tab or menu item with the same label and
+    target on more than one page. A repeated button such as "Submit" stays with its own feature.
+    """
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for comp in components.values():
+        if comp["kind"] in _EXTRA_KINDS:
+            continue
+        defn = comp["definition"]
+        groups.setdefault((comp["kind"], str(defn.get("label")).lower(), str(defn.get("href") or "")), []).append(comp)
+    shared: dict[str, dict[str, Any]] = {}
+    for key, members in sorted(groups.items()):
+        screen_ids = sorted({m["screen_id"] for m in members})
+        in_chrome = any(m["definition"].get("region") in _CHROME_REGIONS for m in members)
+        repeated_nav = len(screen_ids) > 1 and members[0]["definition"].get("type") in _NAV_KINDS
+        if not (in_chrome or repeated_nav):
+            continue
+        first = min(members, key=lambda m: m["screen_id"])
+        shared_id = f"shared:{_slug(key[1], 40)}-{stable_hash(list(key))[:6]}"
+        how = first["how_to_get"]
+        shared[shared_id] = {
+            "id": shared_id,
+            "kind": first["kind"],
+            "name": first["name"],
+            "definition": first["definition"],
+            "how_to_get": {
+                k: how.get(k) for k in ("page_url", "selector", "locators", "pom_refs", "vision_description")
+            },
+            "screen_ids": screen_ids,
+            "component_ids": sorted(m["id"] for m in members),
+            "status": "active",
+        }
+        for m in members:
+            m["shared_id"] = shared_id
+    return shared
+
+
+def _split_shared(
+    feat: dict[str, Any], screens: dict[str, dict[str, Any]], components: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Move shared components out of a feature's own list, unless a person or a process step chose them."""
+    on_pages = [c for sid in feat.get("screen_ids", []) for c in screens.get(sid, {}).get("component_ids", [])]
+    shared = sorted({components[c]["shared_id"] for c in on_pages if "shared_id" in components.get(c, {})})
+    own = feat.get("component_ids", [])
+    if feat.get("origin") == "business_process":
+        extras = {c for c in on_pages if components.get(c, {}).get("kind") in _EXTRA_KINDS}
+        own = sorted({*own, *extras})
+    elif not feat.get("pinned_component_ids"):
+        own = [c for c in own if "shared_id" not in components.get(c, {})]
+    return {**feat, "component_ids": own, "shared_component_ids": shared}
+
+
+def _group_components(comps: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Component ids under the form that holds them; tables, dialogs and messages under their own headings."""
+    groups: dict[str, list[str]] = {}
+    for c in comps:
+        form = c.get("definition", {}).get("group")
+        name = _EXTRA_KINDS.get(c["kind"]) or (f"Form: {form}" if form else "Other")
+        groups.setdefault(name, []).append(c["id"])
+    return dict(sorted(groups.items(), key=lambda kv: (kv[0] in _EXTRA_KINDS.values(), kv[0])))
+
+
 def _locators(data: dict[str, Any], kind: str) -> list[dict[str, str]]:
     """Every observed way to find a component, most stable first."""
     found = [
@@ -213,6 +312,8 @@ def _component_definition(
                 "enabled": d.get("enabled", True),
                 "visible": d.get("visible", True),
                 "href": d.get("href"),
+                "group": d.get("form"),
+                "region": d.get("region"),
                 "constraints": constraints,
                 "validation_messages": d.get("validation_messages") or [],
             },
@@ -381,8 +482,10 @@ class FeatureGraphEngine:
         comps = [graph["components"][c] for c in feat.get("component_ids", []) if c in graph["components"]]
         last = graph.get("last_tests", {}).get(feat["id"])
         mermaid = render_feature_tree_mermaid(graph, feat, comps)
+        shared = _shared_of(graph, feat)
+        detail = {"feature": feat, "components": comps, "shared_components": shared, "last_test": last}
         outputs = {
-            "json": json.dumps({"feature": feat, "components": comps, "last_test": last}, indent=2, default=str),
+            "json": json.dumps(detail, indent=2, default=str),
             "markdown": render_feature_markdown(graph, feat, comps, last, mermaid),
             "mermaid": mermaid,
         }
@@ -467,6 +570,12 @@ class FeatureGraphEngine:
                 fresh_components[c.id] = _component_definition(
                     c, sc, hp, poms_by_screen, sc.last_observation.source_tool
                 )
+
+        for sc in screens:
+            extras = _extra_components(sc)
+            fresh_components.update(extras)
+            fresh_screens[sc.id]["component_ids"] = sorted([*fresh_screens[sc.id]["component_ids"], *extras])
+        shared_components = _mark_shared(fresh_components)
 
         # Derive features from BusinessProcesses first (richest semantics)
         for p in processes:
@@ -664,6 +773,9 @@ class FeatureGraphEngine:
                 status="active",
             )
             fresh_features[fid] = node
+        fresh_features = {
+            fid: _split_shared(feat, fresh_screens, fresh_components) for fid, feat in fresh_features.items()
+        }
         merged_features, f_diff = _merge_bucket(old_features, fresh_features, label="features", now=now)
         for feat in merged_features.values():
             if feat.get("status") == "stale":
@@ -725,6 +837,7 @@ class FeatureGraphEngine:
                 "features": merged_features,
                 "screens": merged_screens,
                 "components": merged_components,
+                "shared_components": shared_components,
                 "edges": [
                     {
                         "id": e.id,
@@ -791,7 +904,7 @@ class FeatureGraphEngine:
             )
         sids = list(dict.fromkeys(alias.get(s, s) for s in screen_ids or []))
         if component_ids:
-            valid_cids = {c.id for c in repo.list_components(app.id)}
+            valid_cids = {c.id for c in repo.list_components(app.id)} | set(graph["components"])
             unknown_comps = [cid for cid in component_ids if cid not in valid_cids]
             if unknown_comps:
                 raise SafetyError(
@@ -841,6 +954,7 @@ class FeatureGraphEngine:
         )
         if pinned:
             node["pinned_component_ids"] = pinned
+        node = _split_shared(node, graph["screens"], graph["components"])
         digest = stable_hash(node)
         unchanged = prev is not None and prev.get("content_hash") == digest
         if not unchanged:
@@ -855,6 +969,10 @@ class FeatureGraphEngine:
             mod_entry.pop("stale_since", None)
             mod_entry["feature_ids"] = sorted({*mod_entry.get("feature_ids", []), fid})
             mod_entry["screen_ids"] = sorted({*mod_entry.get("screen_ids", []), *merged_sids})
+            # re-hash the modules touched here, or the next build reports them as changed again
+            for entry in graph["modules"].values():
+                body = {k: v for k, v in entry.items() if k not in ("content_hash", "updated_at")}
+                entry["content_hash"] = stable_hash(body)
             graph["version"] += 1
             graph["updated_at"] = now
             graph["summary"]["features"] = len(graph["features"])
@@ -934,6 +1052,8 @@ class FeatureGraphEngine:
             feature=feat,
             screens=screens,
             components=comps,
+            groups=_group_components(comps),
+            shared_components=_shared_of(graph, feat),
             stale_components=[c for c in comps if c.get("status") == "stale"],
             other_matches=[f["name"] for f in matches[1:10]],
             last_test=graph.get("last_tests", {}).get(feat["id"]),
@@ -986,8 +1106,13 @@ def render_feature_graph_mermaid(graph: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _shared_of(graph: dict[str, Any], feat: dict[str, Any]) -> list[dict[str, Any]]:
+    defined = graph.get("shared_components", {})
+    return [defined[i] for i in feat.get("shared_component_ids", []) if i in defined]
+
+
 def render_feature_tree_mermaid(graph: dict[str, Any], feat: dict[str, Any], comps: list[dict[str, Any]]) -> str:
-    """Home -> observed steps -> feature -> screens -> components."""
+    """Home -> observed steps -> feature -> screens -> forms -> components, with shared ones collapsed."""
     screens = graph["screens"]
     ids: dict[str, str] = {}
     lines = ["flowchart TD"]
@@ -1012,12 +1137,36 @@ def render_feature_tree_mermaid(graph: dict[str, Any], feat: dict[str, Any], com
     for sid in feat.get("screen_ids", []):
         page = node(f"page:{sid}", f"Screen {screens.get(sid, {}).get('name', sid)}")
         lines.append(f"  {root} --> {page}")
-        for comp in (c for c in comps if c["screen_id"] == sid):
-            defn = comp.get("definition", {})
-            required = " required" if defn.get("constraints", {}).get("required") else ""
-            leaf = node(comp["id"], f"{comp['kind']} {defn.get('label')} ({defn.get('type')}{required})")
-            lines.append(f"  {page} --> {leaf}")
+        on_page = {c["id"]: c for c in comps if c["screen_id"] == sid}
+        for title, members in _group_components(list(on_page.values())).items():
+            parent = page if title == "Other" else node(f"{sid}:{title}", title)
+            if parent != page:
+                lines.append(f"  {page} --> {parent}")
+            for comp in (on_page[i] for i in members):
+                defn = comp.get("definition", {})
+                required = " required" if defn.get("constraints", {}).get("required") else ""
+                leaf = node(comp["id"], f"{comp['kind']} {defn.get('label')} ({defn.get('type')}{required})")
+                lines.append(f"  {parent} --> {leaf}")
+    if shared := _shared_of(graph, feat):
+        leaf = node("shared", "Shared " + ", ".join(c["name"] for c in shared))
+        lines.append(f"  {root} -.-> {leaf}")
     return "\n".join(lines) + "\n"
+
+
+def _component_table(items: list[dict[str, Any]]) -> list[str]:
+    lines = [
+        "| Component | Kind | Type | Page | How to locate (most stable first) | Details | POM |",
+        "|-----------|------|------|------|-----------------------------------|---------|-----|",
+    ]
+    for c in items:
+        defn, how = c.get("definition", {}), c.get("how_to_get", {})
+        locators = "; ".join(f"{loc['strategy']}: {loc['value']}" for loc in how.get("locators") or [])
+        details = ", ".join(f"{k}={v}" for k, v in (defn.get("constraints") or {}).items() if v is not False)
+        details = details or ", ".join(defn.get("columns") or [])
+        pom = ", ".join(f"{p['pom_class']}.{p['locator_key']}" for p in how.get("pom_refs") or [])
+        cells = (c["name"], c["kind"], defn.get("type"), how.get("page_url"), locators, details, pom)
+        lines.append("| " + " | ".join(_md_cell(v) or "-" for v in cells) + " |")
+    return lines
 
 
 def render_feature_markdown(
@@ -1036,17 +1185,12 @@ def render_feature_markdown(
         f"- Last test: {tested}",
         "",
         "## Components",
-        "",
-        "| Component | Kind | Type | Page | How to locate (most stable first) | Constraints | POM |",
-        "|-----------|------|------|------|-----------------------------------|-------------|-----|",
     ]
-    for c in comps:
-        defn, how = c.get("definition", {}), c.get("how_to_get", {})
-        locators = "; ".join(f"{loc['strategy']}: {loc['value']}" for loc in how.get("locators", []))
-        constraints = ", ".join(f"{k}={v}" for k, v in (defn.get("constraints") or {}).items())
-        pom = ", ".join(f"{p['pom_class']}.{p['locator_key']}" for p in how.get("pom_refs", []))
-        cells = (c["name"], c["kind"], defn.get("type"), how.get("page_url"), locators, constraints, pom)
-        lines.append("| " + " | ".join(_md_cell(v) or "-" for v in cells) + " |")
+    by_id = {c["id"]: c for c in comps}
+    for title, members in _group_components(comps).items():
+        lines += ["", f"### {title}", "", *_component_table([by_id[i] for i in members])]
+    if shared := _shared_of(graph, feat):
+        lines += ["", "## Shared components", "", *_component_table(shared)]
     lines += ["", "## Graph", "", "```mermaid", mermaid.rstrip(), "```"]
     return "\n".join(lines) + "\n"
 

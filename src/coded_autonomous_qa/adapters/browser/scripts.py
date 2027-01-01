@@ -53,6 +53,17 @@ OBSERVE_JS = (
   const hintOf = (el) => refs(el, 'aria-describedby').filter(t => !isErr(t)).map(txt).filter(Boolean).join(' ').slice(0, 300) || null;
   const groupLabel = (el) => { const fs = el.closest('fieldset'); const lg = fs && fs.querySelector('legend');
     return lg ? txt(lg).replace(/\s*\*\s*$/, '') : null; };
+  const named = (el, ...inner) => { const al = el.getAttribute('aria-label'); if (al) return al.slice(0, 200);
+    const by = refs(el, 'aria-labelledby').map(txt).filter(Boolean).join(' '); if (by) return by.slice(0, 200);
+    for (const s of inner) { const t = txt(el.querySelector(s)); if (t) return t.replace(/\s*\*\s*$/, '').slice(0, 200); }
+    return (el.getAttribute('name') || el.id || '').slice(0, 200) || null; };
+  const formOf = (el) => { const fs = el.closest('fieldset'); const lg = fs && fs.querySelector('legend');
+    if (lg && txt(lg)) return txt(lg).replace(/\s*\*\s*$/, '').slice(0, 200);
+    const f = el.closest('form, [role=form]'); return f ? named(f, 'h1, h2, h3, h4') : null; };
+  const regionOf = (el) => { const r = el.closest('header, nav, footer, [role=banner], [role=navigation], [role=contentinfo]');
+    if (!r || r.closest('main, article, form, dialog')) return null;
+    const t = r.getAttribute('role') || r.tagName.toLowerCase();
+    return t === 'banner' || t === 'header' ? 'header' : t === 'contentinfo' || t === 'footer' ? 'footer' : 'nav'; };
   const fields = []; const seen = new Set(); const radios = new Map();
   for (const el of document.querySelectorAll('input, select, textarea')) {
     const type = (el.tagName === 'SELECT') ? 'select' : (el.tagName === 'TEXTAREA' ? 'textarea' : (el.type || 'text'));
@@ -65,7 +76,7 @@ OBSERVE_JS = (
         g = { name: el.name, label: groupLabel(el), type: 'radio', required: false,
           required_marker: !!(el.closest('fieldset') && /\*|required/i.test(txt(el.closest('fieldset').querySelector('legend')))),
           min_length: null, max_length: null, min: null, max: null, pattern: null, options: [], placeholder: null,
-          default_value: null, enabled: false, visible: false, selector: sel({ name: el.name }), hint: hintOf(el), validation_messages: [] };
+          default_value: null, enabled: false, visible: false, selector: sel({ name: el.name }), hint: hintOf(el), validation_messages: [], form: formOf(el), region: regionOf(el) };
         radios.set(el.name, g); fields.push(g); }
       const choice = (el.labels && el.labels.length ? txt(el.labels[0]) : '') || el.value;
       if (choice) g.options.push(choice);
@@ -83,7 +94,7 @@ OBSERVE_JS = (
       min: num(el.getAttribute('min')), max: num(el.getAttribute('max')), pattern: el.getAttribute('pattern'),
       options: el.tagName === 'SELECT' ? Array.from(el.options).map(o => txt(o)).filter(Boolean) : [],
       placeholder: el.placeholder || null, enabled: !el.disabled, visible: vis(el), selector: sel(el), hint: hintOf(el),
-      validation_messages: Array.from(new Set([...native, ...fieldErrors(el)])) });
+      validation_messages: Array.from(new Set([...native, ...fieldErrors(el)])), form: formOf(el), region: regionOf(el) });
   }
   const controls = [];
   for (const el of document.querySelectorAll('button, a[href], input[type=submit], input[type=button], [role=button], [role=link], [role=tab], [role=menuitem]')) {
@@ -92,11 +103,19 @@ OBSERVE_JS = (
     const role = el.getAttribute('role');
     const kind = role === 'tab' ? 'tab' : role === 'menuitem' ? 'menu_item' : (el.tagName === 'A' || role === 'link') ? 'link' : 'button';
     controls.push({ label: label.slice(0, 300), kind, href: el.tagName === 'A' ? el.getAttribute('href') : null,
-      selector: el.id ? '#' + CSS.escape(el.id) : null, enabled: !el.disabled });
+      selector: el.id ? '#' + CSS.escape(el.id) : null, enabled: !el.disabled, form: formOf(el), region: regionOf(el) });
   }
   const messages = Array.from(document.querySelectorAll('[role=alert], [aria-live], .error, .error-message, .field-error, .invalid-feedback, .alert, .message, .toast'))
     .filter(vis).map(txt).filter(Boolean).slice(0, 30);
-  return { url: location.href, title: document.title, headings: Array.from(document.querySelectorAll('h1,h2,h3')).map(txt).filter(Boolean).slice(0, 20),
+  const byId = (el) => el.id ? '#' + CSS.escape(el.id) : null;
+  const tables = Array.from(document.querySelectorAll('table, [role=table], [role=grid]')).filter(vis).slice(0, 20)
+    .map((el, i) => { const columns = Array.from(el.querySelectorAll('th, [role=columnheader]')).map(txt).filter(Boolean).slice(0, 30);
+      return { el, columns, name: named(el, 'caption') || columns.join(', ').slice(0, 200) || `Table ${i + 1}` }; })
+    .filter(t => t.columns.length || t.el.querySelector('caption')).map(t => ({ name: t.name, columns: t.columns, selector: byId(t.el) }));
+  // dialogs are listed even while closed: they are part of the page
+  const dialogs = Array.from(document.querySelectorAll('dialog, [role=dialog], [role=alertdialog]')).slice(0, 20)
+    .map(el => ({ title: named(el, 'h1, h2, h3, h4, [class*="title"]'), selector: byId(el) })).filter(d => d.title);
+  return { tables, dialogs, url: location.href, title: document.title, headings: Array.from(document.querySelectorAll('h1,h2,h3')).map(txt).filter(Boolean).slice(0, 20),
     fields, controls, messages: Array.from(new Set(messages)), visible_text_excerpt: txt(document.body).slice(0, 8000) };
 })()
 """
