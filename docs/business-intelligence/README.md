@@ -142,9 +142,11 @@ for every case, from the case's outcome checks:
 
 A scenario's verdict combines its cases (rejected > blocked > unverified > accepted).
 
-A duplicate-submission or failure-recovery case is `accepted` only with a required check that would fail if there were
+In a duplicate-submission or failure-recovery scenario, the case that repeats or abandons the step is `accepted` only with a required check that would fail if there were
 two items: a database value check (for example `SELECT COUNT(*) ...` with `equals_number` `1`), a `count_equals` over
-rows, or an API `count_equals`. "A record exists" holds for two records too, so it leaves the case `unverified`.
+rows, or an API `count_equals`. "A record exists" holds for two records too, so it leaves the case `unverified`,
+and the scenario lists that as a limitation when it is planned. A host agent reports a refused action as `failed`;
+`blocked` means it could not be tried.
 
 A process becomes `verified` only when a run performed every step of an end-to-end scenario and it was accepted; a run
 of some of its cases does not. A later `record_business_check_result` does not re-read the server's own checks.

@@ -282,9 +282,17 @@ class ExecutionEngine:
         actions, secret_note = [], None
         for tc in cases:
             hint = {"run_id": run.id, "test_case_id": tc.id, "report_each_step": True}
+            notes = []
             if deps := self._dependencies(tc):
                 hint["depends_on_case_ids"] = deps
-                hint["note"] = "Run this case only after the cases it depends on passed; otherwise report it blocked."
+                notes.append("Run this case only after the cases it depends on passed; otherwise report it blocked.")
+            if tc.context.get("expects_refusal"):
+                notes.append(
+                    "The business expects a refusal here: if the application refuses or does not offer the action, "
+                    "report that step failed; report blocked only if you could not try it."
+                )
+            if notes:
+                hint["note"] = " ".join(notes)
             reqs = self.ctx.planner.execute_steps(
                 start_urls[tc.id],
                 tc.steps,

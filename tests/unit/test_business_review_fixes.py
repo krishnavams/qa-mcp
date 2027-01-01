@@ -336,3 +336,58 @@ def test_the_fix_brief_names_the_proposed_test(services):
     brief = services.fix_brief.export(services.investigator.get(inv.id))["brief"]
 
     assert brief["regression_test_proposal"]["test_name"] == proposal["title"]
+
+
+# ----------------------------------------------------------------------------- follow-ups to the review
+def _count_check(db) -> OutcomeCheck:
+    return bos._db_check(
+        db,
+        "Exactly one approved application",
+        "SELECT COUNT(*) FROM applications WHERE customer = ? AND status = 'Approved'",
+        Expectation(op="equals_number", value="1"),
+    )
+
+
+def _titled(out, text: str) -> dict:
+    return next(s for s in out["scenarios"] if text in s["title"])
+
+
+def _cannot_count(scenario: dict) -> bool:
+    return any("tell one item from two" in x for x in scenario["limitations"])
+
+
+def test_only_the_case_that_sends_the_step_twice_needs_a_check_that_counts(services, app_db):
+    _ids, pid = bos._process(services, {"submit": [_stored_check(app_db)], "approve": [_count_check(app_db)]})
+    out = bos._plan(services, pid, ScenarioKind.DUPLICATE_SUBMISSION)
+    scenario = _titled(out, "Approve application")
+    maker, checker = bos._cases(services, scenario)
+    customer = next(st.value for st in maker.steps if st.target == "Customer")
+    bos._write(app_db, "INSERT INTO applications VALUES (?, ?)", customer, "Approved")
+    rid = bos._start(services, out["plan_id"], case_ids=[maker.id, checker.id])
+    bos._report_all(services, rid)
+
+    assert bos._case_outcome(services, rid, checker).verdict is A.ACCEPTED
+    assert bos._case_outcome(services, rid, maker).verdict is A.ACCEPTED  # it only sets the item up
+    assert not _cannot_count(scenario)
+
+
+@pytest.mark.parametrize("kind", [ScenarioKind.DUPLICATE_SUBMISSION, ScenarioKind.FAILURE_RECOVERY])
+def test_planning_says_up_front_that_no_check_can_rule_out_a_duplicate(services, app_db, kind):
+    _ids, pid = bos._process(services, {"submit": [_stored_check(app_db)]})
+
+    out = bos._plan(services, pid, kind)
+
+    assert _cannot_count(_titled(out, "Submit for approval"))
+
+
+def test_a_host_is_told_how_to_report_a_refused_action(services, app_db):
+    _ids, pid = bos._process(services, _refusal_checks(app_db))
+    out = bos._plan(services, pid, ScenarioKind.MAKER_CHECKER)
+    _maker, attempt = bos._cases(services, bos._scenario(out, ScenarioKind.MAKER_CHECKER))
+    first = services.execution.start_run(out["plan_id"])
+    services.execution.decide_approval(first["approval_id"], True, "tester")
+
+    started = services.execution.start_run(out["plan_id"], approval_id=first["approval_id"])
+
+    told = [json.dumps(r) for r in started["action_requests"] if "report that step failed" in json.dumps(r)]
+    assert told and all(attempt.id in r for r in told)  # the maker's own requests do not name this case

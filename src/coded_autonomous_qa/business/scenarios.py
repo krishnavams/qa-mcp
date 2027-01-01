@@ -725,7 +725,14 @@ class _CaseBuilder:
                     "opens its screen and fills it; a refusal shows only if the application blocks the screen."
                 )
             attempt = [st.id for st in steps[attempt_from:]] if attempt_from is not None else []
-            self._case(seg, steps, start_url, attempt=attempt, expects_refusal=seg.attempt or (last and repeat_last))
+            self._case(
+                seg,
+                steps,
+                start_url,
+                attempt=attempt,
+                expects_refusal=seg.attempt or (last and repeat_last),
+                proves_one_item=last and (repeat_last or abandon_last),
+            )
 
     def probe(self, pstep: ProcessStep, probe: TestCase, same_screen: list[ProcessStep]) -> None:
         """A negative/boundary probe from the bug hunter, signed in as the step's actor."""
@@ -921,6 +928,7 @@ class _CaseBuilder:
         attempt: list[str] | None = None,
         expects_refusal: bool | None = None,
         checked: bool = True,
+        proves_one_item: bool = False,
     ) -> None:
         if not steps:
             self.limit("A segment produced no steps.")
@@ -928,6 +936,12 @@ class _CaseBuilder:
         refusal = seg.attempt if expects_refusal is None else expects_refusal
         checks = self._checks(seg, steps) if checked else []
         self.check_count += len(checks)
+        if proves_one_item and checks and not any(c.required and c.counts_items() for c in checks):
+            self.limit(
+                f"No check of '{seg.steps[-1].name}' can tell one item from two, so this scenario's business verdict "
+                "will be 'unverified' even if every check holds. Add one, for example SELECT COUNT(*) ... "
+                "equals_number 1."
+            )
         kinds = sorted({_EVIDENCE_OF[c.source] for c in checks if c.source in _EVIDENCE_OF})
         who = seg.actor.name if seg.actor else "anonymous"
         names = ", ".join(s.name for s in seg.steps)
@@ -950,6 +964,7 @@ class _CaseBuilder:
                 "process_step_ids": [s.id for s in seg.steps],
                 "actor_id": seg.actor.id if seg.actor else None,
                 "expects_refusal": refusal,
+                "proves_one_item": proves_one_item,
                 "test_data_token": self.token,
                 "depends_on_case_ids": [c.id for c in self.cases],
                 "outcome_checks": [c.model_dump(mode="json") for c in checks],

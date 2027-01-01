@@ -322,7 +322,9 @@ class OutcomeValidator:
             verdict = A.REJECTED
             reason = "Required check(s) did not hold: " + "; ".join(f"{r.description} ({r.reason})" for r in failed)
         elif all(r.verdict is A.ACCEPTED and r.verification is IV for r in required) and (
-            base["scenario_kind"] in _ONE_ITEM_KINDS and not any(c.required and _counts_items(c) for c in checks)
+            base["scenario_kind"] in _ONE_ITEM_KINDS
+            and ctx.get("proves_one_item", True)  # not the cases that only set the item up
+            and not any(c.required and c.counts_items() for c in checks)
         ):
             verdict, reason = (
                 A.UNVERIFIED,
@@ -650,23 +652,6 @@ def _reached(tc: TestCase, checks: list[OutcomeCheck], by_step: dict[str, StepRe
             detail = f": {r.error}" if r is not None and r.error else ""
             return False, f"the refusal was never attempted (the attempt was {status}{detail})"[:1000]
     return True, ""
-
-
-def _counts_items(c: OutcomeCheck) -> bool:
-    """Whether the check would fail if there were two items instead of one."""
-    if c.expect is None:
-        return False
-    op = c.expect.op
-    if c.source is OutcomeSource.API_GET:
-        return op is ExpectOp.COUNT_EQUALS
-    if c.source is not OutcomeSource.DATABASE:
-        return False  # a HAR or log counts requests and lines, not items
-    query = c.query or ""
-    if re.search(r"\blimit\s+1\b", query, re.I):
-        return False
-    if op is ExpectOp.COUNT_EQUALS:
-        return not re.search(r"\bcount\s*\(", query, re.I)  # an aggregate is always one row
-    return op not in COUNT_OPS  # a value check needs exactly one row
 
 
 def _compare_rows(
