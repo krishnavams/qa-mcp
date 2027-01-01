@@ -59,7 +59,13 @@ OBSERVE_JS = (
     return (el.getAttribute('name') || el.id || '').slice(0, 200) || null; };
   const formOf = (el) => { const fs = el.closest('fieldset'); const lg = fs && fs.querySelector('legend');
     if (lg && txt(lg)) return txt(lg).replace(/\s*\*\s*$/, '').slice(0, 200);
-    const f = el.closest('form, [role=form]'); return f ? named(f, 'h1, h2, h3, h4') : null; };
+    const f = el.closest('form, [role=form]'); if (f) return named(f, 'h1, h2, h3, h4');
+    // forms built from plain containers: the nearest labelled group, or one introduced by its own sub-heading
+    for (let b = el.parentElement, i = 0; b && i < 5 && !b.matches('body, main'); i++, b = b.parentElement) {
+      if (b.matches('[role=group], [role=region], section') && (b.getAttribute('aria-label') || b.getAttribute('aria-labelledby'))) return named(b);
+      const h = b.querySelector(':scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6');
+      if (h && txt(h)) return txt(h).slice(0, 200); }
+    return null; };
   const regionOf = (el) => { const r = el.closest('header, nav, footer, [role=banner], [role=navigation], [role=contentinfo]');
     if (!r || r.closest('main, article, form, dialog')) return null;
     const t = r.getAttribute('role') || r.tagName.toLowerCase();
@@ -103,7 +109,7 @@ OBSERVE_JS = (
     const role = el.getAttribute('role');
     const kind = role === 'tab' ? 'tab' : role === 'menuitem' ? 'menu_item' : (el.tagName === 'A' || role === 'link') ? 'link' : 'button';
     controls.push({ label: label.slice(0, 300), kind, href: el.tagName === 'A' ? el.getAttribute('href') : null,
-      selector: el.id ? '#' + CSS.escape(el.id) : null, enabled: !el.disabled, form: formOf(el), region: regionOf(el) });
+      selector: el.id ? '#' + CSS.escape(el.id) : null, enabled: !el.disabled, form: kind === 'button' ? formOf(el) : null, region: regionOf(el) });
   }
   const messages = Array.from(document.querySelectorAll('[role=alert], [aria-live], .error, .error-message, .field-error, .invalid-feedback, .alert, .message, .toast'))
     .filter(vis).map(txt).filter(Boolean).slice(0, 30);

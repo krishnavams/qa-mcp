@@ -151,6 +151,11 @@ class Services:
         except Exception:
             log.exception("knowledge sync failed", extra={"ctx": {"app": app_id}})
 
+    def sync_all(self) -> None:
+        """After results or a dependency map arrive, which are not tied to one application."""
+        for app in self.repo.list_applications():
+            self.sync_knowledge(app.id)
+
     def _on_run_finished(self, run: Any, results: list[Any]) -> dict[str, Any]:
         tested = self.feature_graph.record_run(run, results)
         if run.app_id:
@@ -318,7 +323,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         via_action: str | None = None,
     ) -> dict[str, Any]:
         """Store what a host tool observed on one screen (fields, controls, messages, screenshot path). Within an
-        exploration run, returns the next action requests."""
+        exploration run, returns the next action requests. Also report, when visible: each field's and button's form
+        or section (`form`), header/nav/footer placement (`region`), `tables`, `dialogs` and `messages`; the feature
+        graph is built from them."""
         out = svc.explorer.record_screen_observation(
             app_id, observation, run_id, pending_id, from_screen_id, via_action
         )
@@ -632,7 +639,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     @tool("execution", RECORDING)
     def ingest_test_results(run_id: str, junit_path: str | None = None) -> dict[str, Any]:
         """Ingest JUnit XML written by the project's runner; updates test history for regression learning."""
-        return svc.execution.ingest_test_results(run_id, junit_path)
+        out = svc.execution.ingest_test_results(run_id, junit_path)
+        svc.sync_all()
+        return out
 
     # ======================================================================
     # Engine 20 — Autonomous Regression Brain
@@ -649,7 +658,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     @tool("discovery", RECORDING)
     def map_test_dependencies(repo_path: str) -> dict[str, Any]:
         """Static import graph of the repo: test→module, test→POM and POM→screen dependencies."""
-        return svc.regression.map_test_dependencies(repo_path)
+        out = svc.regression.map_test_dependencies(repo_path)
+        svc.sync_all()
+        return out
 
     @tool("discovery", READ_ONLY)
     def identify_impacted_components(change_id: str) -> dict[str, Any]:
