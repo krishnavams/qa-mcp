@@ -348,7 +348,8 @@ class VisualA11yEngine:
                 "Add a descriptive <title> element describing the screen purpose.",
             )
 
-        field_names = Counter(f.name for f in obs.fields if f.name)
+        # radio buttons and checkboxes in one group share a name by design
+        field_names = Counter(f.name for f in obs.fields if f.name and f.type not in ("radio", "checkbox"))
         for name, count in field_names.items():
             if count > 1:
                 add(

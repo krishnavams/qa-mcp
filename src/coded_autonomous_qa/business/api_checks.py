@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlsplit
 
 from coded_autonomous_qa.business.models import (
     COUNT_OPS,
@@ -41,6 +42,11 @@ A = AcceptanceVerdict
 _MISSING = object()
 
 
+def _origin(url: str) -> tuple[str, str, int]:
+    parts = urlsplit(url)
+    return parts.scheme, (parts.hostname or "").lower(), parts.port or (443 if parts.scheme == "https" else 80)
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -49,7 +55,10 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
     ) -> urllib.request.Request | None:
         validate_app_url(newurl, self.settings)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and _origin(newurl) != _origin(req.full_url):
+            redirected.remove_header("Authorization")  # the token was meant for the first origin only
+        return redirected
 
 
 def extract_json_path(data: Any, path: str | None) -> Any:
