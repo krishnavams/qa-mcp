@@ -141,6 +141,21 @@ class Services:
         self.fix_brief = FixBriefBuilder(self.ctx)
         self.feature_graph = FeatureGraphEngine(self.ctx)
         self.workspace_memory = WorkspaceMemoryEngine(self.ctx)
+        self.execution.finish_hooks.append(self._on_run_finished)
+
+    def sync_knowledge(self, app_id: str) -> None:
+        """Bring the feature graph and memory snapshot up to date. Never changes the calling tool's outcome."""
+        try:
+            self.feature_graph.build(app_id)
+            self.workspace_memory.export_memory_snapshot(app_id)
+        except Exception:
+            log.exception("knowledge sync failed", extra={"ctx": {"app": app_id}})
+
+    def _on_run_finished(self, run: Any, results: list[Any]) -> dict[str, Any]:
+        tested = self.feature_graph.record_run(run, results)
+        if run.app_id:
+            self.workspace_memory.export_memory_snapshot(run.app_id)
+        return {"features_tested": tested} if tested else {}
 
 
 def _postgres_status(settings: Settings) -> list[dict[str, Any]]:
@@ -289,7 +304,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     ) -> dict[str, Any]:
         """Start zero-touch exploration. Returns observation action requests for the host's browser/vision tools;
         report each screen with record_screen_observation. Destructive controls are never followed."""
-        return svc.explorer.explore_application(app_id, start_url, max_screens, include_form_submissions)
+        out = svc.explorer.explore_application(app_id, start_url, max_screens, include_form_submissions)
+        svc.sync_knowledge(app_id)
+        return out
 
     @tool("discovery", RECORDING)
     def record_screen_observation(
@@ -302,9 +319,11 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     ) -> dict[str, Any]:
         """Store what a host tool observed on one screen (fields, controls, messages, screenshot path). Within an
         exploration run, returns the next action requests."""
-        return svc.explorer.record_screen_observation(
+        out = svc.explorer.record_screen_observation(
             app_id, observation, run_id, pending_id, from_screen_id, via_action
         )
+        svc.sync_knowledge(app_id)
+        return out
 
     @tool("discovery", RECORDING)
     def record_navigation(
@@ -316,7 +335,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         evidence_path: str | None = None,
     ) -> dict[str, Any]:
         """Record an observed transition between two known screens."""
-        return svc.explorer.record_navigation(app_id, from_screen_id, to_screen_id, action, source_tool, evidence_path)
+        out = svc.explorer.record_navigation(app_id, from_screen_id, to_screen_id, action, source_tool, evidence_path)
+        svc.sync_knowledge(app_id)
+        return out
 
     @tool("discovery", READ_ONLY)
     def get_application_map(app_id: AppId) -> dict[str, Any]:
@@ -1216,10 +1237,11 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             tags=tags,
         )
 
-    @tool("discovery", READ_ONLY)
+    @tool("discovery", RECORDING)
     def get_feature_path(app_id: AppId, feature_query: str) -> dict[str, Any]:
         """Return a feature's taxonomy breadcrumb, shortest observed navigation path from Home, and every linked
-        component's full definition plus how to get/locate it (selector, vision description, POM ref, Home path)."""
+        component's full definition plus how to get/locate it (locators, page URL, POM ref, Home path). Refreshes the
+        graph first and writes this feature's own JSON/Markdown/Mermaid graph under <data_dir>/graph/features/."""
         return svc.feature_graph.get_feature_path(app_id, feature_query)
 
     @tool("discovery", READ_ONLY)

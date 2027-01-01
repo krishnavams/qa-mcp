@@ -53,7 +53,8 @@ All settings are environment variables, normally set in the Coded MCP block (see
 | `CODED_QA_MAX_SCREENS_PER_RUN` | `40` | Exploration limit. |
 | `CODED_QA_AUTOMATION_ENGINE` | *(profile's engine)* | `coded-browser`, `pymidsense`, `playwright` or `selenium` — see [engines.md](engines.md). |
 | `CODED_QA_BROWSER`, `CODED_QA_HEADLESS`, `CODED_QA_BROWSER_EXECUTABLE`, `CODED_QA_WEBDRIVER_PATH`, `CODED_QA_WEBDRIVER_ARGS`, `CODED_QA_SELENIUM_REMOTE_URL`, `CODED_QA_ACTION_TIMEOUT_MS`, `CODED_QA_VIEWPORT` | | Direct-engine browser options ([engines.md](engines.md#browser-options-direct-engines)). |
-| `CODED_QA_DATA_DIR` | `~/Library/Application Support/coded-autonomous-qa` | Override the data location. |
+| `CODED_QA_DATA_DIR` | `<project>/.qa-mcp` inside a project, else `~/Library/Application Support/coded-autonomous-qa` | Override the data location. |
+| `CODED_QA_LOCAL_STORAGE` | unset (project-local inside a project) | `false` keeps data out of the project. |
 | `CODED_QA_LOG_LEVEL` | `INFO` | Log level (stderr, JSON lines). |
 
 Check the result at any time:

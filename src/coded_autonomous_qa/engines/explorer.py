@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, deque
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -59,6 +60,11 @@ SUBMIT_WORDS = re.compile(
     re.IGNORECASE,
 )
 REPORT_TOOL = "record_screen_observation"
+
+
+def _seen_now() -> str:
+    """Microsecond precision, so two observations in the same second still have an order."""
+    return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
 class ExplorerEngine:
@@ -332,13 +338,19 @@ class ExplorerEngine:
                 update={
                     "last_observation": obs,
                     "observation_count": existing.observation_count + 1,
-                    "last_seen": utcnow(),
+                    "last_seen": _seen_now(),
                     "title": obs.title or existing.title,
                 }
             )
         else:
             screen = Screen(
-                app_id=app.id, name=screen_name(obs), url=obs.url, fingerprint=fp, title=obs.title, last_observation=obs
+                app_id=app.id,
+                name=screen_name(obs),
+                url=obs.url,
+                fingerprint=fp,
+                title=obs.title,
+                last_observation=obs,
+                last_seen=_seen_now(),
             )
         existing_ids: dict[tuple[str, str], deque[str]] = {}
         if existing:

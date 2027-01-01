@@ -124,7 +124,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 |---|---|---|---|
 | `build_feature_graph` | discovery | `app_id`*, `home_screen_id`, `feature_hints` | Build or incrementally update the app's feature taxonomy & Home->Feature graph under <data_dir>/graph/ (e.g. .qa-mcp/graph/). Untouched modules, features, screens and components are preserved verbatim; removed items are marked 'stale' instead of deleted; every change bumps the version and saves JSON/MD/Mermaid. |
 | `upsert_feature_node` | discovery | `app_id`*, `feature_name`*, `module`, `screen_ids`, `component_ids`, `description`, `tags` | Add or update a single feature node in the incremental feature graph without changing any untouched module, feature, screen, or component. |
-| `get_feature_path` | discovery | `app_id`*, `feature_query`* | Return a feature's taxonomy breadcrumb, shortest observed navigation path from Home, and every linked component's full definition plus how to get/locate it (selector, vision description, POM ref, Home path). |
+| `get_feature_path` | discovery | `app_id`*, `feature_query`* | Return a feature's taxonomy breadcrumb, shortest observed navigation path from Home, and every linked component's full definition plus how to get/locate it (locators, page URL, POM ref, Home path). Refreshes the graph first and writes this feature's own JSON/Markdown/Mermaid graph under <data_dir>/graph/features/. |
 
 ## Workspace storage and memory
 

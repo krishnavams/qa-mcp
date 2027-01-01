@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from coded_autonomous_qa.engines.context import EngineContext, result
+from coded_autonomous_qa.engines.context import EngineContext, normalise_path, result
 from coded_autonomous_qa.knowledge.models import (
     Application,
     Component,
@@ -31,6 +31,9 @@ from coded_autonomous_qa.knowledge.models import (
     NavigationEdge,
     PomReference,
     Screen,
+    StepResult,
+    StepStatus,
+    TestRun,
     stable_hash,
     utcnow,
 )
@@ -121,6 +124,49 @@ def _md_cell(value: Any) -> str:
     return cleaned.replace("|", "\\|").strip()
 
 
+def _superseded_screens(screens: list[Screen]) -> dict[str, str]:
+    """Older versions of a page, mapped to the version observed most recently.
+
+    A screen's identity includes its field names, so adding one field records a second screen. Same path, same name
+    and at least half the fields in common means it is the same page changed; disjoint field sets (wizard steps on
+    one URL) stay separate.
+    """
+    current: dict[tuple[str, str], list[Screen]] = {}
+    alias: dict[str, str] = {}
+    for sc in sorted(screens, key=lambda s: s.last_seen, reverse=True):
+        names = {f.name.lower() for f in sc.last_observation.fields}
+        peers = current.setdefault((normalise_path(sc.url), sc.name.lower()), [])
+        for peer in peers:
+            other = {f.name.lower() for f in peer.last_observation.fields}
+            if names and other and len(names & other) / len(names | other) >= 0.5:
+                alias[sc.id] = peer.id
+                break
+        else:
+            peers.append(sc)
+    return alias
+
+
+def _remap_edges(edges: list[NavigationEdge], alias: dict[str, str]) -> list[NavigationEdge]:
+    out: dict[tuple[str, str, str], NavigationEdge] = {}
+    for e in edges:
+        src, dst = alias.get(e.from_screen_id, e.from_screen_id), alias.get(e.to_screen_id, e.to_screen_id)
+        if src != dst:
+            out[(src, dst, e.action)] = e.model_copy(update={"from_screen_id": src, "to_screen_id": dst})
+    return list(out.values())
+
+
+def _locators(data: dict[str, Any], kind: str) -> list[dict[str, str]]:
+    """Every observed way to find a component, most stable first."""
+    found = [
+        ("css", data.get("selector")),
+        ("name", f'[name="{data["name"]}"]' if kind == "field" and data.get("name") else None),
+        ("label", data.get("label") if kind == "field" else None),
+        ("text", data.get("label") if kind == "control" else None),
+        ("vision", data.get("vision_description")),
+    ]
+    return [{"strategy": s, "value": str(v)} for s, v in found if v]
+
+
 def _component_definition(
     comp: Component,
     screen: Screen,
@@ -171,6 +217,8 @@ def _component_definition(
                 "validation_messages": d.get("validation_messages") or [],
             },
             "how_to_get": {
+                "page_url": screen.url,
+                "locators": _locators(d, comp.kind),
                 "selector": selector,
                 "vision_description": d.get("vision_description"),
                 "pom_refs": pom_refs,
@@ -272,6 +320,79 @@ class FeatureGraphEngine:
             old.unlink(missing_ok=True)
         return {"json_path": path, "markdown_path": md_path, "mermaid_path": mmd_path, "snapshot_path": snap_path}
 
+    def _current(self, app_id: str) -> dict[str, Any]:
+        """The graph brought up to date with the latest knowledge (a no-op merge when nothing changed)."""
+        self.build(app_id)
+        graph = self._load(app_id)
+        assert graph is not None
+        return graph
+
+    def record_run(self, run: TestRun, results: list[StepResult]) -> list[str]:
+        """Note a finished run on every feature whose screen or business process its test cases exercised."""
+        if not run.app_id:
+            return []
+        app = self.ctx.repo.get_application(run.app_id)
+        graph = self._current(app.id)
+        by_case: dict[str, list[StepResult]] = {}
+        for r in results:
+            by_case.setdefault(r.test_case_id, []).append(r)
+        hits: dict[str, dict[str, set[Any]]] = {}
+        for case_id, steps in by_case.items():
+            case = self.ctx.repo.get_test_case(case_id)
+            planned = case.context.get("screen_id")
+            screen_ids = {graph.get("screen_aliases", {}).get(planned, planned)} - {None}
+            if not screen_ids and case.start_url:
+                path = urlsplit(case.start_url).path.rstrip("/")
+                screen_ids = {
+                    sid for sid, sc in graph["screens"].items() if urlsplit(sc["url"]).path.rstrip("/") == path
+                }
+            process_id = case.context.get("process_id")
+            for fid, feat in graph["features"].items():
+                if feat.get("status") == "stale":
+                    continue
+                if screen_ids & set(feat.get("screen_ids", [])) or (
+                    process_id and feat.get("process_id") == process_id
+                ):
+                    hit = hits.setdefault(fid, {"cases": set(), "statuses": set()})
+                    hit["cases"].add(case_id)
+                    hit["statuses"].update(r.status for r in steps)
+        for fid, hit in hits.items():
+            if StepStatus.FAILED in hit["statuses"]:
+                outcome = "failed"
+            elif hit["statuses"] & {StepStatus.BLOCKED, StepStatus.SKIPPED}:
+                outcome = "incomplete"
+            else:
+                outcome = "passed"
+            graph.setdefault("last_tests", {})[fid] = {
+                "run_id": run.id,
+                "outcome": outcome,
+                "verification": run.summary.get("pass_basis"),
+                "at": run.finished_at,
+                "test_case_ids": sorted(hit["cases"]),
+            }
+        if hits:
+            self._save(app, graph)
+        return sorted(graph["features"][fid]["name"] for fid in hits)
+
+    def _export_feature(self, app_id: str, graph: dict[str, Any], feat: dict[str, Any]) -> dict[str, str]:
+        """Write one feature's Home->Feature->component graph as JSON, Markdown and Mermaid."""
+        base = data_path(self.ctx.settings, "graph", "features", f"graph-{app_id}", _slug(feat["id"][5:], 60))
+        base.parent.mkdir(parents=True, exist_ok=True)
+        comps = [graph["components"][c] for c in feat.get("component_ids", []) if c in graph["components"]]
+        last = graph.get("last_tests", {}).get(feat["id"])
+        mermaid = render_feature_tree_mermaid(graph, feat, comps)
+        outputs = {
+            "json": json.dumps({"feature": feat, "components": comps, "last_test": last}, indent=2, default=str),
+            "markdown": render_feature_markdown(graph, feat, comps, last, mermaid),
+            "mermaid": mermaid,
+        }
+        files: dict[str, str] = {}
+        for key, suffix in (("json", ".json"), ("markdown", ".md"), ("mermaid", ".mermaid")):
+            path = base.parent / f"{base.name}{suffix}"
+            path.write_text(outputs[key], encoding="utf-8")
+            files[key] = str(path)
+        return files
+
     def build(
         self,
         app_id: str,
@@ -298,11 +419,22 @@ class FeatureGraphEngine:
 
         effective_home = home_screen_id or (existing or {}).get("home_screen_id")
         home = _pick_home_screen(screens, effective_home)
+        alias = _superseded_screens(screens)
+        comp_key = {c.id: (alias.get(c.screen_id, c.screen_id), c.kind, c.name.lower()) for c in components}
+        live_components = {comp_key[c.id]: c.id for c in components if c.screen_id not in alias}
+        cid_alias = {cid: live_components.get(key, cid) for cid, key in comp_key.items()}
+        screens = [s for s in screens if s.id not in alias]
+        components = [c for c in components if c.screen_id not in alias]
+        edges = _remap_edges(edges, alias)
+        home = None if home is None else next(s for s in screens if s.id == alias.get(home.id, home.id))
         paths = _bfs_paths(home.id if home else None, edges)
         screen_by_id = {s.id: s for s in screens}
         comp_by_screen: dict[str, list[Component]] = {}
         for c in components:
             comp_by_screen.setdefault(c.screen_id, []).append(c)
+        rules = [r.model_copy(update={"screen_id": alias.get(r.screen_id, r.screen_id)}) for r in rules]
+        for old_sid, new_sid in alias.items():
+            poms_by_screen.setdefault(new_sid, []).extend(poms_by_screen.pop(old_sid, []))
 
         fresh_screens: dict[str, dict[str, Any]] = {}
         fresh_components: dict[str, dict[str, Any]] = {}
@@ -340,8 +472,8 @@ class FeatureGraphEngine:
         for p in processes:
             fid = _unique_fid(_slug(p.name), fresh_features, p.id)
             mod = p.modules[0].lower() if p.modules else "general"
-            sids = sorted({st.screen_id for st in p.steps if st.screen_id})
-            cids = sorted({cid for st in p.steps for cid in st.component_ids})
+            sids = sorted({alias.get(st.screen_id, st.screen_id) for st in p.steps if st.screen_id})
+            cids = sorted({cid_alias.get(cid, cid) for st in p.steps for cid in st.component_ids})
             rids = sorted({rid for st in p.steps for rid in st.rule_ids})
             target_screen = _pick_entry_screen(sids, paths)
             fresh_features[fid] = {
@@ -370,7 +502,7 @@ class FeatureGraphEngine:
             if base_fid in fresh_features and fresh_features[base_fid].get("origin") == "business_process":
                 continue
             fid = _unique_fid(_slug(wf.name), fresh_features, wf.id)
-            sids = [sid for sid in wf.screen_ids if sid in screen_by_id]
+            sids = list(dict.fromkeys(a for sid in wf.screen_ids if (a := alias.get(sid, sid)) in screen_by_id))
             mod = _module_of(screen_by_id[sids[0]].url) if sids else "general"
             target_screen = _pick_entry_screen(sids, paths)
             fresh_features[fid] = {
@@ -417,7 +549,25 @@ class FeatureGraphEngine:
 
         # Preserve manual upsert_feature enrichments (module, description, tags, pinned screens/components)
         old = existing or {"modules": {}, "features": {}, "screens": {}, "components": {}, "version": 0}
-        old_features = old.get("features") or {}
+        old_features = {
+            fid: {
+                **f,
+                **(
+                    {
+                        key: sorted({mapping.get(i, i) for i in f[key]})
+                        for key, mapping in (
+                            ("screen_ids", alias),
+                            ("component_ids", cid_alias),
+                            ("pinned_component_ids", cid_alias),
+                        )
+                        if key in f
+                    }
+                    if f.get("origin") == "user_declared"
+                    else {}
+                ),
+            }
+            for fid, f in (old.get("features") or {}).items()
+        }
         for fid, derived in list(fresh_features.items()):
             prev = old_features.get(fid)
             if not prev or prev.get("origin") != "user_declared":
@@ -425,8 +575,10 @@ class FeatureGraphEngine:
             merged_sids = sorted(
                 {*derived["screen_ids"], *(sid for sid in (prev.get("screen_ids") or []) if sid in screen_by_id)}
             )
+            pinned = [cid for cid in prev.get("pinned_component_ids") or [] if cid in fresh_components]
             merged_cids = sorted(
-                {
+                pinned
+                or {
                     *derived["component_ids"],
                     *(cid for cid in (prev.get("component_ids") or []) if cid in fresh_components),
                 }
@@ -449,8 +601,9 @@ class FeatureGraphEngine:
                 "home_path": paths.get(target_screen or "", []),
                 "home_path_readable": self._readable_path(home, paths.get(target_screen or ""), screen_by_id),
             }
-            if "tags" in prev:
-                updated_node["tags"] = list(prev["tags"])
+            for key in ("tags", "pinned_component_ids"):
+                if key in prev:
+                    updated_node[key] = list(prev[key])
             fresh_features[fid] = updated_node
 
         # Optional explicit feature hints from the caller
@@ -460,8 +613,9 @@ class FeatureGraphEngine:
                 continue
             fid = f"feat:{_slug(fname)}"
             mod = str(hint.get("module") or "general").strip().lower()
-            sids = [sid for sid in (hint.get("screen_ids") or []) if sid in screen_by_id]
-            cids = list(hint.get("component_ids") or [])
+            sids = [a for sid in (hint.get("screen_ids") or []) if (a := alias.get(sid, sid)) in screen_by_id]
+            cids = [cid_alias.get(c, c) for c in hint.get("component_ids") or []]
+            pinned = sorted(set(cids))
             if not cids and sids:
                 cids = sorted(cid for sid in sids for cid in fresh_screens[sid]["component_ids"])
             target_screen = _pick_entry_screen(sids, paths)
@@ -481,18 +635,36 @@ class FeatureGraphEngine:
                 "verification_status": "inferred",
                 "status": "active",
             }
+            if pinned:
+                hint_node["pinned_component_ids"] = pinned
             if hint.get("tags"):
                 hint_node["tags"] = sorted({str(t) for t in hint["tags"]})
             fresh_features[fid] = hint_node
 
-        # Preserve manually declared features even when build() runs later, then derive modules across all active ones
-        merged_features, f_diff = _merge_bucket(
-            old_features,
-            fresh_features,
-            label="features",
-            now=now,
-            preserve_unseen_as_active=True,
-        )
+        # Hand-declared features outlive the build and are refreshed from the latest observations. Derived ones
+        # whose process, workflow or screen is gone fall through to the merge and are marked stale.
+        for fid, prev in old_features.items():
+            if fid in fresh_features or prev.get("origin") != "user_declared":
+                continue
+            node = {k: v for k, v in prev.items() if k not in ("content_hash", "updated_at", "stale_since")}
+            sids = [sid for sid in node.get("screen_ids") or [] if sid in screen_by_id]
+            pinned = [cid for cid in node.get("pinned_component_ids") or [] if cid in fresh_components]
+            if sids:
+                node["component_ids"] = pinned or sorted(
+                    cid for sid in sids for cid in fresh_screens[sid]["component_ids"]
+                )
+                node["rule_ids"] = sorted({rid for sid in sids for rid in fresh_screens[sid]["rule_ids"]})
+            target_screen = _pick_entry_screen(sids, paths)
+            node.update(
+                screen_ids=sids,
+                entry_screen_id=target_screen,
+                reachable_from_home=bool(target_screen and target_screen in paths),
+                home_path=paths.get(target_screen or "", []),
+                home_path_readable=self._readable_path(home, paths.get(target_screen or ""), screen_by_id),
+                status="active",
+            )
+            fresh_features[fid] = node
+        merged_features, f_diff = _merge_bucket(old_features, fresh_features, label="features", now=now)
         for feat in merged_features.values():
             if feat.get("status") == "stale":
                 continue
@@ -565,6 +737,8 @@ class FeatureGraphEngine:
                 "summary": summary,
                 "last_diff": diff,
                 "change_log": change_log,
+                "last_tests": old.get("last_tests") or {},
+                "screen_aliases": alias,
             }
         )
         saved = self._save(app, graph)
@@ -600,16 +774,13 @@ class FeatureGraphEngine:
         """Add or update a single feature node without altering any untouched feature, screen, or component."""
         repo = self.ctx.repo
         app = repo.get_application(app_id)
-        graph = self._load(app.id)
-        if graph is None:
-            self.build(app.id)
-            graph = self._load(app.id)
-        assert graph is not None
+        graph = self._current(app.id)
         now = utcnow()
+        alias = graph.get("screen_aliases") or {}
         screens = repo.list_screens(app.id)
         screen_by_id = {s.id: s for s in screens}
-        edges = repo.list_edges(app.id)
-        home = _pick_home_screen(screens, graph.get("home_screen_id"))
+        edges = _remap_edges(repo.list_edges(app.id), alias)
+        home = _pick_home_screen([s for s in screens if s.id not in alias], graph.get("home_screen_id"))
         paths = _bfs_paths(home.id if home else None, edges)
 
         unknown_screens = [sid for sid in (screen_ids or []) if sid not in screen_by_id]
@@ -618,7 +789,7 @@ class FeatureGraphEngine:
                 f"Unknown screen_ids for this application: {', '.join(unknown_screens)}.",
                 code="invalid_reference",
             )
-        sids = list(dict.fromkeys(screen_ids or []))
+        sids = list(dict.fromkeys(alias.get(s, s) for s in screen_ids or []))
         if component_ids:
             valid_cids = {c.id for c in repo.list_components(app.id)}
             unknown_comps = [cid for cid in component_ids if cid not in valid_cids]
@@ -634,9 +805,13 @@ class FeatureGraphEngine:
             module or (prev or {}).get("module") or (_module_of(screen_by_id[sids[0]].url) if sids else "general")
         ).lower()
         merged_sids = sorted(set(sids or (prev or {}).get("screen_ids") or []))
+        screens_changed = bool(sids) and sorted(sids) != (prev or {}).get("screen_ids")
+        pinned = sorted(
+            set(component_ids or ([] if screens_changed else (prev or {}).get("pinned_component_ids") or []))
+        )
         merged_cids = sorted(
             set(
-                component_ids
+                pinned
                 or [cid for sid in merged_sids for cid in graph["screens"].get(sid, {}).get("component_ids", [])]
                 or (prev or {}).get("component_ids")
                 or []
@@ -664,6 +839,8 @@ class FeatureGraphEngine:
                 "status": "active",
             }
         )
+        if pinned:
+            node["pinned_component_ids"] = pinned
         digest = stable_hash(node)
         unchanged = prev is not None and prev.get("content_hash") == digest
         if not unchanged:
@@ -706,11 +883,7 @@ class FeatureGraphEngine:
     def get_feature_path(self, app_id: str, feature_query: str) -> dict[str, Any]:
         """Return taxonomy breadcrumb, Home->Feature path, and full component definitions + where to get each."""
         app = self.ctx.repo.get_application(app_id)
-        graph = self._load(app.id)
-        if graph is None:
-            self.build(app.id)
-            graph = self._load(app.id)
-        assert graph is not None
+        graph = self._current(app.id)
         q = feature_query.strip().lower()
         matches = [
             f
@@ -763,16 +936,12 @@ class FeatureGraphEngine:
             components=comps,
             stale_components=[c for c in comps if c.get("status") == "stale"],
             other_matches=[f["name"] for f in matches[1:10]],
+            last_test=graph.get("last_tests", {}).get(feat["id"]),
+            files=self._export_feature(app.id, graph, feat),
         )
 
     def markdown(self, app_id: str) -> str:
-        app = self.ctx.repo.get_application(app_id)
-        graph = self._load(app.id)
-        if graph is None:
-            self.build(app.id)
-            graph = self._load(app.id)
-        assert graph is not None
-        return render_feature_graph_markdown(graph)
+        return render_feature_graph_markdown(self._current(app_id))
 
     @staticmethod
     def _readable_path(home: Screen | None, path: list[dict[str, Any]] | None, screen_by_id: dict[str, Screen]) -> str:
@@ -814,6 +983,71 @@ def render_feature_graph_mermaid(graph: dict[str, Any]) -> str:
         if s_dst:
             lines.append(f'  {dst}["{_mermaid_label(s_dst.get("name", dst))}"]')
         lines.append(f'  {src} -->|"{_mermaid_label(e["action"], 28)}"| {dst}')
+    return "\n".join(lines) + "\n"
+
+
+def render_feature_tree_mermaid(graph: dict[str, Any], feat: dict[str, Any], comps: list[dict[str, Any]]) -> str:
+    """Home -> observed steps -> feature -> screens -> components."""
+    screens = graph["screens"]
+    ids: dict[str, str] = {}
+    lines = ["flowchart TD"]
+
+    def node(key: str, label: str) -> str:
+        if key not in ids:
+            ids[key] = f"n{len(ids)}"
+            lines.append(f'  {ids[key]}["{_mermaid_label(label, 70)}"]')
+        return ids[key]
+
+    def screen(sid: str) -> str:
+        return node(sid, screens.get(sid, {}).get("name", sid))
+
+    if home := graph.get("home_screen_id"):
+        screen(home)
+    for step in feat.get("home_path", []):
+        src, dst = screen(step["from_screen_id"]), screen(step["to_screen_id"])
+        lines.append(f'  {src} -->|"{_mermaid_label(step["action"], 40)}"| {dst}')
+    root = node(feat["id"], f"Feature {feat['name']}")
+    if entry := feat.get("entry_screen_id"):
+        lines.append(f"  {screen(entry)} --> {root}")
+    for sid in feat.get("screen_ids", []):
+        page = node(f"page:{sid}", f"Screen {screens.get(sid, {}).get('name', sid)}")
+        lines.append(f"  {root} --> {page}")
+        for comp in (c for c in comps if c["screen_id"] == sid):
+            defn = comp.get("definition", {})
+            required = " required" if defn.get("constraints", {}).get("required") else ""
+            leaf = node(comp["id"], f"{comp['kind']} {defn.get('label')} ({defn.get('type')}{required})")
+            lines.append(f"  {page} --> {leaf}")
+    return "\n".join(lines) + "\n"
+
+
+def render_feature_markdown(
+    graph: dict[str, Any],
+    feat: dict[str, Any],
+    comps: list[dict[str, Any]],
+    last_test: dict[str, Any] | None,
+    mermaid: str,
+) -> str:
+    tested = f"{last_test['outcome']} (run {last_test['run_id']}, {last_test['at']})" if last_test else "not yet run"
+    lines = [
+        f"# {graph['app_name']} / {feat['module']} / {feat['name']}",
+        "",
+        f"- Graph version: v{graph['version']}",
+        f"- Path from Home: {feat.get('home_path_readable')}",
+        f"- Last test: {tested}",
+        "",
+        "## Components",
+        "",
+        "| Component | Kind | Type | Page | How to locate (most stable first) | Constraints | POM |",
+        "|-----------|------|------|------|-----------------------------------|-------------|-----|",
+    ]
+    for c in comps:
+        defn, how = c.get("definition", {}), c.get("how_to_get", {})
+        locators = "; ".join(f"{loc['strategy']}: {loc['value']}" for loc in how.get("locators", []))
+        constraints = ", ".join(f"{k}={v}" for k, v in (defn.get("constraints") or {}).items())
+        pom = ", ".join(f"{p['pom_class']}.{p['locator_key']}" for p in how.get("pom_refs", []))
+        cells = (c["name"], c["kind"], defn.get("type"), how.get("page_url"), locators, constraints, pom)
+        lines.append("| " + " | ".join(_md_cell(v) or "-" for v in cells) + " |")
+    lines += ["", "## Graph", "", "```mermaid", mermaid.rstrip(), "```"]
     return "\n".join(lines) + "\n"
 
 

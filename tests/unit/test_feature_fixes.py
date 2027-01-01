@@ -440,7 +440,11 @@ class TestLocatorHealingFixes:
             mode = "direct"
             ready = True
 
-        # Before mocking EngineSpec readiness, unconfigured/missing playwright fails closed
+        # An engine that is not available fails closed (faked, so the result does not depend on what is installed)
+        def _no_engine():
+            raise SafetyError("Engine 'playwright' is not installed.", code="engine_unavailable")
+
+        svc_exec.ctx.engine = _no_engine
         unavail_res = mcp_exec._tool_manager._tools["verify_locator_heal"].fn(app_id=app_id, proposal_id=proposal_id)
         assert unavail_res["execution_state"] == "blocked"
         assert unavail_res["error_code"] == "engine_unavailable"

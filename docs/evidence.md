@@ -50,7 +50,7 @@ No second database: artifacts are `evidence_index` rows (`owner_type='artifact'`
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `CODED_QA_EVIDENCE_KEEP_PASSED` | `screenshots` | Passed cases keep step screenshots, small text artifacts and the manifest; video, trace and HAR are discarded. `all` keeps everything. |
+| `CODED_QA_EVIDENCE_KEEP_PASSED` | `all` with project-local storage, else `screenshots` | Passed cases keep step screenshots, small text artifacts and the manifest; video, trace and HAR are discarded. `all` keeps everything. |
 | `CODED_QA_EVIDENCE_FAILED_RETENTION_DAYS` | `0` | Failed-case evidence expires after N days (0 = keep). |
 | `CODED_QA_EVIDENCE_MAX_ARTIFACT_MB` | `200` | Per-file cap. |
 | `CODED_QA_EVIDENCE_MAX_TOTAL_MB` | `5120` | Store quota; new artifacts are refused (and reported) above it. |
