@@ -138,9 +138,18 @@ for every case, from the case's outcome checks:
 | `accepted` | Every required check held and was **independently verified** by the server. Nothing else is accepted. |
 | `rejected` | A required check did not hold (a missing record, a wrong status, an amount outside its tolerance, a request that was not made, a refusal that did not happen). |
 | `unverified` | Not decided: no check is defined, a source is not configured, evidence is missing or failed its hash check, a value check matched no or several rows, or a check held only by the host's word. |
-| `blocked` | The case did not get as far as its business outcome depends on (a step before it failed or was blocked). For a refusal, only the steps *before* the attempt must pass; the attempt itself may fail. |
+| `blocked` | The case did not get as far as its business outcome depends on (a step before it failed or was blocked). For a refusal, the steps *before* the attempt must pass and the attempt must have been made: it may fail, but a blocked, skipped or unrun attempt is not a refusal. |
 
 A scenario's verdict combines its cases (rejected > blocked > unverified > accepted).
+
+In a duplicate-submission or failure-recovery scenario, the case that repeats or abandons the step is `accepted` only with a required check that would fail if there were
+two items: a database value check (for example `SELECT COUNT(*) ...` with `equals_number` `1`), a `count_equals` over
+rows, or an API `count_equals`. "A record exists" holds for two records too, so it leaves the case `unverified`,
+and the scenario lists that as a limitation when it is planned. A host agent reports a refused action as `failed`;
+`blocked` means it could not be tried.
+
+A process becomes `verified` only when a run performed every step of an end-to-end scenario and it was accepted; a run
+of some of its cases does not. A later `record_business_check_result` does not re-read the server's own checks.
 
 ### Outcome checks
 
@@ -163,9 +172,25 @@ run, into each generated case that performs the step:
 a check that needs a value the scenario doesn't have is left out, with a limitation.
 
 For a step a scenario expects to be **refused**, its checks are inverted (`equals` → `not_equals`, `exists` →
-`absent`, `matches` → `not_matches`): the postcondition must *not* hold. A check with no opposite (`equals_number`,
+`absent`, `matches` → `not_matches`): the postcondition must *not* hold. An `api_get` answered with 401, 403 (or,
+without an `expected_status`, any other 4xx than 404) reads nothing and decides nothing. A check with no opposite (`equals_number`,
 `count_equals`), a UI check, and a check an earlier case of the same scenario already established are not used for
 the refusal; each is listed as a limitation.
+
+Negative and boundary scenarios are **input probes**. Each types data no other case uses. The field-level assertion
+decides the run; the business verdict asks what was stored, from the postcondition checks of the step whose control
+sends the input:
+
+* a **valid edge value** must satisfy those checks as declared;
+* a **rejected input** must leave nothing behind. A database check is used only when it is a plain look-up
+  (`SELECT ... FROM table WHERE column = ?`, including `COUNT(*)`) by values this case typed, other than the one under
+  test: then it must find no row (or count 0). A query with a join, a literal filter or another aggregate, a check that
+  looks the record up by the value under test, and HAR, log, UI and host checks are left out, each listed as a
+  limitation. An `api_get` check expects the record to be absent.
+
+A probe whose submit step fails is `blocked` (nothing was sent), and a probe with no usable check is `unverified`.
+Probes never move process, step or transition statuses. "Nothing stored" is read at the end of the run: an application
+that writes long after answering the submit could be read too early.
 
 The evidence recorder keeps the HAR and backend log of a passing case when one of its checks needs them
 (`context.outcome_evidence_kinds`); otherwise those heavy artifacts are still kept for failed cases only.
@@ -194,6 +219,20 @@ Only `independently_verified` check results move statuses (business states are n
 
 Each change adds `execution` evidence (run id, outcome ids). Confidence caps (`host_inferred` 0.6, `human_declared`
 0.8) still apply; no new process version is created.
+
+### Resetting `verified` statuses
+
+A status stays `verified` until an independently verified check rejects it. To make it be earned again (for example
+after upgrading from a version with a validator bug), run this from your project folder (see
+[installation](../installation-macos.md#configure) for the `coded-qa` command):
+
+```bash
+coded-qa reset-verified           # lists what is marked verified; changes nothing
+coded-qa reset-verified --apply   # asks you to type "reset", keeps a copy of the store, sets them to inferred
+```
+
+The first line it prints is the store it opened; check it is the one you mean. It covers processes, steps and transitions in every stored version. Refuted statuses, business rules and past run
+outcomes are left as they are. It is not an MCP tool.
 
 ### Limits
 
@@ -255,7 +294,8 @@ classification.
 Classification is derived only from the server's rule and the hypothesis status; it is never declared. A
 hypothesis must be at least `supported` to earn anything other than `unverified_hypothesis`, and `confirmed_defect`
 needs every existing `confirmed` criterion (reproduced in an isolated run, two independent evidence kinds, correlated
-with the failing step, no unresolved contradiction). Host hypotheses stay `unverified_hypothesis` whatever they claim.
+with the failing step, no unresolved contradiction, and the failing step's requests not all answered with 0, 401, 403,
+409, 422, 429, 502, 503 or 504). Host hypotheses stay `unverified_hypothesis` whatever they claim.
 The investigation's classification is the strongest one earned, in the order `confirmed_defect`, `probable_defect`,
 `permission`, `test_data`, `environmental`; the others earned are listed as `competing_classifications`, and the report
 lists them as a risk.

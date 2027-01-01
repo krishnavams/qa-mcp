@@ -340,7 +340,7 @@ class BusinessProcessEngine:
                         dangling.append(f"step {s.order}: {kind} {ref_id} no longer exists")
                     else:
                         facts.append({"step": s.order, **fact})
-        claims = [
+        claims: list[dict[str, Any]] = [
             {"type": "process", "id": process.id, "status": process.status.value, "origin": process.origin.value},
             *(
                 {"type": "step", "id": s.id, "order": s.order, "status": s.status.value, "origin": s.origin.value}
@@ -375,6 +375,7 @@ class BusinessProcessEngine:
     # ------------------------------------------------------------------ helpers
     def _store(self, process: BusinessProcess, process_id: str | None) -> dict[str, Any]:
         """Version by id (or by name when no id is given). Unchanged content returns the stored version."""
+        previous: BusinessProcess | None
         if process_id:
             previous = self.ctx.repo.get_process(process_id)
             if previous.app_id != process.app_id:

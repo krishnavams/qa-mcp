@@ -28,11 +28,20 @@ uv sync --extra all-engines                                        # both
 ```
 
 With a direct engine, add the extra to the Coded command so `uv run` keeps it installed:
-`"args": ["--directory", "…/coded-autonomous-qa-mcp", "run", "--extra", "playwright", "coded-qa", "serve"]`.
+`"args": ["run", "--project", "…/coded-autonomous-qa-mcp", "--extra", "playwright", "coded-qa", "serve"]`.
 
 ## Configure
 
 All settings are environment variables, normally set in the Coded MCP block (see [coded-integration.md](coded-integration.md)).
+
+**The project** is the folder your coding agent runs in, so there is no path to set. Started in a subfolder, the server
+uses the nearest folder above with `.git`, `pyproject.toml`, `package.json`, `pom.xml` or `build.gradle`. Your home
+folder, any folder that contains it (`/` included) and read-only folders are never taken; data then goes to
+`~/Library/Application Support/coded-autonomous-qa` and nothing may be read.
+
+Terminal commands work the same way. Install `coded-qa` once with `uv tool install --editable <server folder>`
+(add `".[playwright]"` or `".[selenium]"` for an engine), then run it from your project folder, for example
+`coded-qa approvals`.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -40,8 +49,9 @@ All settings are environment variables, normally set in the Coded MCP block (see
 | `CODED_QA_PERMISSION_MODE` | `discovery` | `discovery` (learn/plan/record only) or `execution` (also hand out execution requests). |
 | `CODED_QA_ALLOWED_HOSTS` | `localhost,127.0.0.1` | Hosts application URLs may use; `*.qa.example.com` patterns allowed. |
 | `CODED_QA_BLOCKED_HOST_MARKERS` | `prod,production,live,www.` | Host substrings always refused unless explicitly allow-listed. |
-| `CODED_QA_ALLOWED_ROOTS` | *(none)* | Comma-separated directories the server may read (automation repo, POMs, results, screenshots). |
-| `CODED_QA_POM_DIRS` | *(none)* | Existing Page Object directories for `index_existing_poms`. |
+| `CODED_QA_PROJECT_DIR` | the folder the agent runs in | Pins the project: `.qa-mcp` is written there and it is what may be read. |
+| `CODED_QA_ALLOWED_ROOTS` | the project folder | Comma-separated directories the server may read (automation repo, POMs, results, screenshots). |
+| `CODED_QA_POM_DIRS` | `<project>/pages` if it exists | Existing Page Object directories for `index_existing_poms`. |
 | `CODED_QA_HOST_PROFILE` | `coded` | `coded`, `pymidsense`, or a path to your profile JSON (inside an allowed root). |
 | `CODED_QA_TEST_RUNNER_CMD` | `python -m pytest` | Your runner; `{junit}` is replaced by the JUnit output path. |
 | `CODED_QA_SCRIPT_GENERATOR_SKILL` / `CODED_QA_POM_GENERATOR_SKILL` | `automation-script-generator` | Skill names for hand-offs. |
@@ -53,13 +63,14 @@ All settings are environment variables, normally set in the Coded MCP block (see
 | `CODED_QA_MAX_SCREENS_PER_RUN` | `40` | Exploration limit. |
 | `CODED_QA_AUTOMATION_ENGINE` | *(profile's engine)* | `coded-browser`, `pymidsense`, `playwright` or `selenium` — see [engines.md](engines.md). |
 | `CODED_QA_BROWSER`, `CODED_QA_HEADLESS`, `CODED_QA_BROWSER_EXECUTABLE`, `CODED_QA_WEBDRIVER_PATH`, `CODED_QA_WEBDRIVER_ARGS`, `CODED_QA_SELENIUM_REMOTE_URL`, `CODED_QA_ACTION_TIMEOUT_MS`, `CODED_QA_VIEWPORT` | | Direct-engine browser options ([engines.md](engines.md#browser-options-direct-engines)). |
-| `CODED_QA_DATA_DIR` | `~/Library/Application Support/coded-autonomous-qa` | Override the data location. |
+| `CODED_QA_DATA_DIR` | `<project>/.qa-mcp` (see below) | Override the data location. |
+| `CODED_QA_LOCAL_STORAGE` | unset (project-local) | `false` keeps data out of the project. |
 | `CODED_QA_LOG_LEVEL` | `INFO` | Log level (stderr, JSON lines). |
 
 Check the result at any time:
 
 ```bash
-CODED_QA_ENVIRONMENT=qa CODED_QA_ALLOWED_ROOTS=~/work/automation uv run coded-qa doctor
+cd ~/work/automation && CODED_QA_ENVIRONMENT=qa coded-qa doctor
 ```
 
 ## Test credentials (Keychain)
@@ -83,6 +94,9 @@ uv run coded-qa approve apr_1234abcd      # shows every step, asks you to type "
 ```
 
 The CLI must see the same `CODED_QA_DATA_DIR` as the server (default location: nothing to set).
+
+`uv run coded-qa reset-verified` sets `verified` business statuses back to `inferred` (see
+[business intelligence](business-intelligence/README.md#resetting-verified-statuses)).
 
 ## Upgrade / uninstall
 

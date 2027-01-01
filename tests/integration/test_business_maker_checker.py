@@ -61,6 +61,7 @@ class LoanApp:
         self.db = db
         self.skip_db_write = False
         self.wrong_amount = False
+        self.no_validation = False
         with self._con() as con:
             con.execute(
                 "CREATE TABLE applications (id INTEGER PRIMARY KEY, customer TEXT, amount NUMERIC, status TEXT, maker TEXT)"
@@ -123,6 +124,7 @@ class LoanApp:
                 if user is None:
                     return self._redirect("/login")
                 if url.path == "/loans/new":
+                    limits = "" if app.no_validation else ' min="10000" max="5000000" required'
                     return self._send(
                         200,
                         _page(
@@ -130,7 +132,7 @@ class LoanApp:
                             '<form method="post" action="/loans"><label for="customer">Customer</label>'
                             '<input id="customer" name="customer" required>'
                             '<label for="amount">Loan amount</label>'
-                            '<input id="amount" name="amount" type="number" min="10000" max="5000000" required>'
+                            f'<input id="amount" name="amount" type="number"{limits}>'
                             '<button type="submit">Submit application</button></form>',
                         ),
                     )
@@ -443,3 +445,37 @@ def test_the_same_intermediate_check_at_end_of_run_is_rejected(svc, loan_app):
     maker, _checker = _outcomes(svc, done["run_id"], scenario)
     pending = next(c for c in maker.checks if c.description == "Application awaits approval")
     assert pending.verdict is AcceptanceVerdict.REJECTED and pending.observed == "Approved"
+
+
+def _probe_verdicts(svc, pid: str, kind: ScenarioKind) -> dict[str, tuple[str, str]]:
+    """Run every probe of this kind that has a check: title of the input -> (verdict, reason)."""
+    out = svc.scenarios.generate(pid, [kind])
+    titles = {s["test_case_ids"][0]: s["title"] for s in out["scenarios"] if s["outcome_check_count"]}
+    first = svc.execution.start_run(out["plan_id"], test_case_ids=list(titles))
+    svc.execution.decide_approval(first["approval_id"], True, "tester")
+    done = svc.execution.start_run(out["plan_id"], test_case_ids=list(titles), approval_id=first["approval_id"])
+    assert done["execution_state"] == "executed", done["message"]
+    return {
+        titles[o.test_case_id].split(": ", 1)[1]: (o.verdict.value, o.reason)
+        for o in svc.repo.list_business_outcomes(done["run_id"])
+    }
+
+
+@pytest.mark.parametrize("no_validation, verdict", [(False, "accepted"), (True, "rejected")])
+def test_rejected_amounts_are_judged_by_what_the_application_stored(svc, loan_app, no_validation, verdict):
+    loan_app.no_validation = no_validation
+    pid = _process(svc, loan_app.db, loan_app.base)
+
+    found = _probe_verdicts(svc, pid, ScenarioKind.NEGATIVE)
+
+    assert len(found) == 3, found  # empty, below minimum, above maximum
+    assert {v for v, _ in found.values()} == {verdict}, found
+
+
+def test_valid_edge_amounts_are_kept(svc, loan_app):
+    pid = _process(svc, loan_app.db, loan_app.base)
+
+    found = _probe_verdicts(svc, pid, ScenarioKind.BOUNDARY)
+
+    assert len(found) == 2, found
+    assert {v for v, _ in found.values()} == {"accepted"}, found

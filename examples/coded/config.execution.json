@@ -4,9 +4,9 @@
     "coded-autonomous-qa": {
       "command": "/opt/homebrew/bin/uv",
       "args": [
-        "--directory",
-        "/Users/you/tools/coded-autonomous-qa-mcp",
         "run",
+        "--project",
+        "/Users/you/tools/coded-autonomous-qa-mcp",
         "coded-qa",
         "serve"
       ],

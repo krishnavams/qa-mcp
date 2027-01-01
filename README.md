@@ -75,11 +75,14 @@ Every result records **who** established it (`host_reported`, `engine_confirmed`
 git clone <this repo> ~/tools/coded-autonomous-qa-mcp
 cd ~/tools/coded-autonomous-qa-mcp
 uv sync
-uv run coded-qa doctor
-uv run coded-qa coded-config --project-dir ~/work/my-automation-project   # prints the Coded JSON block
+uv run coded-qa coded-config     # prints the Coded JSON block
+uv tool install --editable .     # so that `coded-qa` works in any project folder
+
+cd ~/work/my-automation-project
+coded-qa doctor
 ```
 
-Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-integration.md](docs/coded-integration.md)), start `coded`, and ask: *"Use coded-autonomous-qa to learn http://localhost:3000"*.
+Paste the printed block into `~/.config/coded/config.json` (see [docs/coded-integration.md](docs/coded-integration.md)). There is no project path to set: start `coded` in your project folder and that folder is the project. Ask: *"Use coded-autonomous-qa to learn http://localhost:3000"*.
 
 ## Documentation
 

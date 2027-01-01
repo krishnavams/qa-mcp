@@ -32,6 +32,12 @@ READ_ONLY_CONTROL = re.compile(
     r"collapse|details?|tab|menu|help|learn more)(?![a-z])",
     re.IGNORECASE,
 )
+#: "open", "close" and "cancel" followed by anything but a part of the screen may act on a business record.
+_ACTS_ON_RECORD = re.compile(
+    r"(?<![a-z])(?:open|close|cancel)\s+(?!(?:the\s+)?(?:menu|dialog|modal|panel|tab|drawer|pop-?up|details?|filters?|"
+    r"search|help|window|sidebar|dropdown|navigation|nav|button|link)(?![a-z]))[a-z]",
+    re.IGNORECASE,
+)
 NAVIGATION_KEYS = {
     "tab",
     "escape",
@@ -87,6 +93,10 @@ def classify_step(step: TestStep, settings: Settings) -> tuple[str, str]:
             return "read_only", "navigation key"
         return "unknown", "this key can submit a form"
     if step.action is StepAction.CLICK:
+        el = step.element
+        labels = [step.target, *([el.name, el.text, el.label] if el else [])]
+        if any(_ACTS_ON_RECORD.search(x) for x in labels if x):
+            return "unknown", "this control may open, close or cancel a business record"
         if READ_ONLY_CONTROL.search(text):
             return "read_only", "a navigation, search or sign-in control"
         return "unknown", "the effect of this click cannot be established from the step"
@@ -280,8 +290,12 @@ def business_evaluation(
     }
 
 
+#: Numbers vary from run to run (rows, timings, ids), except the HTTP status that says what went wrong.
+_NUMBER = re.compile(r"((?:http|status|code)[ :=]*[1-5]\d\d(?!\d))|\d+")
+
+
 def _norm(text: str | None) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"\d+", "#", (text or "").lower())).strip()
+    return re.sub(r"\s+", " ", _NUMBER.sub(lambda m: m.group(1) or "#", (text or "").lower())).strip()
 
 
 def same_failure(original: str | None, observed: str | None) -> bool:
@@ -308,8 +322,15 @@ def evaluate_outcome(
         return {"outcome": ReproductionOutcome.SETUP_FAILED.value, "reason": mask_text(why or "")[:300], **base}
     fail_at = plan.failing_index
     for i, r in enumerate(ordered):
-        if r.status is StepStatus.PASSED or r.status is StepStatus.SKIPPED:
+        if r.status is StepStatus.PASSED:
             continue
+        if r.status is StepStatus.SKIPPED:
+            return {
+                "outcome": ReproductionOutcome.INCONCLUSIVE.value,
+                "failed_at_index": i,
+                "reason": f"step {i + 1} was skipped, so the replay does not show whether the failure recurs",
+                **base,
+            }
         if fail_at is not None and i < fail_at:
             return {
                 "outcome": ReproductionOutcome.SETUP_FAILED.value,
@@ -341,6 +362,12 @@ def evaluate_outcome(
             "same_failure": same,
             "reason": f"step {i + 1} failed with a different message than the original: "
             + mask_text(r.error or "")[:200],
+            **base,
+        }
+    if len(ordered) < len(step_order):
+        return {
+            "outcome": ReproductionOutcome.INCONCLUSIVE.value,
+            "reason": f"only {len(ordered)} of {len(step_order)} replayed steps have a result",
             **base,
         }
     return {

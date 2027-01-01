@@ -63,7 +63,7 @@ from coded_autonomous_qa.safety.masking import mask_value
 try:  # official MCP Python SDK v2
     from mcp.server.mcpserver import MCPServer as _MCPServer
 except ImportError:  # pragma: no cover - SDK v1
-    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[attr-defined,no-redef]
 from mcp.types import ToolAnnotations
 
 log = get_logger("server")
@@ -74,10 +74,16 @@ Tools that need the application return `action_requests`: call the named host to
 `report_with`. Every result has `execution_state`; only host reports move work past `awaiting_host_execution`.
 Destructive plans need a local human approval (`coded-qa approve <id>`); it cannot be granted through MCP."""
 
-READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
-RECORDING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
-EXECUTION = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
-LOCAL_DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+def _annotations(**hints: bool) -> ToolAnnotations:
+    """The protocol's camelCase names, which SDK v1 and v2 both accept."""
+    return ToolAnnotations.model_validate(hints)
+
+
+READ_ONLY = _annotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+RECORDING = _annotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+EXECUTION = _annotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+LOCAL_DELETE = _annotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 AppId = Annotated[str, Field(description="Application id or registered name.")]
 ProposalOrigin = Annotated[
@@ -141,6 +147,26 @@ class Services:
         self.fix_brief = FixBriefBuilder(self.ctx)
         self.feature_graph = FeatureGraphEngine(self.ctx)
         self.workspace_memory = WorkspaceMemoryEngine(self.ctx)
+        self.execution.finish_hooks.append(self._on_run_finished)
+
+    def sync_knowledge(self, app_id: str) -> None:
+        """Bring the feature graph and memory snapshot up to date. Never changes the calling tool's outcome."""
+        try:
+            self.feature_graph.build(app_id)
+            self.workspace_memory.export_memory_snapshot(app_id)
+        except Exception:
+            log.exception("knowledge sync failed", extra={"ctx": {"app": app_id}})
+
+    def sync_all(self) -> None:
+        """After results or a dependency map arrive, which are not tied to one application."""
+        for app in self.repo.list_applications():
+            self.sync_knowledge(app.id)
+
+    def _on_run_finished(self, run: Any, results: list[Any]) -> dict[str, Any]:
+        tested = self.feature_graph.record_run(run, results)
+        if run.app_id:
+            self.workspace_memory.export_memory_snapshot(run.app_id)
+        return {"features_tested": tested} if tested else {}
 
 
 def _postgres_status(settings: Settings) -> list[dict[str, Any]]:
@@ -289,7 +315,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     ) -> dict[str, Any]:
         """Start zero-touch exploration. Returns observation action requests for the host's browser/vision tools;
         report each screen with record_screen_observation. Destructive controls are never followed."""
-        return svc.explorer.explore_application(app_id, start_url, max_screens, include_form_submissions)
+        out = svc.explorer.explore_application(app_id, start_url, max_screens, include_form_submissions)
+        svc.sync_knowledge(app_id)
+        return out
 
     @tool("discovery", RECORDING)
     def record_screen_observation(
@@ -301,10 +329,14 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         via_action: str | None = None,
     ) -> dict[str, Any]:
         """Store what a host tool observed on one screen (fields, controls, messages, screenshot path). Within an
-        exploration run, returns the next action requests."""
-        return svc.explorer.record_screen_observation(
+        exploration run, returns the next action requests. Also report, when visible: each field's and button's form
+        or section (`form`), header/nav/footer placement (`region`), `tables`, `dialogs` and `messages`; the feature
+        graph is built from them."""
+        out = svc.explorer.record_screen_observation(
             app_id, observation, run_id, pending_id, from_screen_id, via_action
         )
+        svc.sync_knowledge(app_id)
+        return out
 
     @tool("discovery", RECORDING)
     def record_navigation(
@@ -316,7 +348,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
         evidence_path: str | None = None,
     ) -> dict[str, Any]:
         """Record an observed transition between two known screens."""
-        return svc.explorer.record_navigation(app_id, from_screen_id, to_screen_id, action, source_tool, evidence_path)
+        out = svc.explorer.record_navigation(app_id, from_screen_id, to_screen_id, action, source_tool, evidence_path)
+        svc.sync_knowledge(app_id)
+        return out
 
     @tool("discovery", READ_ONLY)
     def get_application_map(app_id: AppId) -> dict[str, Any]:
@@ -611,7 +645,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     @tool("execution", RECORDING)
     def ingest_test_results(run_id: str, junit_path: str | None = None) -> dict[str, Any]:
         """Ingest JUnit XML written by the project's runner; updates test history for regression learning."""
-        return svc.execution.ingest_test_results(run_id, junit_path)
+        out = svc.execution.ingest_test_results(run_id, junit_path)
+        svc.sync_all()
+        return out
 
     # ======================================================================
     # Engine 20 — Autonomous Regression Brain
@@ -628,7 +664,9 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
     @tool("discovery", RECORDING)
     def map_test_dependencies(repo_path: str) -> dict[str, Any]:
         """Static import graph of the repo: test→module, test→POM and POM→screen dependencies."""
-        return svc.regression.map_test_dependencies(repo_path)
+        out = svc.regression.map_test_dependencies(repo_path)
+        svc.sync_all()
+        return out
 
     @tool("discovery", READ_ONLY)
     def identify_impacted_components(change_id: str) -> dict[str, Any]:
@@ -1216,10 +1254,11 @@ def create_server(settings: Settings | None = None, repo: KnowledgeRepository | 
             tags=tags,
         )
 
-    @tool("discovery", READ_ONLY)
+    @tool("discovery", RECORDING)
     def get_feature_path(app_id: AppId, feature_query: str) -> dict[str, Any]:
         """Return a feature's taxonomy breadcrumb, shortest observed navigation path from Home, and every linked
-        component's full definition plus how to get/locate it (selector, vision description, POM ref, Home path)."""
+        component's full definition plus how to get/locate it (locators, page URL, POM ref, Home path). Refreshes the
+        graph first and writes this feature's own JSON/Markdown/Mermaid graph under <data_dir>/graph/features/."""
         return svc.feature_graph.get_feature_path(app_id, feature_query)
 
     @tool("discovery", READ_ONLY)

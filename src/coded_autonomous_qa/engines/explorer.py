@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 from collections import Counter, deque
+from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -28,6 +30,7 @@ from coded_autonomous_qa.knowledge.models import (
     Application,
     Component,
     ControlObservation,
+    DialogObservation,
     Evidence,
     EvidenceKind,
     ExecutionState,
@@ -38,6 +41,7 @@ from coded_autonomous_qa.knowledge.models import (
     ScreenObservation,
     StepAction,
     StepStatus,
+    TableObservation,
     TestStep,
     Workflow,
     new_id,
@@ -49,6 +53,7 @@ from coded_autonomous_qa.safety.guards import (
     destructive_terms,
     require_test_environment,
     resolve_readable_path,
+    split_identifier,
     validate_app_url,
 )
 from coded_autonomous_qa.safety.masking import mask_text, mask_value
@@ -59,6 +64,11 @@ SUBMIT_WORDS = re.compile(
     re.IGNORECASE,
 )
 REPORT_TOOL = "record_screen_observation"
+
+
+def _seen_now() -> str:
+    """Microsecond precision, so two observations in the same second still have an order."""
+    return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
 class ExplorerEngine:
@@ -96,6 +106,17 @@ class ExplorerEngine:
             )
         return url
 
+    def _crawlable_url(self, app: Application, url: str) -> str:
+        """The crawler goes further than a recorded observation may: it also stays on the application's port.
+        The http and https default ports count as one, so an upgrade to https is still the same application."""
+        url = self._same_app_url(app, url)
+        ports = [None if (p := urlsplit(u).port) in (80, 443) else p for u in (url, app.base_url)]
+        if ports[0] != ports[1]:
+            raise SafetyError(
+                f"{url} is not on the application's port ({urlsplit(app.base_url).netloc}).", code="foreign_port"
+            )
+        return url
+
     # ------------------------------------------------------------------
     # exploration
     # ------------------------------------------------------------------
@@ -108,7 +129,7 @@ class ExplorerEngine:
     ) -> dict[str, Any]:
         app = self._app(app_id)
         require_test_environment(self.ctx.settings, app.environment)
-        url = self._same_app_url(app, start_url or app.base_url)
+        url = self._crawlable_url(app, start_url or app.base_url)
         run_id = new_id("explore")
         run = {
             "id": run_id,
@@ -175,7 +196,7 @@ class ExplorerEngine:
                     out = adapter.run_step(
                         TestStep(**st),
                         base_url=item["url"],
-                        resolve_url=lambda t, b=item["url"]: self.ctx.resolve_url(t, b),
+                        resolve_url=partial(self.ctx.resolve_url, base_url=item["url"]),
                         shot_name=f"explore_{n:03d}_step",
                     )
                     if out.status is not StepStatus.PASSED:
@@ -193,6 +214,8 @@ class ExplorerEngine:
                     fields=[FieldObservation(**f) for f in data.get("fields", [])],
                     controls=[ControlObservation(**c) for c in data.get("controls", [])],
                     messages=data.get("messages", []),
+                    tables=[TableObservation(**t) for t in data.get("tables", [])],
+                    dialogs=[DialogObservation(**d) for d in data.get("dialogs", [])],
                     visible_text_excerpt=data.get("visible_text_excerpt"),
                     console_errors=data.get("console_errors", []),
                     failed_requests=data.get("failed_requests", []),
@@ -332,13 +355,19 @@ class ExplorerEngine:
                 update={
                     "last_observation": obs,
                     "observation_count": existing.observation_count + 1,
-                    "last_seen": utcnow(),
+                    "last_seen": _seen_now(),
                     "title": obs.title or existing.title,
                 }
             )
         else:
             screen = Screen(
-                app_id=app.id, name=screen_name(obs), url=obs.url, fingerprint=fp, title=obs.title, last_observation=obs
+                app_id=app.id,
+                name=screen_name(obs),
+                url=obs.url,
+                fingerprint=fp,
+                title=obs.title,
+                last_observation=obs,
+                last_seen=_seen_now(),
             )
         existing_ids: dict[tuple[str, str], deque[str]] = {}
         if existing:
@@ -394,19 +423,21 @@ class ExplorerEngine:
             if not control.enabled:
                 continue
             label = control.label.strip()
-            if hits := destructive_terms(label, self.ctx.settings):
+            link = urlsplit(control.href or "")
+            where = split_identifier(" ".join(filter(None, [link.path, link.query, control.selector])))
+            if hits := destructive_terms(f"{label} {where}", self.ctx.settings):
                 run["skipped"].append({"control": label, "screen": screen.name, "reason": f"destructive ({hits[0]})"})
                 continue
             if control.href:
                 try:  # every link target goes through the single navigation resolver
-                    target = self._same_app_url(app, self.ctx.resolve_url(control.href, obs.url))
+                    target = self._crawlable_url(app, self.ctx.resolve_url(control.href, obs.url))
                 except SafetyError as exc:
                     run["skipped"].append({"control": label, "screen": screen.name, "reason": exc.code})
                     continue
                 key = normalise_path(target)
                 if key in queued:
                     continue
-                item = {
+                item: dict[str, Any] = {
                     "key": key,
                     "url": target,
                     "steps": [],
@@ -706,7 +737,7 @@ class ExplorerEngine:
             ExecutionState.PLANNED,
             f"{len(defs)} component definition(s) built from stored observations. "
             f"{len(needs_generation)} screen(s) have no existing POM; generation is delegated to the "
-            f"'{skill.name}' skill ({'found at ' + skill.path if skill.found else 'NOT found under allowed roots'}). "
+            f"'{skill.name}' skill ({f'found at {skill.path}' if skill.found else 'NOT found under allowed roots'}). "
             "No POM file has been written by this server.",
             definitions=defs,
             action_requests=actions,

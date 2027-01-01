@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlsplit
 
 from coded_autonomous_qa.business.models import (
     COUNT_OPS,
@@ -41,6 +42,11 @@ A = AcceptanceVerdict
 _MISSING = object()
 
 
+def _origin(url: str) -> tuple[str, str, int]:
+    parts = urlsplit(url)
+    return parts.scheme, (parts.hostname or "").lower(), parts.port or (443 if parts.scheme == "https" else 80)
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -49,7 +55,10 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
     ) -> urllib.request.Request | None:
         validate_app_url(newurl, self.settings)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and _origin(newurl) != _origin(req.full_url):
+            redirected.remove_header("Authorization")  # the token was meant for the first origin only
+        return redirected
 
 
 def extract_json_path(data: Any, path: str | None) -> Any:
@@ -204,6 +213,17 @@ def run_api_check(api: ApiCheck, expect: Expectation, settings: Settings) -> dic
                         "observed": "HTTP 404 (not found)",
                         "reason": "resource does not exist (HTTP 404)",
                     }
+            elif api.expected_status != status and (
+                status in (401, 403) or (api.expected_status is None and 400 <= status < 500 and status != 404)
+            ):
+                # the resource was never read, so nothing is known about it either way
+                last = {
+                    "verdict": A.UNVERIFIED,
+                    "expected": expected,
+                    "observed": f"HTTP {status}",
+                    "reason": f"the request was refused with HTTP {status}",
+                    "reason_code": "api_request_refused",
+                }
             elif status >= 500 and api.expected_status != status:
                 last = {
                     "verdict": A.UNVERIFIED,

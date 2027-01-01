@@ -5,6 +5,7 @@ Combines the Regression Brain (read-only git diff, import graph, risk score), Bu
 Go / Conditional Go / No-Go / Insufficient Evidence card.
 
 Truthfulness rules:
+* A test whose latest result on this change (same head commit) is a failure produces ``no_go``.
 * A rejected verdict, ``confirmed_defect`` or ``probable_defect`` on an impacted process produces ``no_go``.
 * Zero evaluated coverage on impacted processes (or high/critical risk with no evaluated run) produces
   ``insufficient_evidence``, never ``go``.
@@ -33,8 +34,12 @@ def _decide_verdict(
     any_impacted_screens: bool,
     *,
     impact_available: bool = True,
+    failing_tests: list[str] | None = None,
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
+    if failing_tests:
+        names = ", ".join(failing_tests[:5])
+        reasons.append(f"{len(failing_tests)} test(s) failed on this change: {names}")
     if blocking_defects:
         reasons.append(f"{len(blocking_defects)} blocking defect(s) (confirmed/probable or open critical/business)")
     rejected_procs = [p for p in impacted_processes if p["verdicts"].get("rejected", 0) > 0]
@@ -94,6 +99,30 @@ class ReleaseGateEngine:
         self.ctx = ctx
         self.regression = regression
         self.reporter = reporter
+
+    def _failing_tests(self, change_id: str) -> list[str]:
+        """Tests whose latest pass/fail result on this change is a failure.
+
+        "This change" is the same repository at the same head commit (for a working-tree diff: the same files).
+        A later run that skipped a test, or did not include it, does not clear its failure."""
+
+        def identity(cid: str) -> tuple:
+            cs = self.ctx.repo.get_change_set(cid)
+            if cs.commits:
+                return cs.repo_path, cs.commits[0]["sha"]
+            return cs.repo_path, cs.head, json.dumps(cs.files, sort_keys=True)
+
+        current = identity(change_id)
+        failing: dict[str, None] = {}
+        for run in reversed(self.ctx.repo.list_runs(None, limit=500)):  # oldest first
+            if run.kind != "existing_tests" or not run.change_id or identity(run.change_id) != current:
+                continue
+            for o in run.summary.get("outcomes", []):
+                if o["status"] in ("failed", "error"):
+                    failing[o["test_id"]] = None
+                elif o["status"] == "passed":
+                    failing.pop(o["test_id"], None)
+        return list(failing)
 
     def assess(
         self,
@@ -185,12 +214,14 @@ class ReleaseGateEngine:
                 ):
                     blocking_defects.append(entry)
 
+        failing_tests = self._failing_tests(change_id)
         verdict, reasons = _decide_verdict(
             risk["level"],
             impacted_processes,
             blocking_defects,
             bool(impacted_screen_ids),
             impact_available=impact_available,
+            failing_tests=failing_tests,
         )
         card: dict[str, Any] = mask_value(
             {
@@ -209,6 +240,7 @@ class ReleaseGateEngine:
                 "impacted_processes": impacted_processes,
                 "recommended_scenarios": recommended_scenarios,
                 "blocking_defects": blocking_defects,
+                "failing_tests": failing_tests,
             }
         )
         md = render_release_card_markdown(card)

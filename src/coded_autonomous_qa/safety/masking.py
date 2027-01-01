@@ -14,7 +14,7 @@ MASK = "***"
 
 SENSITIVE_KEYS = re.compile(
     r"(?:^|[_\-.])(pass(word|wd|code|phrase)?|pwd|secret|client[_-]?secret|token|access[_-]?token|api[_-]?key|"
-    r"authorization|auth[_-]?token|credentials?|otp|pin|cvv|cvc|cookie|session[_-]?id|private[_-]?key|"
+    r"authorization|auth[_-]?token|credentials?|otp|pin|cvv|cvc|cookie|j?session[_-]?id|phpsessid|private[_-]?key|"
     r"account[_-]?(no|number)|card[_-]?(no|number)|aadhaar|pan|pan[_-]?(no|number)|ssn)(?:$|[_\-.])",
     re.IGNORECASE,
 )
@@ -28,9 +28,33 @@ _PHONE = re.compile(r"(?<![\w])(?:\+?\d{1,3}[ -]?)?(?:\(?\d{3,5}\)?[ -]?)\d{3,4}
 _LONG_DIGITS = re.compile(r"\b\d{9,18}\b")  # bank account numbers
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 _URL_CREDS = re.compile(r"(?i)(\w+://)[^/\s:@]+:[^/\s@]+@")
+# key = value / "key": "value", where the key contains a secret word (user_password, newPassword, access_token ...).
+# SENSITIVE_KEYS then confirms the whole key, so "spinner" (contains "pin") is left alone.
 _KV_SECRET = re.compile(
-    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|otp|pin)\b(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|\S+)"
+    r"(?i)(?<![\w.\-{])([\w.-]{0,60}?(?:password|passwd|passphrase|passcode|pwd|secret|token|api[_-]?key|otp|cvv|cvc|"
+    r"session[_-]?id|phpsessid|pin)[\w.-]{0,60})"
+    r"([\"']?\s*[:=]\s*)"
+    r"(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|\S+?(?=[}\]]+(?:[,\s]|$)|\s|$))"
 )
+_COOKIE_HEADER = re.compile(r"(?i)\b((?:set-)?cookie)(\s*:[ \t]*)[^\r\n\"'}]+")
+_URL_QUERY_SECRET = re.compile(
+    r"(?i)([?&;](?:[\w.-]*(?:token|secret|password|passwd|pwd|api[-_]?key|session|otp)[\w.-]*)=)[^&#\s\"']*"
+)
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def is_sensitive_key(key: str) -> bool:
+    """``userPassword`` and ``refresh_token`` are sensitive alike: camelCase is split before matching."""
+    return bool(SENSITIVE_KEYS.search(key) or SENSITIVE_KEYS.search(_CAMEL.sub("_", key)))
+
+
+def _mask_kv(match: re.Match[str]) -> str:
+    key, sep, value = match.groups()
+    quote = value[0] if value[0] in "\"'" else ""
+    inner = value[1:-1] if quote else value
+    if not is_sensitive_key(key) or inner.startswith((MASK, "${secret:")):
+        return match.group(0)
+    return f"{key}{sep}{quote}{MASK}{quote}"
 
 
 def _luhn_ok(digits: str) -> bool:
@@ -59,7 +83,9 @@ def mask_text(text: str) -> str:
         return text
     out = _URL_CREDS.sub(r"\1***:***@", text)
     out = _BEARER.sub(lambda m: f"{m.group(1)} {MASK}", out)
-    out = _KV_SECRET.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", out)
+    out = _COOKIE_HEADER.sub(lambda c: c.group(1) + c.group(2) + MASK, out)
+    out = _URL_QUERY_SECRET.sub(lambda q: q.group(1) + MASK, out)
+    out = _KV_SECRET.sub(_mask_kv, out)
     out = _EMAIL.sub(lambda m: f"{m.group(1)}***@{m.group(2)}", out)
     out = _CARD.sub(_mask_card, out)
     out = _PAN.sub("*****####*", out)
@@ -81,7 +107,7 @@ def mask_value(value: Any, key: str | None = None) -> Any:
     """Recursively mask a JSON-like value; values under sensitive keys are replaced."""
     if (
         key is not None
-        and SENSITIVE_KEYS.search(key)
+        and is_sensitive_key(key)
         and not isinstance(value, (bool, dict, list, tuple))
         and value not in (None, "")
     ):

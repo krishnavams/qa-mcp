@@ -249,9 +249,29 @@ class OutcomeCheck(Strict):
             raise ValueError("Only database checks take params.")
         if self.source is OutcomeSource.DATABASE and not re.match(r"^\s*(select|with)\b", self.query or "", re.I):
             raise ValueError("A database check runs a single read-only SELECT.")
-        if self.source in (OutcomeSource.API_HAR, OutcomeSource.BACKEND_LOG) and self.expect.op not in COUNT_OPS:
+        if (
+            self.source in (OutcomeSource.API_HAR, OutcomeSource.BACKEND_LOG)
+            and self.expect
+            and self.expect.op not in COUNT_OPS
+        ):
             raise ValueError(f"A {self.source.value} check counts matches: use exists, absent or count_equals.")
         return self
+
+    def counts_items(self) -> bool:
+        """Whether the check would fail if there were two items instead of one."""
+        if self.expect is None:
+            return False
+        op = self.expect.op
+        if self.source is OutcomeSource.API_GET:
+            return op is ExpectOp.COUNT_EQUALS
+        if self.source is not OutcomeSource.DATABASE:
+            return False  # a HAR or log counts requests and lines, not items
+        query = self.query or ""
+        if re.search(r"\blimit\s+1\b", query, re.I):
+            return False
+        if op is ExpectOp.COUNT_EQUALS:
+            return not re.search(r"\bcount\s*\(", query, re.I)  # an aggregate is always one row
+        return op not in COUNT_OPS  # a value check needs exactly one row
 
 
 class AcceptanceVerdict(StrEnum):

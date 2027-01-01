@@ -333,8 +333,8 @@ class BrowserAdapter(abc.ABC):
             )
         try:
             if step.action is StepAction.NAVIGATE:
-                target = step.value or step.target or ""
-                url = resolve_url(target) if resolve_url else self.url_guard(target)
+                destination = step.value or step.target or ""
+                url = resolve_url(destination) if resolve_url else self.url_guard(destination)
                 self.navigate(url)
                 return StepOutcome(StepStatus.PASSED, VerificationLevel.ENGINE_CONFIRMED, actual=f"opened {url}")
             if step.action is StepAction.WAIT and not step.expected and step.assertion is None:

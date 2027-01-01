@@ -11,7 +11,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 | `register_application` | discovery | `name`*, `base_url`*, `environment`, `description` | Register (or update) an application under test. Refuses production-looking or non-allow-listed hosts. |
 | `list_applications` | discovery | — | List registered applications. |
 | `explore_application` | discovery | `app_id`*, `start_url`, `max_screens`, `include_form_submissions` | Start zero-touch exploration. Returns observation action requests for the host's browser/vision tools; report each screen with record_screen_observation. Destructive controls are never followed. |
-| `record_screen_observation` | discovery | `app_id`*, `observation`*, `run_id`, `pending_id`, `from_screen_id`, `via_action` | Store what a host tool observed on one screen (fields, controls, messages, screenshot path). Within an exploration run, returns the next action requests. |
+| `record_screen_observation` | discovery | `app_id`*, `observation`*, `run_id`, `pending_id`, `from_screen_id`, `via_action` | Store what a host tool observed on one screen (fields, controls, messages, screenshot path). Within an exploration run, returns the next action requests. Also report, when visible: each field's and button's form or section (`form`), header/nav/footer placement (`region`), `tables`, `dialogs` and `messages`; the feature graph is built from them. |
 | `record_navigation` | discovery | `app_id`*, `from_screen_id`*, `to_screen_id`*, `action`*, `source_tool`*, `evidence_path` | Record an observed transition between two known screens. |
 | `get_application_map` | discovery | `app_id`* | Navigation map (screens, edges, Mermaid diagram) built from observed transitions. |
 | `discover_workflows` | discovery | `app_id`*, `max_depth` | Derive end-to-end workflows from the navigation graph (status 'inferred' until executed). |
@@ -124,7 +124,7 @@ Every tool returns `execution_state` and `message`. Tier `discovery` tools never
 |---|---|---|---|
 | `build_feature_graph` | discovery | `app_id`*, `home_screen_id`, `feature_hints` | Build or incrementally update the app's feature taxonomy & Home->Feature graph under <data_dir>/graph/ (e.g. .qa-mcp/graph/). Untouched modules, features, screens and components are preserved verbatim; removed items are marked 'stale' instead of deleted; every change bumps the version and saves JSON/MD/Mermaid. |
 | `upsert_feature_node` | discovery | `app_id`*, `feature_name`*, `module`, `screen_ids`, `component_ids`, `description`, `tags` | Add or update a single feature node in the incremental feature graph without changing any untouched module, feature, screen, or component. |
-| `get_feature_path` | discovery | `app_id`*, `feature_query`* | Return a feature's taxonomy breadcrumb, shortest observed navigation path from Home, and every linked component's full definition plus how to get/locate it (selector, vision description, POM ref, Home path). |
+| `get_feature_path` | discovery | `app_id`*, `feature_query`* | Return a feature's taxonomy breadcrumb, shortest observed navigation path from Home, and every linked component's full definition plus how to get/locate it (locators, page URL, POM ref, Home path). Refreshes the graph first and writes this feature's own JSON/Markdown/Mermaid graph under <data_dir>/graph/features/. |
 
 ## Workspace storage and memory
 

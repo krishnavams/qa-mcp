@@ -292,7 +292,8 @@ class RegressionEngine:
                 candidates[test]["score"] += 5.0
                 candidates[test]["reasons"].append("covers a critical area")
         ranked = sorted(candidates.values(), key=lambda c: (-c["score"], c.get("est_duration_s", 0), c["test"]))
-        selected, budget = [], 0.0
+        selected: list[dict[str, Any]] = []
+        budget = 0.0
         for c in ranked:
             if max_tests and len(selected) >= max_tests:
                 break

@@ -7,6 +7,7 @@ import platform
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 from coded_autonomous_qa.adapters.browser.base import (
     AdapterError,
@@ -52,7 +53,11 @@ class PlaywrightAdapter(BrowserAdapter):
         self.executable_path = executable_path
         w, h = (int(x) for x in viewport.lower().split("x"))
         self.viewport = {"width": w, "height": h}
-        self._pw = self._browser = self._context = self.page = None
+        # Playwright objects: the package is optional, so they are not typed against it
+        self._pw: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self.page: Any = None
         self._scope: CaptureScope | None = None
         self._tracing = False
         self._start_issues: list[tuple[EvidenceKind | None, str, str]] = []
@@ -87,6 +92,7 @@ class PlaywrightAdapter(BrowserAdapter):
         self._context.route("**/*", self._route)
         self._context.on("page", self._watch)
         self.page = self._context.new_page()
+        self._guard_redirects(self.page)
         self._console.clear()
         self._network.clear()
 
@@ -138,14 +144,41 @@ class PlaywrightAdapter(BrowserAdapter):
         except Exception:
             pass
 
+    def _guard_redirects(self, page: Any) -> None:
+        """Check every hop of a server redirect before it is requested.
+
+        ``route`` only sees the first URL of a redirect chain, so this uses the DevTools protocol. Chromium only,
+        and only for the driven tab: on other browsers and in tabs a page opens, a redirect is refused after the
+        request was sent (``_check_location``)."""
+        if self.browser_name != "chromium":
+            return
+        session = self._context.new_cdp_session(page)
+        main_frame = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+
+        def paused(event: dict[str, Any]) -> None:
+            request = {"requestId": event["requestId"]}
+            url = event["request"]["url"]
+            if event.get("frameId") == main_frame:
+                try:
+                    self.url_guard(url)
+                except Exception:
+                    self._blocked.append(url)
+                    session.send("Fetch.failRequest", {**request, "errorReason": "BlockedByClient"})
+                    return
+            session.send("Fetch.continueRequest", request)
+
+        session.on("Fetch.requestPaused", paused)
+        session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "resourceType": "Document"}]})
+
     def _route(self, route: Any) -> None:
         req = route.request
-        top_level = False
+        top_level, popup = False, False
         if req.is_navigation_request():
             try:
                 top_level = req.frame.parent_frame is None
-            except Exception:
-                top_level = True
+                popup = req.frame.page is not self.page
+            except Exception:  # a new tab's first navigation has no frame yet
+                top_level = popup = True
         if top_level:
             try:
                 self.url_guard(req.url)
@@ -153,7 +186,33 @@ class PlaywrightAdapter(BrowserAdapter):
                 self._blocked.append(req.url)
                 route.abort("blockedbyclient")
                 return
+        if top_level and popup:
+            self._follow_checked(route)
+            return
         route.continue_()
+
+    def _follow_checked(self, route: Any) -> None:
+        """A new tab's redirects are followed here, one checked hop at a time. The tab keeps the first URL."""
+        url, method = route.request.url, route.request.method
+        try:
+            response = route.fetch(max_redirects=0)
+            for _ in range(10):
+                location = response.headers.get("location")
+                if response.status not in (301, 302, 303, 307, 308) or not location:
+                    route.fulfill(response=response)
+                    return
+                url = urljoin(url, location)
+                try:
+                    self.url_guard(url)
+                except Exception:
+                    break
+                if response.status == 303 or (response.status in (301, 302) and method == "POST"):
+                    method = "GET"
+                response = route.fetch(url=url, method=method, max_redirects=0)
+            self._blocked.append(url)
+            route.abort("blockedbyclient")
+        except Exception:
+            route.abort("failed")
 
     def stop(self) -> None:
         for obj in (self._context, self._browser):
@@ -201,7 +260,7 @@ class PlaywrightAdapter(BrowserAdapter):
             else {}
         )
         # Degrade one capability at a time: no video first (it needs ffmpeg), then no HAR, then plain.
-        attempts = [(video | har, None), (har, "video"), ({}, "video and HAR")]
+        attempts: list[tuple[dict[str, Any], str | None]] = [(video | har, None), (har, "video"), ({}, "video and HAR")]
         for i, (options, _) in enumerate(attempts):
             try:
                 self._open_context(options)

@@ -10,6 +10,8 @@ It builds steps only from what was observed or discovered, through the existing 
 * clicks from the observed controls the process steps reference (:func:`~coded_autonomous_qa.engines.forms.click_step`);
 * sign-in from the observed login screen, with ``${secret:<LOGIN_REF>_USERNAME}`` / ``_PASSWORD`` references;
 * negative and boundary probes from :meth:`BugHunterEngine.negative_cases`, which keep their structured assertions.
+  Each probe types its own data. For a rejected input the server looks that data up and expects nothing; for a valid
+  edge value the step's checks must hold. A check that could not show this is left out and listed as a limitation.
 
 Rules it keeps:
 
@@ -46,6 +48,8 @@ from coded_autonomous_qa.business.models import (
     BusinessActor,
     BusinessProcess,
     BusinessScenario,
+    Expectation,
+    ExpectOp,
     OutcomeCheck,
     OutcomeSource,
     ProcessStep,
@@ -99,6 +103,19 @@ _REFUSAL_NOTE = (
     "This scenario expects a refusal. Steps that pass show only that they could be performed; if the business state "
     "changed, that is a defect. Outcome checks decide it."
 )
+# Postconditions that only a stored record can satisfy, and the only query shape whose "no row" means nothing is stored.
+_STORED_OPS = {ExpectOp.EXISTS, ExpectOp.EQUALS, ExpectOp.EQUALS_NUMBER, ExpectOp.MATCHES, ExpectOp.COUNT_EQUALS}
+_COLUMN = r"[A-Za-z_][\w.]*"
+_BOUND = rf"{_COLUMN}\s*=\s*(?:\?|%s)"
+_LOOKUP = re.compile(
+    rf"^\s*select\s+(?P<what>.+?)\s+from\s+{_COLUMN}(?:\s+(?:as\s+)?(?!where\b){_COLUMN})?"
+    rf"\s+where\s+{_BOUND}(?:\s+and\s+{_BOUND})*"
+    r"(?P<tail>\s+(?:group\s+by|order\s+by|limit)\b[^'()]*?)?\s*;?\s*$",
+    re.I | re.S,
+)
+_AGGREGATE = re.compile(r"\b(count|sum|max|min|avg|total|exists|coalesce|group_concat)\s*\(", re.I)
+_PLAIN_COUNT = re.compile(r"count\s*\([^()]*\)(?:\s+(?:as\s+)?\w+)?", re.I)
+_COUNTED_PATH = re.compile(r"count|total|size|length|num", re.I)  # there, 0 is a value and not an absence
 _LOCATE_NOTE = (
     "Finding the earlier actor's item uses a free-form step (by the scenario's unique test data). Direct Playwright "
     "and Selenium engines report free-form steps blocked; a host or vision engine can perform it."
@@ -382,16 +399,19 @@ class ScenarioPlanner:
         out: list[_Built] = []
         unexecutable: list[str] = []
         by_id = {s.id: s for s in steps}
+        tried: set[tuple[str, str]] = set()
         for t in process.transitions:
             pstep = by_id.get(t.step_id or "")
             if pstep is None:
                 unexecutable.append(f"{t.from_state} -> {t.to_state} ({t.action}): no process step performs it")
                 continue
+            starts = {x.from_state for x in _transitions_of(process, pstep)} | {pstep.from_state}
             for current, n in reach.items():
-                if current == t.from_state or len(out) >= limit:
-                    continue
+                if current in starts or (pstep.id, current) in tried or len(out) >= limit:
+                    continue  # the step is legitimate from any of its own start states
                 if n and steps[n - 1].id == pstep.id:
                     continue  # the same step right after itself: the duplicate-submission scenario covers it
+                tried.add((pstep.id, current))
                 actor = k.refs.actors.get(pstep.actor_id or "")
                 b = _CaseBuilder(self, process, k, ScenarioKind.STATE_TRANSITION)
                 b.flow([*_segments(steps[:n], k), _Segment(actor, [pstep], attempt=True)])
@@ -570,9 +590,10 @@ class ScenarioPlanner:
             if actor is None or actor_id == pstep.actor_id:
                 continue
             forbidden_action = any(_words(f.replace("_", " ")) <= text for f in actor.forbidden if _words(f))
-            excluded = any(
-                actor_id in t.forbidden_actor_ids or (t.allowed_actor_ids and actor_id not in t.allowed_actor_ids)
-                for t in transitions
+            # forbidden by any of the step's transitions, or allowed by none of them
+            excluded = any(actor_id in t.forbidden_actor_ids for t in transitions) or (
+                bool(transitions)
+                and all(t.allowed_actor_ids and actor_id not in t.allowed_actor_ids for t in transitions)
             )
             if forbidden_action or excluded:
                 out.append(actor)
@@ -721,7 +742,14 @@ class _CaseBuilder:
                     "opens its screen and fills it; a refusal shows only if the application blocks the screen."
                 )
             attempt = [st.id for st in steps[attempt_from:]] if attempt_from is not None else []
-            self._case(seg, steps, start_url, attempt=attempt, expects_refusal=seg.attempt or (last and repeat_last))
+            self._case(
+                seg,
+                steps,
+                start_url,
+                attempt=attempt,
+                expects_refusal=seg.attempt or (last and repeat_last),
+                proves_one_item=last and (repeat_last or abandon_last),
+            )
 
     def probe(self, pstep: ProcessStep, probe: TestCase, same_screen: list[ProcessStep]) -> None:
         """A negative/boundary probe from the bug hunter, signed in as the step's actor."""
@@ -731,11 +759,14 @@ class _CaseBuilder:
         if loc != screen.id:
             steps.append(_navigate(screen))
         state_labels = {c.name.lower() for s in same_screen if s.may_change_state for c in self.k.controls_of(s)}
+        sent: TestStep | None = None  # the click that submits the input
         for st in probe.steps:
             copy = st.model_copy(update={"id": new_id("step")})
-            if copy.action is StepAction.CLICK and (copy.target or "").lower() in state_labels:
-                copy.destructive = True
-                self.state_changing = True
+            if copy.action is StepAction.CLICK:
+                sent = copy
+                if (copy.target or "").lower() in state_labels:
+                    copy.destructive = True
+                    self.state_changing = True
             steps.append(copy)
         if pstep.depends_on:
             self.limit(
@@ -743,7 +774,69 @@ class _CaseBuilder:
                 "depends on."
             )
         self.step_ids.append(pstep.id)
-        self._case(_Segment(actor, [pstep]), steps, start_url, title=probe.title, tags=probe.tags)
+        judged = {"assert_step_id": steps[-1].id, "accepts": probe.context["probe"]["accepts"]}
+        checks = self._probe_checks(screen, probe.context["probe"], same_screen, sent, steps)
+        self._case(
+            _Segment(actor, [pstep]),
+            steps,
+            start_url,
+            title=probe.title,
+            tags=probe.tags,
+            checks=checks,
+            context={"input_probe": judged},
+        )
+
+    def _probe_checks(
+        self,
+        screen: Screen,
+        data: dict[str, Any],
+        same_screen: list[ProcessStep],
+        sent: TestStep | None,
+        steps: list[TestStep],
+    ) -> list[OutcomeCheck]:
+        """The postcondition checks that can judge this input, filled with what this case alone types."""
+        typed, probed, accepts = data["values"], data["field"], data["accepts"]
+        fields = {f.name: f for f in screen.last_observation.fields}
+        self.token = data["token"]
+        self.values[screen.id] = [(fields[name], value) for name, value in typed.items()]
+        other = {f.name: v for f, v in self.k.form_values(screen, "0f0f0f")}
+        own = [
+            name
+            for name, value in typed.items()
+            if name != probed and name in other and other[name] != value and fields[name].type != "password"
+        ]
+        self.marker = typed[own[0]] if own else None
+        unique = {f"field:{name}" for name in own}
+        unique |= {"marker"} if own else set()
+        unique |= {"token"} if any(self.token in typed[name] for name in own) else set()
+
+        label = (sent.target or "").lower() if sent else None
+        sources = [
+            s for s in same_screen if s.may_change_state and label in {c.name.lower() for c in self.k.controls_of(s)}
+        ]
+        if not sources:
+            why = (
+                f"No state-changing process step references '{sent.target}', the control that sends this input"
+                if sent
+                else "This input is not submitted (the browser cuts it while typing, or no submit control is known)"
+            )
+            self.limit(f"{why}, so no outcome check applies and the business verdict will be 'unverified'.")
+            return []
+        declared = [(s, c.check) for s in sources for c in s.postconditions if c.check is not None]
+        if not declared:
+            self.limit(
+                "No outcome check is defined for the step this input is sent to, so the business verdict will be "
+                "'unverified'. Add a database or API check to its postconditions."
+            )
+        out: dict[str, OutcomeCheck] = {}
+        for pstep, check in declared:
+            judged, why = _for_probe(check, probed=probed, unique=unique, accepts=accepts)
+            if judged is None:
+                self.limit(f"Check '{check.description}' of '{pstep.name}' is not used for this input: it {why}.")
+                continue
+            if (filled := self._fill(judged, pstep)) is not None:
+                out.setdefault(_check_key(filled), self._attach(filled, pstep, steps))
+        return list(out.values())
 
     # ---------------------------------------------------------------- pieces
     def _start(self, actor: BusinessActor | None, *, anonymous: bool = False) -> tuple[list[TestStep], str, str | None]:
@@ -911,13 +1004,22 @@ class _CaseBuilder:
         tags: list[str] | None = None,
         attempt: list[str] | None = None,
         expects_refusal: bool | None = None,
+        checks: list[OutcomeCheck] | None = None,
+        context: dict[str, Any] | None = None,
+        proves_one_item: bool = False,
     ) -> None:
         if not steps:
             self.limit("A segment produced no steps.")
             return
         refusal = seg.attempt if expects_refusal is None else expects_refusal
-        checks = self._checks(seg, steps)
+        checks = self._checks(seg, steps) if checks is None else checks
         self.check_count += len(checks)
+        if proves_one_item and checks and not any(c.required and c.counts_items() for c in checks):
+            self.limit(
+                f"No check of '{seg.steps[-1].name}' can tell one item from two, so this scenario's business verdict "
+                "will be 'unverified' even if every check holds. Add one, for example SELECT COUNT(*) ... "
+                "equals_number 1."
+            )
         kinds = sorted({_EVIDENCE_OF[c.source] for c in checks if c.source in _EVIDENCE_OF})
         who = seg.actor.name if seg.actor else "anonymous"
         names = ", ".join(s.name for s in seg.steps)
@@ -940,12 +1042,14 @@ class _CaseBuilder:
                 "process_step_ids": [s.id for s in seg.steps],
                 "actor_id": seg.actor.id if seg.actor else None,
                 "expects_refusal": refusal,
+                "proves_one_item": proves_one_item,
                 "test_data_token": self.token,
                 "depends_on_case_ids": [c.id for c in self.cases],
                 "outcome_checks": [c.model_dump(mode="json") for c in checks],
                 "outcome_evidence_kinds": kinds,
                 "attempt_step_ids": list(attempt or []),
                 "attempt_process_step_id": seg.steps[-1].id if refusal else None,
+                **(context or {}),
             },
         )
         self.cases.append(tc)
@@ -974,17 +1078,19 @@ class _CaseBuilder:
                         check = None
                     else:
                         check = self._invert(check, pstep)
-                if check is None:
-                    continue
-                check = check.model_copy(update={"process_step_id": pstep.id})
-                if check.source is OutcomeSource.UI and check.ui is not None:
-                    assert_step = TestStep(
-                        action=StepAction.ASSERT, target=_clip(check.description, 500), assertion=check.ui
-                    )
-                    steps.append(assert_step)
-                    check = check.model_copy(update={"step_id": assert_step.id})
-                out.append(check)
+                if check is not None:
+                    out.append(self._attach(check, pstep, steps))
         return out
+
+    @staticmethod
+    def _attach(check: OutcomeCheck, pstep: ProcessStep, steps: list[TestStep]) -> OutcomeCheck:
+        """The check tied to the step it decides; a UI check gets its own assertion step."""
+        check = check.model_copy(update={"process_step_id": pstep.id})
+        if check.source is OutcomeSource.UI and check.ui is not None:
+            assert_step = TestStep(action=StepAction.ASSERT, target=_clip(check.description, 500), assertion=check.ui)
+            steps.append(assert_step)
+            check = check.model_copy(update={"step_id": assert_step.id})
+        return check
 
     def _fill(self, check: OutcomeCheck, pstep: ProcessStep) -> OutcomeCheck | None:
         values = {f.name: v for vals in self.values.values() for f, v in vals}
@@ -1061,7 +1167,7 @@ class _CaseBuilder:
     ) -> _Built:
         if not self.cases:
             raise _Skip(f"'{title}' produced no test case: " + "; ".join(self.limitations))
-        if not self.check_count:
+        if not self.check_count and self.kind not in (ScenarioKind.NEGATIVE, ScenarioKind.BOUNDARY):
             self.limit(
                 "No outcome check is defined for these steps' postconditions, so the business outcome will be "
                 "'unverified' whatever the steps do. Add a check to the postconditions of the process steps."
@@ -1113,6 +1219,59 @@ class _CaseBuilder:
 
 
 # ----------------------------------------------------------------------------- small functions
+def _for_probe(check: OutcomeCheck, *, probed: str, unique: set[str], accepts: bool) -> tuple[OutcomeCheck | None, str]:
+    """The check that can judge one input probe, or why this one cannot.
+
+    A valid edge value is judged by the check as declared. A rejected input must leave nothing behind, which only a
+    plain look-up of the record by values this case alone typed can show."""
+    state = check.source in (OutcomeSource.DATABASE, OutcomeSource.API_GET)
+    if not state:
+        if accepts:
+            return check.model_copy(update={"when": "end_of_run"}), ""
+        return None, "describes a successful submission, and a request or a page appears even when input is refused"
+    looked_up = (
+        check.params if check.source is OutcomeSource.DATABASE else [check.api.url if check.api is not None else ""]
+    )
+    refs = {ref for text in looked_up if isinstance(text, str) for ref in _PLACEHOLDER.findall(text)}
+    if not accepts and f"field:{probed}" in refs:
+        return None, "looks the record up by the value under test, which the application may have changed or dropped"
+    if not refs & unique:
+        return None, "does not look the record up by a value that only this case typed"
+    judged = check.model_copy(update={"when": "end_of_run"})
+    if accepts:
+        return judged, ""
+    expect = check.expect
+    assert expect is not None  # required for database and API checks
+    if expect.op not in _STORED_OPS or (expect.op is ExpectOp.COUNT_EQUALS and expect.value == "0"):
+        return None, "does not describe a stored record"
+    nothing = Expectation(op=ExpectOp.ABSENT)
+    update: dict[str, Any] = {"description": _clip(f"Not stored: {check.description}", 1000)}
+    if check.source is OutcomeSource.DATABASE:
+        found = _LOOKUP.match(check.query or "")
+        bound = all(isinstance(p, str) and _PLACEHOLDER.fullmatch(p) for p in check.params)
+        if found is None or not bound:
+            return None, (
+                "is not a plain look-up by the typed values (SELECT ... FROM table WHERE column = ?), so 'no row' "
+                "would not show that nothing was stored"
+            )
+        what, grouped = found["what"].strip(), "group" in (found["tail"] or "").lower()
+        if _AGGREGATE.search(what) and not grouped:
+            if not _PLAIN_COUNT.fullmatch(what):
+                return None, "aggregates, which returns a row even when nothing is stored"
+            nothing = Expectation(op=ExpectOp.EQUALS_NUMBER, value="0")
+    else:
+        assert check.api is not None
+        last = (check.api.json_path or "").split(".")[-1]
+        if expect.op is ExpectOp.COUNT_EQUALS:
+            nothing = Expectation(op=ExpectOp.COUNT_EQUALS, value="0")
+        elif _COUNTED_PATH.search(last):
+            return None, f"reads '{last}', where 0 is a value and not an absence"
+        if check.api.expected_status != 404:
+            update["api"] = check.api.model_copy(update={"expected_status": None, "not_found_as_absent": True})
+    update["expect"] = nothing
+    return OutcomeCheck.model_validate(judged.model_copy(update=update).model_dump()), ""
+
+
 def _navigate(screen: Screen) -> TestStep:
     return TestStep(action=StepAction.NAVIGATE, target=screen.url, value=screen.url)
 

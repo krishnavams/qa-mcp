@@ -206,6 +206,8 @@ class FieldObservation(Strict):
     selector: str | None = Field(default=None, description="CSS/Playwright selector if the host knows one.")
     vision_description: str | None = Field(default=None, description="Natural-language locator for vision tools.")
     validation_messages: list[str] = Field(default_factory=list)
+    form: str | None = Field(default=None, max_length=200, description="Name of the form or section holding it.")
+    region: str | None = Field(default=None, max_length=40, description="header, nav or footer when inside one.")
     hint: str | None = Field(
         default=None,
         max_length=1000,
@@ -220,6 +222,19 @@ class ControlObservation(Strict):
     href: str | None = None
     vision_description: str | None = None
     enabled: bool = True
+    form: str | None = Field(default=None, max_length=200, description="Name of the form or section holding it.")
+    region: str | None = Field(default=None, max_length=40, description="header, nav or footer when inside one.")
+
+
+class TableObservation(Strict):
+    name: str = Field(min_length=1, max_length=200)
+    columns: list[str] = Field(default_factory=list)
+    selector: str | None = None
+
+
+class DialogObservation(Strict):
+    title: str = Field(min_length=1, max_length=200)
+    selector: str | None = None
 
 
 class ScreenObservation(Strict):
@@ -232,6 +247,8 @@ class ScreenObservation(Strict):
     fields: list[FieldObservation] = Field(default_factory=list)
     controls: list[ControlObservation] = Field(default_factory=list)
     messages: list[str] = Field(default_factory=list, description="Visible error/info/success messages.")
+    tables: list[TableObservation] = Field(default_factory=list)
+    dialogs: list[DialogObservation] = Field(default_factory=list)
     visible_text_excerpt: str | None = Field(default=None, max_length=8000)
     console_errors: list[str] = Field(default_factory=list)
     failed_requests: list[str] = Field(default_factory=list)
@@ -574,6 +591,7 @@ class Approval(Strict):
     decided_at: str | None = None
     decided_by: str | None = None
     expires_at: str | None = None
+    used_at: str | None = None  # an approval covers one run
 
 
 class ChangeSet(Strict):

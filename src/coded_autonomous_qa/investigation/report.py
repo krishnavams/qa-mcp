@@ -366,7 +366,7 @@ class ReportBuilder:
             questions.append("Does the failure recur in an isolated run? No reproduction has finished.")
         elif repro.get("outcome") != "reproduced":
             risks.append(f"The reproduction outcome was {repro.get('outcome')}: {_t(repro.get('reason'), 300)}")
-        if (hyp or {}).get("competing_classifications"):
+        if hyp and hyp.get("competing_classifications"):
             risks.append(
                 f"Classified {hyp['classification']}, but other explanations also have support: "
                 + ", ".join(hyp["competing_classifications"])

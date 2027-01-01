@@ -60,13 +60,12 @@ Playwright, executed by the server:
 ```json
 "coded-autonomous-qa": {
   "command": "/opt/homebrew/bin/uv",
-  "args": ["--directory", "/Users/you/tools/coded-autonomous-qa-mcp", "run", "--extra", "playwright", "coded-qa", "serve"],
+  "args": ["run", "--project", "/Users/you/tools/coded-autonomous-qa-mcp", "--extra", "playwright", "coded-qa", "serve"],
   "env": {
     "CODED_QA_ENVIRONMENT": "qa",
     "CODED_QA_PERMISSION_MODE": "execution",
     "CODED_QA_AUTOMATION_ENGINE": "playwright",
-    "CODED_QA_ALLOWED_HOSTS": "localhost,*.qa.example.internal",
-    "CODED_QA_ALLOWED_ROOTS": "/Users/you/work/automation"
+    "CODED_QA_ALLOWED_HOSTS": "localhost,*.qa.example.internal"
   }
 }
 ```

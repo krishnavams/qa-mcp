@@ -23,10 +23,11 @@ from typing import Any
 from urllib.parse import quote, quote_plus
 
 from coded_autonomous_qa.evidence.formats import EvidenceError
-from coded_autonomous_qa.safety.masking import MASK, SENSITIVE_KEYS, mask_text
+from coded_autonomous_qa.safety.masking import MASK, is_sensitive_key, mask_text
 
-#: Secrets shorter than this are not substituted (they would garble ordinary text); patterns still apply.
+#: Secrets shorter than this are replaced only as whole words, so that they do not garble ordinary text.
 MIN_SECRET_LENGTH = 4
+MIN_WORD_SECRET_LENGTH = 3  # a CVV
 
 SENSITIVE_HEADERS = frozenset(
     {
@@ -51,7 +52,7 @@ _TEXT_RESOURCE_EXT = (".html", ".htm", ".css", ".js", ".json", ".txt", ".svg", "
 
 def _is_sensitive_name(name: str) -> bool:
     low = name.strip().lower()
-    return low in SENSITIVE_HEADERS or bool(_HEADER_NAME_HINT.search(low)) or bool(SENSITIVE_KEYS.search(low))
+    return low in SENSITIVE_HEADERS or bool(_HEADER_NAME_HINT.search(low)) or is_sensitive_key(name.strip())
 
 
 class Redactor:
@@ -59,11 +60,15 @@ class Redactor:
 
     def __init__(self, secrets: Iterable[str] = ()) -> None:
         self._variants: list[str] = []
+        self._words: set[str] = set()
         for value in secrets:
             self.add(value)
 
     def add(self, value: str | None) -> None:
-        if not value or len(value) < MIN_SECRET_LENGTH:
+        if not value or len(value) < MIN_WORD_SECRET_LENGTH:
+            return
+        if len(value) < MIN_SECRET_LENGTH or (value.isdigit() and len(value) == MIN_SECRET_LENGTH):
+            self._words.add(value)  # a PIN or CVV also occurs inside ids and timestamps
             return
         for variant in (value, quote(value, safe=""), quote_plus(value), json.dumps(value)[1:-1]):
             if variant and variant not in self._variants:
@@ -72,12 +77,14 @@ class Redactor:
 
     @property
     def has_secrets(self) -> bool:
-        return bool(self._variants)
+        return bool(self._variants or self._words)
 
     # ------------------------------------------------------------------ values
     def text(self, value: str) -> str:
         for variant in self._variants:
             value = value.replace(variant, MASK)
+        for word in self._words:
+            value = re.sub(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", MASK, value)
         return mask_text(_URL_QUERY_SECRET.sub(lambda m: m.group(1) + MASK, value))
 
     def scrub(self, value: Any, key: str | None = None) -> Any:

@@ -10,9 +10,14 @@ steps passed.
 * A source that is not available (database not allow-listed, artifact missing) makes a check ``unverified`` with the
   reason; it is never treated as success.
 * A case with no outcome check is ``unverified``: "no business assertion".
+* A duplicate-submission or failure-recovery case is ``accepted`` only with a check that can tell one item from two:
+  "a record exists" cannot.
 * A case that did not reach the point its outcome depends on (a failed or blocked step before it, a dependency that
   did not pass) is ``blocked``. For a scenario that expects a refusal, the attempted step itself may fail: a refused
-  action is the expected result, and the checks decide.
+  action is the expected result, and the checks decide. An attempt that was never made (blocked, skipped, not run) is
+  ``blocked``, not a refusal.
+* An input probe (negative or boundary scenario) is judged by what was stored once its input was sent; whether the
+  field showed the right message is the run's own result. Probes never change process, step or transition statuses.
 * The validator runs as an :class:`ExecutionEngine` finish hook: it cannot change the step results or the run outcome,
   and its errors are reported, not raised.
 * Process, step and transition statuses change only on outcomes decided by independently verified checks.
@@ -70,7 +75,10 @@ IV = VerificationLevel.INDEPENDENTLY_VERIFIED
 HOST = VerificationLevel.HOST_REPORTED
 #: A verdict for a group (scenario or run): any rejection decides, then anything blocked, then anything unverified.
 _PRECEDENCE = [A.REJECTED, A.BLOCKED, A.UNVERIFIED, A.ACCEPTED]
-_REFUSAL_KINDS = {"role_based", "maker_checker", "state_transition", "authorization"}
+#: Scenarios that exist to show there is exactly one item afterwards.
+_ONE_ITEM_KINDS = {"duplicate_submission", "failure_recovery"}
+#: Scenarios that test input validation, not the process.
+_PROBE_KINDS = {"negative", "boundary"}
 _SHOWN = 200
 
 
@@ -133,8 +141,9 @@ class OutcomeValidator:
             f"({self._counts_text(acceptance['counts'])}); the execution outcome alone is not an acceptance.",
         }
 
-    def verify(self, run_id: str) -> dict[str, Any]:
-        """Re-evaluate a finished run (for example after a database became reachable)."""
+    def verify(self, run_id: str, *, keep_readings: bool = False) -> dict[str, Any]:
+        """Re-evaluate a finished run (for example after a database became reachable). With ``keep_readings``, checks
+        already read stay as they were: a late host report must not re-read a database that has since changed."""
         run = self._finished(run_id)
         results = self.ctx.repo.list_step_results(run.id)
         cases = self._cases(results)
@@ -145,7 +154,7 @@ class OutcomeValidator:
                 run_id=run.id,
                 business_acceptance=None,
             )
-        acceptance = self._evaluate(run.id, cases, results)
+        acceptance = self._evaluate(run.id, cases, results, keep_readings=keep_readings)
         return result(
             ExecutionState.ANALYZED,
             f"Business acceptance re-evaluated: {acceptance['verdict']} ({self._counts_text(acceptance['counts'])}).",
@@ -172,6 +181,28 @@ class OutcomeValidator:
             business_acceptance=summary,
             outcomes=[o.model_dump(mode="json") for o in outcomes],
         )
+
+    def reset_verified(self, *, apply: bool = False) -> dict[str, Any]:
+        """Every process, step and transition status that says 'verified', in every stored version; with ``apply``,
+        set back to 'inferred' so that new runs have to earn it again. A person's decision (``coded-qa
+        reset-verified``), not a tool a host can call. Past run outcomes are history and stay as recorded."""
+        items: list[dict[str, Any]] = []
+        for app in self.ctx.repo.list_applications():
+            for latest in self.ctx.repo.list_processes(app.id):
+                for process in self.ctx.repo.list_process_versions(latest.id):
+                    changed, notes = _verified_as_inferred(process)
+                    if not notes:
+                        continue
+                    items += [{**n, "process": process.name, "version": process.version} for n in notes]
+                    if apply:
+                        evidence = Evidence(
+                            kind=EvidenceKind.HUMAN,
+                            summary=f"Reset from verified to inferred by a person: {len(notes)} status(es).",
+                            source_tool="cli:reset-verified",
+                            provenance={"reset": [f"{n['kind']} {n['id']}" for n in notes]},
+                        )
+                        self.ctx.repo.update_process_status(_apply(process, changed, evidence))
+        return {"items": items, "applied": apply}
 
     def record_host_check(
         self,
@@ -212,7 +243,7 @@ class OutcomeValidator:
                 "Host check result stored (host_reported). It is evaluated when the run finishes.",
                 run_id=run.id,
             )
-        out = self.verify(run.id)
+        out = self.verify(run.id, keep_readings=True)
         out["execution_state"] = ExecutionState.RECORDED.value
         out["message"] = "Host check result stored (host_reported; it can reject, never accept). " + out["message"]
         return out
@@ -231,15 +262,21 @@ class OutcomeValidator:
             )
         return run
 
-    def _evaluate(self, run_id: str, cases: list[TestCase], results: list[StepResult]) -> dict[str, Any]:
+    def _evaluate(
+        self, run_id: str, cases: list[TestCase], results: list[StepResult], *, keep_readings: bool = False
+    ) -> dict[str, Any]:
         run = self.ctx.repo.get_run(run_id)
         host = run.summary.get("business_host_checks") or {}
+        earlier: dict[str, dict[str, CheckResult]] = {}
+        if keep_readings:
+            for old in self.ctx.repo.list_business_outcomes(run.id):
+                earlier[old.test_case_id] = {c.check_id: c for c in old.checks if c.source is not OutcomeSource.HOST}
         outcomes: list[BusinessOutcome] = []
         for tc in cases:
             if not is_business_case(tc):
                 continue
             mine = [r for r in results if r.test_case_id == tc.id]
-            outcome = self._case(run, tc, mine, host.get(tc.id) or {})
+            outcome = self._case(run, tc, mine, host.get(tc.id) or {}, earlier.get(tc.id) or {})
             outcomes.append(self.ctx.repo.save_business_outcome(outcome))
         scenarios: dict[str, dict[str, Any]] = {}
         for o in outcomes:
@@ -262,15 +299,22 @@ class OutcomeValidator:
             ],
             "evaluated_at": utcnow(),
         }
-        acceptance["knowledge_updates"] = self._update_knowledge(run.id, outcomes)
+        acceptance["knowledge_updates"] = self._update_knowledge(run.id, outcomes, cases)
         run = self.ctx.repo.get_run(run_id)
         self.ctx.repo.save_run(run.model_copy(update={"summary": {**run.summary, "business_acceptance": acceptance}}))
         log.info("business acceptance", extra={"ctx": {"run": run_id, "verdict": acceptance["verdict"], **counts}})
         return acceptance
 
-    def _case(self, run: TestRun, tc: TestCase, rs: list[StepResult], host: dict[str, Any]) -> BusinessOutcome:
+    def _case(
+        self,
+        run: TestRun,
+        tc: TestCase,
+        rs: list[StepResult],
+        host: dict[str, Any],
+        earlier: dict[str, CheckResult],
+    ) -> BusinessOutcome:
         ctx = tc.context
-        base = {
+        base: dict[str, Any] = {
             "run_id": run.id,
             "test_case_id": tc.id,
             "scenario_id": ctx.get("scenario_id"),
@@ -293,7 +337,7 @@ class OutcomeValidator:
                 "an acceptance. Add checks to the process step's postconditions.",
             )
         by_step = {r.step_id: r for r in rs}
-        results = [self._check(run, tc, c, by_step, host) for c in checks]
+        results = [earlier.get(c.id) or self._check(run, tc, c, by_step, host) for c in checks]
         reached, why = _reached(tc, checks, by_step)
         required = [r for r in results if r.required]
         if not reached:
@@ -303,11 +347,25 @@ class OutcomeValidator:
         elif failed := [r for r in required if r.verdict is A.REJECTED]:
             verdict = A.REJECTED
             reason = "Required check(s) did not hold: " + "; ".join(f"{r.description} ({r.reason})" for r in failed)
+        elif all(r.verdict is A.ACCEPTED and r.verification is IV for r in required) and (
+            base["scenario_kind"] in _ONE_ITEM_KINDS
+            and ctx.get("proves_one_item", True)  # not the cases that only set the item up
+            and not any(c.required and c.counts_items() for c in checks)
+        ):
+            verdict, reason = (
+                A.UNVERIFIED,
+                (
+                    "The checks held, but none of them can tell one item from two, so a duplicate is not ruled out. "
+                    "Add a check that counts the items (for example SELECT COUNT(*) ... equals_number 1)."
+                ),
+            )
         elif all(r.verdict is A.ACCEPTED and r.verification is IV for r in required):
             verdict = A.ACCEPTED
             reason = f"All {len(required)} required check(s) held, independently verified by the server."
             if base["expects_refusal"]:
                 reason += " The refusal the business expects happened."
+            elif (ctx.get("input_probe") or {}).get("accepts") is False:
+                reason += " No record of this rejected input was found."
         elif blocked := [r for r in required if r.verdict is A.BLOCKED]:
             verdict, reason = A.BLOCKED, "; ".join(f"{r.description}: {r.reason}" for r in blocked)
         else:
@@ -319,7 +377,7 @@ class OutcomeValidator:
     def _check(
         self, run: TestRun, tc: TestCase, c: OutcomeCheck, by_step: dict[str, StepResult], host: dict[str, Any]
     ) -> CheckResult:
-        common = {
+        common: dict[str, Any] = {
             "check_id": c.id,
             "description": c.description,
             "source": c.source,
@@ -467,15 +525,16 @@ class OutcomeValidator:
 
     def _artifacts(self, run: TestRun, tc: TestCase, c: OutcomeCheck, kind: EvidenceKind) -> dict[str, Any]:
         what = "HAR" if kind is EvidenceKind.HAR else "backend log"
+        want = c.expect.describe() if c.expect else ""
         if kind is EvidenceKind.HAR and c.har:
             expected = (
                 f"requests to '{c.har.url_contains}'"
                 + (f" {c.har.method}" if c.har.method else "")
                 + (f" with status {c.har.status}" if c.har.status else "")
-                + f": {c.expect.describe()}"
+                + f": {want}"
             )
         else:
-            expected = f"log lines containing '{c.log.contains if c.log else ''}': {c.expect.describe()}"
+            expected = f"log lines containing '{c.log.contains if c.log else ''}': {want}"
         artifacts = self.ctx.repo.list_artifacts(run_id=run.id, test_case_id=tc.id, kind=kind.value)
         if not artifacts:
             return {
@@ -544,7 +603,9 @@ class OutcomeValidator:
         }
 
     # ------------------------------------------------------------------ knowledge
-    def _update_knowledge(self, run_id: str, outcomes: list[BusinessOutcome]) -> list[dict[str, Any]]:
+    def _update_knowledge(
+        self, run_id: str, outcomes: list[BusinessOutcome], cases: list[TestCase]
+    ) -> list[dict[str, Any]]:
         """Process, step and transition statuses from outcomes decided by independently verified checks only."""
         updates: list[dict[str, Any]] = []
         keys = {(o.process_id, o.process_version) for o in outcomes if o.process_id and o.process_version}
@@ -553,8 +614,13 @@ class OutcomeValidator:
                 process = self.ctx.repo.get_process(pid, version)
             except KeyError:
                 continue
-            mine = [o for o in outcomes if o.process_id == pid and o.process_version == version]
-            changed, notes = _decide(process, mine)
+            mine = [
+                o
+                for o in outcomes
+                if o.process_id == pid and o.process_version == version and o.scenario_kind not in _PROBE_KINDS
+            ]
+            covered = {tc.id: set(tc.context.get("process_step_ids") or []) for tc in cases}
+            changed, notes = _decide(process, mine, covered)
             if not changed:
                 continue
             evidence = Evidence(
@@ -588,13 +654,18 @@ def _reached(tc: TestCase, checks: list[OutcomeCheck], by_step: dict[str, StepRe
     """Did the case get as far as its business outcome depends on?
 
     Normally every step except the UI checks' own assertion steps must pass. For a scenario that expects a refusal,
-    only the steps before the attempt must pass; the attempt itself may fail (a refusal looks like that)."""
+    the steps before the attempt must pass and the attempt must have been made: it may pass or fail (a refusal looks
+    like that), but a blocked, skipped or unrun attempt shows nothing."""
     order = [s.id for s in tc.steps]
     ui_steps = {c.step_id for c in checks if c.source is OutcomeSource.UI and c.step_id}
+    probe = tc.context.get("input_probe")
     attempt = [i for i in tc.context.get("attempt_step_ids") or [] if i in order]
     if tc.context.get("expects_refusal") and attempt:
         gate = order[: min(order.index(i) for i in attempt)]
         what = "the steps before the attempt"
+    elif probe:  # the input must have been sent; the field's own message does not decide what was stored
+        gate = [i for i in order if i not in ui_steps and i != probe.get("assert_step_id")]
+        what = "the input was not sent: the steps that send it"
     else:
         gate = [i for i in order if i not in ui_steps]
         what = "the case's steps"
@@ -606,6 +677,16 @@ def _reached(tc: TestCase, checks: list[OutcomeCheck], by_step: dict[str, StepRe
             status = r.status.value if r else "missing"
             detail = f": {r.error}" if r is not None and r.error else ""
             return False, f"{what} did not all pass (step {n} {status}{detail})"[:1000]
+    if tc.context.get("expects_refusal") and attempt:
+        for step_id in attempt:
+            r = by_step.get(step_id)
+            if r is not None and r.status is StepStatus.PASSED:
+                continue
+            if r is not None and r.status is StepStatus.FAILED:
+                break  # refused here; what follows could not be done
+            status = r.status.value if r else "missing"
+            detail = f": {r.error}" if r is not None and r.error else ""
+            return False, f"the refusal was never attempted (the attempt was {status}{detail})"[:1000]
     return True, ""
 
 
@@ -698,12 +779,15 @@ def _independently_rejected(o: BusinessOutcome) -> bool:
     )
 
 
-def _decide(process: BusinessProcess, outcomes: list[BusinessOutcome]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _decide(
+    process: BusinessProcess, outcomes: list[BusinessOutcome], covered: dict[str, set[str]]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """New statuses for the process, its steps and transitions, from independently decided outcomes only.
 
     * a step is verified when its own checks held (independently verified) in an accepted case, refuted when one
       of them did not hold in a case that reached it;
-    * the process is verified when an end-to-end (positive) scenario was accepted in full, refuted when one of its
+    * the process is verified when an end-to-end (positive) scenario was run in full (``covered`` maps each case to
+      the process steps it performs) and accepted, refuted when one of its
       cases was rejected by an independently verified check;
     * a transition is refuted when its step is refuted or a refusal attempt of its step was not refused; it is
       verified when its step is verified and, if it forbids actors, a refusal attempt was accepted."""
@@ -723,7 +807,12 @@ def _decide(process: BusinessProcess, outcomes: list[BusinessOutcome]) -> tuple[
         if o.scenario_kind == "positive" and o.scenario_id:
             positive.setdefault(o.scenario_id, []).append(o)
     proc: RuleStatus | None = None
-    if any(all(o.verdict is A.ACCEPTED for o in group) for group in positive.values()):
+    every_step = {s.id for s in process.steps}
+    if any(
+        all(o.verdict is A.ACCEPTED for o in group)
+        and every_step <= set().union(*(covered.get(o.test_case_id, set()) for o in group))
+        for group in positive.values()
+    ):
         proc = RuleStatus.VERIFIED
     elif any(_independently_rejected(o) for group in positive.values() for o in group):
         proc = RuleStatus.REFUTED
@@ -755,6 +844,22 @@ def _decide(process: BusinessProcess, outcomes: list[BusinessOutcome]) -> tuple[
                 {"kind": "transition", "id": t.id, "name": f"{t.from_state} -> {t.to_state}", "verdict": new.value}
             )
     return (changed if notes else {}), notes
+
+
+def _verified_as_inferred(process: BusinessProcess) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The change, in ``_apply``'s shape, that takes 'verified' off a process version, and what it covers."""
+    was, now = RuleStatus.VERIFIED, RuleStatus.INFERRED
+    steps = [s for s in process.steps if s.status is was]
+    transitions = [t for t in process.transitions if t.status is was]
+    notes = [{"kind": "process", "id": process.id, "name": process.name}] if process.status is was else []
+    notes += [{"kind": "step", "id": s.id, "name": s.name} for s in steps]
+    notes += [{"kind": "transition", "id": t.id, "name": f"{t.from_state} -> {t.to_state}"} for t in transitions]
+    changed = {
+        "process": now if process.status is was else None,
+        "steps": {s.id: now for s in steps},
+        "transitions": {t.id: now for t in transitions},
+    }
+    return changed, notes
 
 
 def _apply(process: BusinessProcess, changed: dict[str, Any], evidence: Evidence) -> BusinessProcess:

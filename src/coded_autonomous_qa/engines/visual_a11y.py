@@ -25,6 +25,7 @@ from coded_autonomous_qa.safety.guards import SafetyError, data_path, resolve_re
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 MAX_PNG_BYTES = 25 * 1024 * 1024
+MAX_PNG_PIXELS = 40_000_000  # a 1280 px wide full-page screenshot, 31,000 px tall
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -47,6 +48,8 @@ def _validate_png_header(path: Path) -> tuple[int, int]:
     if ctype != b"IHDR" or length < 13 or len(raw) < 16 + length:
         raise SafetyError(f"File '{path.name}' has a malformed PNG header.", code="invalid_image")
     width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", raw[16:29])
+    if width * height > MAX_PNG_PIXELS:
+        raise SafetyError(f"File '{path.name}' has too many pixels to compare.", code="file_too_large")
     if (
         width <= 0
         or height <= 0
@@ -91,15 +94,18 @@ def decode_png_rgb(path: Path) -> tuple[int, int, bytes] | None:
             break
     if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0 or color_type not in (0, 2, 3, 4, 6):
         return None
+    if width * height > MAX_PNG_PIXELS:
+        return None
     if color_type == 3 and len(plte) < 3:
         return None
     bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
     stride = width * bpp
     try:
-        inflated = zlib.decompress(bytes(idat))
+        # never expand more than the header promises
+        inflated = zlib.decompressobj().decompress(bytes(idat), height * (stride + 1) + 1)
     except zlib.error:
         return None
-    if len(inflated) < height * (stride + 1):
+    if len(inflated) != height * (stride + 1):
         return None
     recon = bytearray(height * stride)
     for y in range(height):
@@ -348,7 +354,8 @@ class VisualA11yEngine:
                 "Add a descriptive <title> element describing the screen purpose.",
             )
 
-        field_names = Counter(f.name for f in obs.fields if f.name)
+        # radio buttons and checkboxes in one group share a name by design
+        field_names = Counter(f.name for f in obs.fields if f.name and f.type not in ("radio", "checkbox"))
         for name, count in field_names.items():
             if count > 1:
                 add(

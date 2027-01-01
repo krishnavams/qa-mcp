@@ -1,5 +1,7 @@
 """Command-line entry point.
 
+Every command works on the project folder it is run in (see ``config``), like the server does.
+
 ``coded-qa serve``          run the MCP server over stdio (what Coded launches)
 ``coded-qa approvals``      list pending approvals
 ``coded-qa approve <id>``   approve a destructive plan (local human decision; not reachable via MCP)
@@ -7,6 +9,7 @@
 ``coded-qa doctor``         check configuration and integrations
 ``coded-qa coded-config``   print the MCP configuration block for Coded
 ``coded-qa audit``          show recent audit entries
+``coded-qa reset-verified`` list 'verified' business statuses; with --apply set them back to 'inferred'
 """
 
 from __future__ import annotations
@@ -14,9 +17,9 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
-import os
 import shutil
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 from coded_autonomous_qa import __version__
@@ -45,7 +48,7 @@ def cmd_approvals(_: argparse.Namespace) -> int:
     svc = _services()
     items = svc.repo.list_approvals(ApprovalStatus.PENDING)
     if not items:
-        print("No pending approvals.")
+        print(f"No pending approvals in {svc.settings.db_path}.")
     for a in items:
         print(f"{a.id}  {a.subject_type}:{a.subject_id}  requested {a.requested_at}\n    {a.reason}")
     return 0
@@ -90,20 +93,29 @@ def _show_proposal(svc, approval) -> None:
 
 
 def cmd_decide(args: argparse.Namespace, approve: bool) -> int:
+    from coded_autonomous_qa.knowledge.sqlite_repo import NotFound
+
     svc = _services()
-    approval = svc.repo.get_approval(args.approval_id)
+    try:
+        approval = svc.repo.get_approval(args.approval_id)
+    except NotFound:
+        print(
+            f"Approval {args.approval_id} is not in {svc.settings.db_path}. Run this from the project folder "
+            "your coding agent works in.",
+            file=sys.stderr,
+        )
+        return 2
     if approval.subject_type == "test_proposal":
         _show_proposal(svc, approval)
     else:
         _show_subject(svc, approval)
-    if not args.yes:
-        if not sys.stdin.isatty():
-            print("Refusing to decide without an interactive terminal (or pass --yes).", file=sys.stderr)
-            return 2
-        answer = input(f"Type '{'approve' if approve else 'reject'}' to confirm: ").strip().lower()
-        if answer != ("approve" if approve else "reject"):
-            print("Cancelled.")
-            return 1
+    if not sys.stdin.isatty():
+        print("Refusing to decide without an interactive terminal.", file=sys.stderr)
+        return 2
+    answer = input(f"Type '{'approve' if approve else 'reject'}' to confirm: ").strip().lower()
+    if answer != ("approve" if approve else "reject"):
+        print("Cancelled.")
+        return 1
     a = svc.execution.decide_approval(args.approval_id, approve, decided_by=getpass.getuser())
     print(f"{a.id} {a.status.value} by {a.decided_by}; expires {a.expires_at}.")
     return 0
@@ -179,27 +191,57 @@ def cmd_doctor(_: argparse.Namespace) -> int:
 
 
 def cmd_coded_config(args: argparse.Namespace) -> int:
-    project = Path(args.project_dir or os.getcwd()).resolve()
-    uv = shutil.which("uv") or "uv"
-    root = str(project)
+    env = {
+        "CODED_QA_ENVIRONMENT": "qa",
+        "CODED_QA_PERMISSION_MODE": "discovery",
+        "CODED_QA_ALLOWED_HOSTS": "localhost,127.0.0.1",
+        "CODED_QA_HOST_PROFILE": "coded",
+    }
+    if args.project_dir:  # pins every run to one project; without it the folder the agent runs in is used
+        project = Path(args.project_dir).resolve()
+        env |= {
+            "CODED_QA_PROJECT_DIR": str(project),
+            "CODED_QA_ALLOWED_ROOTS": str(project),
+            "CODED_QA_POM_DIRS": str(project / "pages"),
+        }
+    source = str(Path(__file__).resolve().parents[2])
     block = {
         "mcp_servers": {
             "coded-autonomous-qa": {
-                "command": uv,
-                "args": ["--directory", str(Path(__file__).resolve().parents[2]), "run", "coded-qa", "serve"],
-                "env": {
-                    "CODED_QA_ENVIRONMENT": "qa",
-                    "CODED_QA_PERMISSION_MODE": "discovery",
-                    "CODED_QA_ALLOWED_HOSTS": "localhost,127.0.0.1",
-                    "CODED_QA_PROJECT_DIR": root,
-                    "CODED_QA_ALLOWED_ROOTS": root,
-                    "CODED_QA_POM_DIRS": str(project / "pages"),
-                    "CODED_QA_HOST_PROFILE": "coded",
-                },
+                "command": shutil.which("uv") or "uv",
+                # --project, not --directory: the server has to start in the folder the agent runs in
+                "args": ["run", "--project", source, "coded-qa", "serve"],
+                "env": env,
             }
         }
     }
     print(json.dumps(block, indent=2))
+    return 0
+
+
+def cmd_reset_verified(args: argparse.Namespace) -> int:
+    svc = _services()
+    db = svc.settings.db_path
+    print(f"Store: {db}")
+    items = svc.outcomes.reset_verified()["items"]
+    if not items:
+        print("No process, step or transition is marked verified.")
+        return 0
+    for i in items:
+        print(f"  {i['process']} v{i['version']}: {i['kind']} '{i['name']}'  verified -> inferred")
+    if not args.apply:
+        print(f"{len(items)} status(es). Nothing was changed; add --apply to reset them.")
+        return 0
+    if not sys.stdin.isatty():
+        print("Refusing to change stored records without an interactive terminal.", file=sys.stderr)
+        return 2
+    if input("Type 'reset' to confirm: ").strip().lower() != "reset":
+        print("Cancelled.")
+        return 1
+    copy = db.with_name(f"{db.name}.before-reset-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}")
+    svc.repo.backup(copy)
+    svc.outcomes.reset_verified(apply=True)
+    print(f"Reset {len(items)} status(es). The store as it was is kept at {copy}")
     return 0
 
 
@@ -222,12 +264,14 @@ def main(argv: list[str] | None = None) -> int:
     for name, approve in (("approve", True), ("reject", False)):
         p = sub.add_parser(name, help=f"{name.title()} a pending approval")
         p.add_argument("approval_id")
-        p.add_argument("--yes", action="store_true", help="Skip the typed confirmation")
         p.set_defaults(fn=lambda a, approve=approve: cmd_decide(a, approve))
     sub.add_parser("doctor", help="Check configuration").set_defaults(fn=cmd_doctor)
     p = sub.add_parser("coded-config", help="Print the Coded MCP configuration block")
-    p.add_argument("--project-dir", help="Automation project to allow (default: current directory)")
+    p.add_argument("--project-dir", help="Always use this project (default: the folder the agent runs in)")
     p.set_defaults(fn=cmd_coded_config)
+    p = sub.add_parser("reset-verified", help="Set 'verified' business process statuses back to 'inferred'")
+    p.add_argument("--apply", action="store_true", help="Make the change (asks for confirmation); default: preview")
+    p.set_defaults(fn=cmd_reset_verified)
     p = sub.add_parser("audit", help="Show recent audit entries")
     p.add_argument("--limit", type=int, default=30)
     p.set_defaults(fn=cmd_audit)

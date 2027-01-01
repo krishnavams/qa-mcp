@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
 import pytest
 from mcp import Client, StdioServerParameters
 
+from coded_autonomous_qa import cli
 from coded_autonomous_qa.config import PermissionMode
 from coded_autonomous_qa.knowledge import SQLiteKnowledgeRepository
 from coded_autonomous_qa.server import create_server
@@ -195,6 +197,26 @@ async def test_stdio_subprocess(tmp_path, workspace):
         assert status["permission_mode"] == "discovery" and status["environment"] == "qa"
     assert (tmp_path / "stdio-data" / "knowledge.db").exists()
     assert (tmp_path / "stdio-data" / "logs" / "audit.jsonl").read_text().count("get_server_status") == 1
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is not installed")
+async def test_the_generated_command_works_on_the_folder_it_is_started_in(tmp_path, capsys):
+    project = tmp_path / "their-project"
+    (project / "tests").mkdir(parents=True)
+    (project / ".git").mkdir()
+    assert cli.main(["coded-config"]) == 0
+    entry = json.loads(capsys.readouterr().out)["mcp_servers"]["coded-autonomous-qa"]
+    inherited = {k: v for k, v in os.environ.items() if not k.startswith("CODED_QA_")}
+    params = StdioServerParameters(
+        command=entry["command"],
+        args=[entry["args"][0], "--no-sync", *entry["args"][1:]],  # leave the environment under test as it is
+        env={**inherited, **entry["env"]},
+        cwd=project / "tests",
+    )
+    async with Client(params) as c:
+        status = data(await c.call_tool("get_server_status", {}))
+    assert status["data_dir"] == str(project.resolve() / ".qa-mcp")
+    assert status["allowed_roots"] == [str(project.resolve())]
 
 
 async def test_action_requests_are_not_masked_but_results_are(server):

@@ -144,10 +144,12 @@ Every `StepResult` has `verification` (`independently_verified`, `engine_confirm
 
 SQLite (`knowledge.db`, WAL, mode 0600) behind the `KnowledgeRepository` Protocol. Tables: `applications`, `screens`, `screen_states`, `components`, `navigation_edges`, `workflows`, `exploration_runs`, `pom_references`, `business_rules`, `test_cases`, `test_plans`, `test_runs`, `step_results`, `defects`, `approvals`, `change_sets`, `code_dependencies`, `test_history`, `failure_associations`, `evidence_index` (also holds artifact rows), `defect_artifacts`, `capture_issues`, `investigations`, `investigation_events`, `investigation_records`, `business_actors`, `business_processes`, `business_outcomes`, `audit_log`. Schema version 2 added the evidence tables and columns, version 3 the investigation tables and version 4 the business process tables (and, created on open, `business_outcomes`), each via an idempotent in-place migration. Each row keeps the full pydantic record as JSON plus indexed key columns. To change storage, implement the Protocol.
 
-Data location (outside the repository):
+Data location: everything is stored in `<project>/.qa-mcp/`, and passing tests keep all their evidence. The project is the folder the server is started in, or the nearest one above it with `.git`, `pyproject.toml`, `package.json`, `pom.xml` or `build.gradle`. With `CODED_QA_LOCAL_STORAGE=false`, or when started in the home folder, a folder that contains it (`/` included) or a read-only folder, it goes to the user data folder. `CODED_QA_DATA_DIR` overrides both. Run the CLI from the same project as the agent (or share `CODED_QA_DATA_DIR`). Data written earlier to the user folder is not moved automatically.
 
 ```
-~/Library/Application Support/coded-autonomous-qa/
+<data dir>/
+├── graph/              feature graph; graph/features/ holds one graph per requested feature
+├── memory/             memory snapshots, refreshed after observations and runs
 ├── knowledge.db        knowledge base
 ├── reports/            execution, defect and regression reports (.md + .json)
 ├── results/            JUnit files the runner is asked to write
