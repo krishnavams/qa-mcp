@@ -7,6 +7,7 @@
 ``coded-qa doctor``         check configuration and integrations
 ``coded-qa coded-config``   print the MCP configuration block for Coded
 ``coded-qa audit``          show recent audit entries
+``coded-qa reset-verified`` list 'verified' business statuses; with --apply set them back to 'inferred'
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import json
 import os
 import shutil
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 from coded_autonomous_qa import __version__
@@ -202,6 +204,32 @@ def cmd_coded_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reset_verified(args: argparse.Namespace) -> int:
+    svc = _services()
+    db = svc.settings.db_path
+    print(f"Store: {db}")
+    items = svc.outcomes.reset_verified()["items"]
+    if not items:
+        print("No process, step or transition is marked verified.")
+        return 0
+    for i in items:
+        print(f"  {i['process']} v{i['version']}: {i['kind']} '{i['name']}'  verified -> inferred")
+    if not args.apply:
+        print(f"{len(items)} status(es). Nothing was changed; add --apply to reset them.")
+        return 0
+    if not sys.stdin.isatty():
+        print("Refusing to change stored records without an interactive terminal.", file=sys.stderr)
+        return 2
+    if input("Type 'reset' to confirm: ").strip().lower() != "reset":
+        print("Cancelled.")
+        return 1
+    copy = db.with_name(f"{db.name}.before-reset-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}")
+    svc.repo.backup(copy)
+    svc.outcomes.reset_verified(apply=True)
+    print(f"Reset {len(items)} status(es). The store as it was is kept at {copy}")
+    return 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     svc = _services()
     for e in svc.repo.list_audit(args.limit):
@@ -226,6 +254,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("coded-config", help="Print the Coded MCP configuration block")
     p.add_argument("--project-dir", help="Automation project to allow (default: current directory)")
     p.set_defaults(fn=cmd_coded_config)
+    p = sub.add_parser("reset-verified", help="Set 'verified' business process statuses back to 'inferred'")
+    p.add_argument("--apply", action="store_true", help="Make the change (asks for confirmation); default: preview")
+    p.set_defaults(fn=cmd_reset_verified)
     p = sub.add_parser("audit", help="Show recent audit entries")
     p.add_argument("--limit", type=int, default=30)
     p.set_defaults(fn=cmd_audit)

@@ -1009,5 +1009,7 @@ def _business_replay_context(tc: TestCase, new_ids: dict[str, str], investigatio
     if dropped:
         out["dropped_outcome_checks"] = dropped
     out["attempt_step_ids"] = [new_ids[i] for i in ctx.get("attempt_step_ids") or [] if i in new_ids]
+    if (probe := ctx.get("input_probe")) and probe.get("assert_step_id") in new_ids:
+        out["input_probe"] = {**probe, "assert_step_id": new_ids[probe["assert_step_id"]]}
     out["replay_of"] = {"test_case_id": tc.id, "investigation_id": investigation_id}
     return out

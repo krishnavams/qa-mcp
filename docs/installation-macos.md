@@ -85,6 +85,9 @@ uv run coded-qa approve apr_1234abcd      # shows every step, asks you to type "
 
 The CLI must see the same `CODED_QA_DATA_DIR` as the server (default location: nothing to set).
 
+`uv run coded-qa reset-verified` sets `verified` business statuses back to `inferred` (see
+[business intelligence](business-intelligence/README.md#resetting-verified-statuses)).
+
 ## Upgrade / uninstall
 
 ```bash

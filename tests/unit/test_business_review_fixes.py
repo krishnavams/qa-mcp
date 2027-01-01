@@ -71,13 +71,13 @@ def test_an_attempt_that_never_ran_is_not_a_refusal(services, app_db):
     assert bos._case_outcome(services, rid, attempt).verdict is A.BLOCKED
 
 
-def test_an_input_probe_carries_no_check_meant_for_a_successful_submission(services, app_db):
+def test_a_rejected_input_probe_carries_no_check_meant_for_a_successful_submission(services, app_db):
     _ids, pid = bos._process(services, {"create": [_stored_check(app_db)], "submit": [_stored_check(app_db)]})
-    for kind in (ScenarioKind.NEGATIVE, ScenarioKind.BOUNDARY):
-        out = bos._plan(services, pid, kind)
-        for scenario in out["scenarios"]:
-            assert all(tc.context["outcome_checks"] == [] for tc in bos._cases(services, scenario))
-            assert any("input probe" in x for x in scenario["limitations"]), scenario["limitations"]
+    out = bos._plan(services, pid, ScenarioKind.NEGATIVE)
+
+    checks = [c for s in out["scenarios"] for tc in bos._cases(services, s) for c in tc.context["outcome_checks"]]
+
+    assert checks and {c["expect"]["op"] for c in checks} == {"absent"}
 
 
 @pytest.mark.parametrize("kind", [ScenarioKind.DUPLICATE_SUBMISSION, ScenarioKind.FAILURE_RECOVERY])

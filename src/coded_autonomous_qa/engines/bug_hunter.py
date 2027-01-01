@@ -301,10 +301,6 @@ class BugHunterEngine:
         fields = [f for f in obs.fields if f.visible and f.enabled]
         rules = self.ctx.repo.list_rules(app_id)
         specs = field_specs(rules, screen.id, fields)
-        # every other field holds a valid value (rule-aware, cross-field consistent, generated password unless this
-        # is a login form), so each case changes exactly one variable
-        baseline = {f.name: valid_value(specs[f.name]) for f in fields}
-        baseline.update({f.name: v for f, v in build_form_values(rules, screen, token=new_id("t")[-6:])})
         cases: list[TestCase] = []
         for f in fields:
             if f.type == "radio":
@@ -316,7 +312,13 @@ class BugHunterEngine:
                     continue  # a select offers only its options; this is a host/API-level probe
                 if f.type in ("number", "date") and p.category == "format_invalid":
                     continue  # the browser refuses to type these into the input: it tests the browser, not the app
+                # every other field holds a valid value (rule-aware, cross-field consistent, generated password unless
+                # this is a login form), made for this case alone: a stored record found by it is this case's own
+                token = new_id("t")[-6:]
+                baseline = {g.name: valid_value(specs[g.name]) for g in fields}
+                baseline.update({g.name: v for g, v in build_form_values(rules, screen, token=token)})
                 steps = []
+                typed: dict[str, str] = {}
                 for g in fields:
                     value = p.value if g.name == f.name else baseline[g.name]
                     if g.type == "checkbox" and g.name == f.name:
@@ -324,6 +326,7 @@ class BugHunterEngine:
                     st = value_step(g, value)
                     if st is not None:
                         steps.append(st)
+                        typed[g.name] = value
                 if submit and not truncated_by_browser(f, p.value):  # the browser decides a cut value at once
                     steps.append(click_step(submit))
                 expectation = (
@@ -355,6 +358,9 @@ class BugHunterEngine:
                         start_url=screen.url,
                         steps=steps,
                         tags=[p.category],
+                        context={
+                            "probe": {"field": f.name, "token": token, "values": typed, "accepts": p.expect_accept}
+                        },
                     )
                 )
         return cases

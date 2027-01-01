@@ -16,6 +16,8 @@ steps passed.
   did not pass) is ``blocked``. For a scenario that expects a refusal, the attempted step itself may fail: a refused
   action is the expected result, and the checks decide. An attempt that was never made (blocked, skipped, not run) is
   ``blocked``, not a refusal.
+* An input probe (negative or boundary scenario) is judged by what was stored once its input was sent; whether the
+  field showed the right message is the run's own result. Probes never change process, step or transition statuses.
 * The validator runs as an :class:`ExecutionEngine` finish hook: it cannot change the step results or the run outcome,
   and its errors are reported, not raised.
 * Process, step and transition statuses change only on outcomes decided by independently verified checks.
@@ -75,6 +77,8 @@ HOST = VerificationLevel.HOST_REPORTED
 _PRECEDENCE = [A.REJECTED, A.BLOCKED, A.UNVERIFIED, A.ACCEPTED]
 #: Scenarios that exist to show there is exactly one item afterwards.
 _ONE_ITEM_KINDS = {"duplicate_submission", "failure_recovery"}
+#: Scenarios that test input validation, not the process.
+_PROBE_KINDS = {"negative", "boundary"}
 _SHOWN = 200
 
 
@@ -177,6 +181,28 @@ class OutcomeValidator:
             business_acceptance=summary,
             outcomes=[o.model_dump(mode="json") for o in outcomes],
         )
+
+    def reset_verified(self, *, apply: bool = False) -> dict[str, Any]:
+        """Every process, step and transition status that says 'verified', in every stored version; with ``apply``,
+        set back to 'inferred' so that new runs have to earn it again. A person's decision (``coded-qa
+        reset-verified``), not a tool a host can call. Past run outcomes are history and stay as recorded."""
+        items: list[dict[str, Any]] = []
+        for app in self.ctx.repo.list_applications():
+            for latest in self.ctx.repo.list_processes(app.id):
+                for process in self.ctx.repo.list_process_versions(latest.id):
+                    changed, notes = _verified_as_inferred(process)
+                    if not notes:
+                        continue
+                    items += [{**n, "process": process.name, "version": process.version} for n in notes]
+                    if apply:
+                        evidence = Evidence(
+                            kind=EvidenceKind.HUMAN,
+                            summary=f"Reset from verified to inferred by a person: {len(notes)} status(es).",
+                            source_tool="cli:reset-verified",
+                            provenance={"reset": [f"{n['kind']} {n['id']}" for n in notes]},
+                        )
+                        self.ctx.repo.update_process_status(_apply(process, changed, evidence))
+        return {"items": items, "applied": apply}
 
     def record_host_check(
         self,
@@ -338,6 +364,8 @@ class OutcomeValidator:
             reason = f"All {len(required)} required check(s) held, independently verified by the server."
             if base["expects_refusal"]:
                 reason += " The refusal the business expects happened."
+            elif (ctx.get("input_probe") or {}).get("accepts") is False:
+                reason += " No record of this rejected input was found."
         elif blocked := [r for r in required if r.verdict is A.BLOCKED]:
             verdict, reason = A.BLOCKED, "; ".join(f"{r.description}: {r.reason}" for r in blocked)
         else:
@@ -586,7 +614,11 @@ class OutcomeValidator:
                 process = self.ctx.repo.get_process(pid, version)
             except KeyError:
                 continue
-            mine = [o for o in outcomes if o.process_id == pid and o.process_version == version]
+            mine = [
+                o
+                for o in outcomes
+                if o.process_id == pid and o.process_version == version and o.scenario_kind not in _PROBE_KINDS
+            ]
             covered = {tc.id: set(tc.context.get("process_step_ids") or []) for tc in cases}
             changed, notes = _decide(process, mine, covered)
             if not changed:
@@ -626,10 +658,14 @@ def _reached(tc: TestCase, checks: list[OutcomeCheck], by_step: dict[str, StepRe
     like that), but a blocked, skipped or unrun attempt shows nothing."""
     order = [s.id for s in tc.steps]
     ui_steps = {c.step_id for c in checks if c.source is OutcomeSource.UI and c.step_id}
+    probe = tc.context.get("input_probe")
     attempt = [i for i in tc.context.get("attempt_step_ids") or [] if i in order]
     if tc.context.get("expects_refusal") and attempt:
         gate = order[: min(order.index(i) for i in attempt)]
         what = "the steps before the attempt"
+    elif probe:  # the input must have been sent; the field's own message does not decide what was stored
+        gate = [i for i in order if i not in ui_steps and i != probe.get("assert_step_id")]
+        what = "the input was not sent: the steps that send it"
     else:
         gate = [i for i in order if i not in ui_steps]
         what = "the case's steps"
@@ -808,6 +844,22 @@ def _decide(
                 {"kind": "transition", "id": t.id, "name": f"{t.from_state} -> {t.to_state}", "verdict": new.value}
             )
     return (changed if notes else {}), notes
+
+
+def _verified_as_inferred(process: BusinessProcess) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The change, in ``_apply``'s shape, that takes 'verified' off a process version, and what it covers."""
+    was, now = RuleStatus.VERIFIED, RuleStatus.INFERRED
+    steps = [s for s in process.steps if s.status is was]
+    transitions = [t for t in process.transitions if t.status is was]
+    notes = [{"kind": "process", "id": process.id, "name": process.name}] if process.status is was else []
+    notes += [{"kind": "step", "id": s.id, "name": s.name} for s in steps]
+    notes += [{"kind": "transition", "id": t.id, "name": f"{t.from_state} -> {t.to_state}"} for t in transitions]
+    changed = {
+        "process": now if process.status is was else None,
+        "steps": {s.id: now for s in steps},
+        "transitions": {t.id: now for t in transitions},
+    }
+    return changed, notes
 
 
 def _apply(process: BusinessProcess, changed: dict[str, Any], evidence: Evidence) -> BusinessProcess:

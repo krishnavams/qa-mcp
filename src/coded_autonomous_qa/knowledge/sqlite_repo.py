@@ -222,6 +222,19 @@ class SQLiteKnowledgeRepository:
     def close(self) -> None:
         self._conn.close()
 
+    def backup(self, dest: Path) -> None:
+        """A complete, consistent copy of the store (including what is still in the write-ahead log)."""
+        with self._lock:
+            copy = sqlite3.connect(dest)
+            try:
+                self._conn.backup(copy)
+            finally:
+                copy.close()
+        try:
+            dest.chmod(0o600)
+        except OSError:  # pragma: no cover
+            pass
+
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:

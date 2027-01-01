@@ -177,9 +177,20 @@ without an `expected_status`, any other 4xx than 404) reads nothing and decides 
 `count_equals`), a UI check, and a check an earlier case of the same scenario already established are not used for
 the refusal; each is listed as a limitation.
 
-Negative and boundary scenarios are **input probes**: they carry no outcome check, because a step's postconditions
-describe a successful submission with the scenario's own data. Their field-level assertion decides the run, and their
-business verdict is `unverified`.
+Negative and boundary scenarios are **input probes**. Each types data no other case uses. The field-level assertion
+decides the run; the business verdict asks what was stored, from the postcondition checks of the step whose control
+sends the input:
+
+* a **valid edge value** must satisfy those checks as declared;
+* a **rejected input** must leave nothing behind. A database check is used only when it is a plain look-up
+  (`SELECT ... FROM table WHERE column = ?`, including `COUNT(*)`) by values this case typed, other than the one under
+  test: then it must find no row (or count 0). A query with a join, a literal filter or another aggregate, a check that
+  looks the record up by the value under test, and HAR, log, UI and host checks are left out, each listed as a
+  limitation. An `api_get` check expects the record to be absent.
+
+A probe whose submit step fails is `blocked` (nothing was sent), and a probe with no usable check is `unverified`.
+Probes never move process, step or transition statuses. "Nothing stored" is read at the end of the run: an application
+that writes long after answering the submit could be read too early.
 
 The evidence recorder keeps the HAR and backend log of a passing case when one of its checks needs them
 (`context.outcome_evidence_kinds`); otherwise those heavy artifacts are still kept for failed cases only.
@@ -208,6 +219,21 @@ Only `independently_verified` check results move statuses (business states are n
 
 Each change adds `execution` evidence (run id, outcome ids). Confidence caps (`host_inferred` 0.6, `human_declared`
 0.8) still apply; no new process version is created.
+
+### Resetting `verified` statuses
+
+A status stays `verified` until an independently verified check rejects it. To make it be earned again (for example
+after upgrading from a version with a validator bug), run this from the server's folder, naming the project whose
+`.qa-mcp` you want to change:
+
+```bash
+export CODED_QA_PROJECT_DIR=~/work/my-automation-project   # or CODED_QA_DATA_DIR, whichever the server is given
+uv run coded-qa reset-verified           # lists what is marked verified; changes nothing
+uv run coded-qa reset-verified --apply   # asks you to type "reset", keeps a copy of the store, sets them to inferred
+```
+
+The first line it prints is the store it opened; check it is the one you mean. It covers processes, steps and transitions in every stored version. Refuted statuses, business rules and past run
+outcomes are left as they are. It is not an MCP tool.
 
 ### Limits
 
