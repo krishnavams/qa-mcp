@@ -102,7 +102,7 @@ class FixBriefBuilder:
                 ),
                 "regression_test_proposal": (
                     {
-                        "test_name": test_prop.get("test_name"),
+                        "test_name": test_prop.get("title"),
                         "code": test_prop.get("code"),
                         "limitations": test_prop.get("limitations", []),
                         "approval_id": approval_id,

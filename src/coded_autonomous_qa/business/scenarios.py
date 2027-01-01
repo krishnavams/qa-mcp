@@ -382,16 +382,19 @@ class ScenarioPlanner:
         out: list[_Built] = []
         unexecutable: list[str] = []
         by_id = {s.id: s for s in steps}
+        tried: set[tuple[str, str]] = set()
         for t in process.transitions:
             pstep = by_id.get(t.step_id or "")
             if pstep is None:
                 unexecutable.append(f"{t.from_state} -> {t.to_state} ({t.action}): no process step performs it")
                 continue
+            starts = {x.from_state for x in _transitions_of(process, pstep)} | {pstep.from_state}
             for current, n in reach.items():
-                if current == t.from_state or len(out) >= limit:
-                    continue
+                if current in starts or (pstep.id, current) in tried or len(out) >= limit:
+                    continue  # the step is legitimate from any of its own start states
                 if n and steps[n - 1].id == pstep.id:
                     continue  # the same step right after itself: the duplicate-submission scenario covers it
+                tried.add((pstep.id, current))
                 actor = k.refs.actors.get(pstep.actor_id or "")
                 b = _CaseBuilder(self, process, k, ScenarioKind.STATE_TRANSITION)
                 b.flow([*_segments(steps[:n], k), _Segment(actor, [pstep], attempt=True)])
@@ -570,9 +573,10 @@ class ScenarioPlanner:
             if actor is None or actor_id == pstep.actor_id:
                 continue
             forbidden_action = any(_words(f.replace("_", " ")) <= text for f in actor.forbidden if _words(f))
-            excluded = any(
-                actor_id in t.forbidden_actor_ids or (t.allowed_actor_ids and actor_id not in t.allowed_actor_ids)
-                for t in transitions
+            # forbidden by any of the step's transitions, or allowed by none of them
+            excluded = any(actor_id in t.forbidden_actor_ids for t in transitions) or (
+                bool(transitions)
+                and all(t.allowed_actor_ids and actor_id not in t.allowed_actor_ids for t in transitions)
             )
             if forbidden_action or excluded:
                 out.append(actor)
@@ -743,7 +747,12 @@ class _CaseBuilder:
                 "depends on."
             )
         self.step_ids.append(pstep.id)
-        self._case(_Segment(actor, [pstep]), steps, start_url, title=probe.title, tags=probe.tags)
+        if any(c.check for s in same_screen for c in s.postconditions):
+            self.limit(
+                "This is an input probe: the outcome checks of the step's postconditions describe a successful "
+                "submission with this scenario's data, so they are not applied. Only the field-level assertion decides."
+            )
+        self._case(_Segment(actor, [pstep]), steps, start_url, title=probe.title, tags=probe.tags, checked=False)
 
     # ---------------------------------------------------------------- pieces
     def _start(self, actor: BusinessActor | None, *, anonymous: bool = False) -> tuple[list[TestStep], str, str | None]:
@@ -911,12 +920,13 @@ class _CaseBuilder:
         tags: list[str] | None = None,
         attempt: list[str] | None = None,
         expects_refusal: bool | None = None,
+        checked: bool = True,
     ) -> None:
         if not steps:
             self.limit("A segment produced no steps.")
             return
         refusal = seg.attempt if expects_refusal is None else expects_refusal
-        checks = self._checks(seg, steps)
+        checks = self._checks(seg, steps) if checked else []
         self.check_count += len(checks)
         kinds = sorted({_EVIDENCE_OF[c.source] for c in checks if c.source in _EVIDENCE_OF})
         who = seg.actor.name if seg.actor else "anonymous"
@@ -1061,7 +1071,7 @@ class _CaseBuilder:
     ) -> _Built:
         if not self.cases:
             raise _Skip(f"'{title}' produced no test case: " + "; ".join(self.limitations))
-        if not self.check_count:
+        if not self.check_count and self.kind not in (ScenarioKind.NEGATIVE, ScenarioKind.BOUNDARY):
             self.limit(
                 "No outcome check is defined for these steps' postconditions, so the business outcome will be "
                 "'unverified' whatever the steps do. Add a check to the postconditions of the process steps."

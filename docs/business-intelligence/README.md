@@ -138,9 +138,16 @@ for every case, from the case's outcome checks:
 | `accepted` | Every required check held and was **independently verified** by the server. Nothing else is accepted. |
 | `rejected` | A required check did not hold (a missing record, a wrong status, an amount outside its tolerance, a request that was not made, a refusal that did not happen). |
 | `unverified` | Not decided: no check is defined, a source is not configured, evidence is missing or failed its hash check, a value check matched no or several rows, or a check held only by the host's word. |
-| `blocked` | The case did not get as far as its business outcome depends on (a step before it failed or was blocked). For a refusal, only the steps *before* the attempt must pass; the attempt itself may fail. |
+| `blocked` | The case did not get as far as its business outcome depends on (a step before it failed or was blocked). For a refusal, the steps *before* the attempt must pass and the attempt must have been made: it may fail, but a blocked, skipped or unrun attempt is not a refusal. |
 
 A scenario's verdict combines its cases (rejected > blocked > unverified > accepted).
+
+A duplicate-submission or failure-recovery case is `accepted` only with a required check that would fail if there were
+two items: a database value check (for example `SELECT COUNT(*) ...` with `equals_number` `1`), a `count_equals` over
+rows, or an API `count_equals`. "A record exists" holds for two records too, so it leaves the case `unverified`.
+
+A process becomes `verified` only when a run performed every step of an end-to-end scenario and it was accepted; a run
+of some of its cases does not. A later `record_business_check_result` does not re-read the server's own checks.
 
 ### Outcome checks
 
@@ -163,9 +170,14 @@ run, into each generated case that performs the step:
 a check that needs a value the scenario doesn't have is left out, with a limitation.
 
 For a step a scenario expects to be **refused**, its checks are inverted (`equals` → `not_equals`, `exists` →
-`absent`, `matches` → `not_matches`): the postcondition must *not* hold. A check with no opposite (`equals_number`,
+`absent`, `matches` → `not_matches`): the postcondition must *not* hold. An `api_get` answered with 401, 403 (or,
+without an `expected_status`, any other 4xx than 404) reads nothing and decides nothing. A check with no opposite (`equals_number`,
 `count_equals`), a UI check, and a check an earlier case of the same scenario already established are not used for
 the refusal; each is listed as a limitation.
+
+Negative and boundary scenarios are **input probes**: they carry no outcome check, because a step's postconditions
+describe a successful submission with the scenario's own data. Their field-level assertion decides the run, and their
+business verdict is `unverified`.
 
 The evidence recorder keeps the HAR and backend log of a passing case when one of its checks needs them
 (`context.outcome_evidence_kinds`); otherwise those heavy artifacts are still kept for failed cases only.
@@ -255,7 +267,8 @@ classification.
 Classification is derived only from the server's rule and the hypothesis status; it is never declared. A
 hypothesis must be at least `supported` to earn anything other than `unverified_hypothesis`, and `confirmed_defect`
 needs every existing `confirmed` criterion (reproduced in an isolated run, two independent evidence kinds, correlated
-with the failing step, no unresolved contradiction). Host hypotheses stay `unverified_hypothesis` whatever they claim.
+with the failing step, no unresolved contradiction, and the failing step's requests not all answered with 0, 401, 403,
+409, 422, 429, 502, 503 or 504). Host hypotheses stay `unverified_hypothesis` whatever they claim.
 The investigation's classification is the strongest one earned, in the order `confirmed_defect`, `probable_defect`,
 `permission`, `test_data`, `environmental`; the others earned are listed as `competing_classifications`, and the report
 lists them as a risk.

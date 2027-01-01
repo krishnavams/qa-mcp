@@ -790,7 +790,8 @@ class InvestigationEngine:
                     return waiting
                 if self.repo.get_approval(run_approval_id).status is ApprovalStatus.PENDING:
                     return waiting
-                self.execution._check_approval(run_approval_id, plan.plan_id, plan.content_hash)
+                if self._find_run(plan) is None:  # once the run exists, it has used the approval
+                    self.execution._check_approval(run_approval_id, plan.plan_id, plan.content_hash)
         except NotFound as exc:
             raise SafetyError(f"Approval {run_approval_id} does not exist.", code="not_found") from exc
         except SafetyError as exc:

@@ -213,6 +213,17 @@ def run_api_check(api: ApiCheck, expect: Expectation, settings: Settings) -> dic
                         "observed": "HTTP 404 (not found)",
                         "reason": "resource does not exist (HTTP 404)",
                     }
+            elif api.expected_status != status and (
+                status in (401, 403) or (api.expected_status is None and 400 <= status < 500 and status != 404)
+            ):
+                # the resource was never read, so nothing is known about it either way
+                last = {
+                    "verdict": A.UNVERIFIED,
+                    "expected": expected,
+                    "observed": f"HTTP {status}",
+                    "reason": f"the request was refused with HTTP {status}",
+                    "reason_code": "api_request_refused",
+                }
             elif status >= 500 and api.expected_status != status:
                 last = {
                     "verdict": A.UNVERIFIED,

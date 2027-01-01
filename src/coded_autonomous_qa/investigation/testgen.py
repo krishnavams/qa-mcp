@@ -21,7 +21,14 @@ from coded_autonomous_qa.investigation.models import EvidenceRef, Investigation,
 from coded_autonomous_qa.investigation.reproduction import NAVIGATION_KEYS
 from coded_autonomous_qa.investigation.reproduction import _describe as _describe_step
 from coded_autonomous_qa.knowledge import NotFound
-from coded_autonomous_qa.knowledge.models import PomReference, StepAction, TestCase, TestStep, stable_hash
+from coded_autonomous_qa.knowledge.models import (
+    AssertionKind,
+    PomReference,
+    StepAction,
+    TestCase,
+    TestStep,
+    stable_hash,
+)
 from coded_autonomous_qa.safety.guards import SafetyError, resolve_readable_path
 from coded_autonomous_qa.safety.masking import mask_text
 from coded_autonomous_qa.safety.secrets import SECRET_REF
@@ -416,7 +423,15 @@ class RegressionTestGenerator:
             what = "secret" if SECRET_REF.search(step.value or "") else "literal"
             return skip(f"the {what} input value is withheld; supply it from your test-data/secret fixture for {loc}")
         if act in (StepAction.ASSERT, StepAction.OBSERVE):
-            if step.expected:
+            if (check := step.assertion) is not None:
+                if check.kind is AssertionKind.TEXT_VISIBLE and check.value:
+                    return [
+                        f"expect({loc}).to_contain_text({mask_text(check.value)[:300]!r})  "
+                        f"# {info.ref.class_name}.{key}"
+                    ], None
+                if check.kind is not AssertionKind.ELEMENT_VISIBLE:
+                    return skip(f"the '{check.kind.value}' assertion has no generated equivalent; write it for {loc}")
+            elif step.expected:
                 return [
                     f"expect({loc}).to_contain_text({mask_text(step.expected)[:300]!r})  # {info.ref.class_name}.{key}"
                 ], None

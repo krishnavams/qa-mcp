@@ -56,7 +56,8 @@ retried automatically. Production and discovery mode refuse it.
 contradicting references, missing evidence, a confidence with its score inputs, a next diagnostic action and a
 status (`unverified`, `supported`, `rejected`, `confirmed`). `confirmed` needs every criterion: rule-derived claim,
 reproduced in an isolated run, two independent evidence kinds, correlated with the failing step, no
-contradiction. A host-proposed hypothesis cannot exceed `supported`; its references are validated and quoted
+contradiction, and failed requests whose statuses are not explained by the account, test data or environment
+(0, 401, 403, 409, 422, 429, 502, 503, 504). A host-proposed hypothesis cannot exceed `supported`; its references are validated and quoted
 identifiers must appear in the cited server-captured evidence.
 
 **Regression test.** A Pytest proposal built only from POM classes, locator keys and fixtures discovered in

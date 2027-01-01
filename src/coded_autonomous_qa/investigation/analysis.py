@@ -126,7 +126,7 @@ class EvidenceAnalyzer:
         by_kind: dict[EvidenceKind, list[Artifact]] = {}
         for a in usable:
             by_kind.setdefault(a.kind, []).append(a)
-        meta = self._environment(by_kind)
+        meta, meta_captured = self._environment(by_kind)
         for a in by_kind.get(EvidenceKind.CONSOLE_LOG, []):
             self._log_lines(a, "console", ("error", "uncaught", "severe"))
         for a in by_kind.get(EvidenceKind.NETWORK_LOG, []):
@@ -150,7 +150,9 @@ class EvidenceAnalyzer:
         comparison = self._occurrences(defect, inv, failing)
         missing = self._missing(completeness)
         self._standing_unknowns(by_kind)
-        payload = self._payload(inv, defect, inventory, failing, missing, completeness, {}, comparison, run.outcome)
+        payload = self._payload(
+            inv, defect, inventory, failing, missing, completeness, meta_captured, comparison, run.outcome
+        )
         key = {
             "defect": defect.id,
             "run": inv.run_id,
@@ -171,7 +173,7 @@ class EvidenceAnalyzer:
         failing: StepResult | None,
         missing: list[MissingEvidence],
         completeness: dict[str, Any],
-        _unused: dict[str, Any],
+        environment: dict[str, str],
         comparison: list[dict[str, Any]] | None = None,
         outcome: str | None = None,
     ) -> dict[str, Any]:
@@ -182,6 +184,7 @@ class EvidenceAnalyzer:
         return {
             "target": {"defect_id": defect.id, "run_id": inv.run_id, "test_case_id": inv.test_case_id},
             "run_outcome": outcome,
+            "environment": environment,
             "failing_step_id": failing.step_id if failing else None,
             "failing_error": self._clean(failing.error or "") if failing else None,
             "inventory": inventory,
@@ -300,7 +303,11 @@ class EvidenceAnalyzer:
             return None
         return raw[:limit].decode("utf-8", errors="replace"), len(raw) > limit
 
-    def _environment(self, by_kind: dict[EvidenceKind, list[Artifact]]) -> dict[str, Any]:
+    def _environment(self, by_kind: dict[EvidenceKind, list[Artifact]]) -> tuple[dict[str, Any], dict[str, str]]:
+        """The execution's metadata, and the part of it the server itself captured, fit to be reported."""
+        meta: dict[str, Any] = {}
+        captured: dict[str, str] = {}
+        ids: list[Any] = []
         for a in by_kind.get(EvidenceKind.ENVIRONMENT_METADATA, []):
             if (got := self._read(a)) is None:
                 continue
@@ -308,9 +315,17 @@ class EvidenceAnalyzer:
                 data = json.loads(got[0])
             except ValueError:
                 continue
-            if isinstance(data, dict):
-                return data
-        return {}
+            if not isinstance(data, dict):
+                continue
+            if isinstance(found := data.get("correlation_ids"), list):
+                ids += found
+            for k, v in data.items():
+                meta.setdefault(k, v)
+                if a.source is not ArtifactSource.HOST and isinstance(v, (str, int, float, bool)):
+                    captured.setdefault(str(k), self._clean(str(v), 200))
+        if ids:
+            meta["correlation_ids"] = list(dict.fromkeys(str(i) for i in ids))
+        return meta, captured
 
     # ------------------------------------------------------------------ timeline sources
     def _run_entries(self, run: Any) -> None:
@@ -518,7 +533,7 @@ class EvidenceAnalyzer:
             self._unknown(f"HAR {a.id} could not be parsed.", IMPACT["har"], [EvidenceRef(type="artifact", id=a.id)])
             return
         start, end = window
-        itemised = 0
+        facts: list[tuple[bool, int, str, str, int, list[EvidenceRef]]] = []  # (outside the window, entry, ...)
         for n, e in enumerate(entries, 1):
             try:
                 at = _when(e.get("startedDateTime"))
@@ -543,29 +558,35 @@ class EvidenceAnalyzer:
                 ),
                 4,
             )
-            if failed and itemised < MAX_FACTS_PER_SOURCE:
-                fact = self._fact(f"HAR entry {n}: {method} {url} returned HTTP {status}", ref, a, http_status=status)
-                itemised += 1
-                if in_window and failing is not None and fact.kind is FindingKind.OBSERVED_FACT:
-                    self.findings.append(
-                        Finding(
-                            kind=FindingKind.INFERENCE,
-                            statement=(
-                                f"The failed request {method} {url} (HTTP {status}) happened while the failing step "
-                                "was running; it may be related, which this rule alone does not establish."
-                            ),
-                            refs=[*ref, EvidenceRef(type="step", id=failing.step_id)],
-                            rule="failed_request_in_failing_step_window",
-                            derived_from=[fact.id],
-                            trust="derived",
-                        )
+            if failed:
+                facts.append((not in_window, n, method, url, status, ref))
+        # the failing step's own requests are itemised first, then the rest in order, up to the limit
+        for outside, n, method, url, status, ref in sorted(
+            sorted(facts, key=lambda f: f[:2])[:MAX_FACTS_PER_SOURCE], key=lambda f: f[1]
+        ):
+            fact = self._fact(f"HAR entry {n}: {method} {url} returned HTTP {status}", ref, a, http_status=status)
+            if not outside and failing is not None and fact.kind is FindingKind.OBSERVED_FACT:
+                self.findings.append(
+                    Finding(
+                        kind=FindingKind.INFERENCE,
+                        statement=(
+                            f"The failed request {method} {url} (HTTP {status}) happened while the failing step "
+                            "was running; it may be related, which this rule alone does not establish."
+                        ),
+                        refs=[*ref, EvidenceRef(type="step", id=failing.step_id)],
+                        rule="failed_request_in_failing_step_window",
+                        derived_from=[fact.id],
+                        trust="derived",
                     )
+                )
+        if len(facts) > MAX_FACTS_PER_SOURCE:
+            self.notes.append(f"har: {len(facts) - MAX_FACTS_PER_SOURCE} further failed requests not itemised")
 
     def _backend(self, a: Artifact, ids: list[str], meta_ref: list[Artifact]) -> None:
         got = self._read(a)
         if got is None:
             return
-        shown = 0
+        hits: list[tuple[int, list[str], str]] = []
         for n, line in enumerate(got[0].splitlines(), 1):
             by_id = [i for i in ids if i in line]
             level_hit = any(w in line.upper() for w in ("ERROR", "EXCEPTION", "FATAL", "TRACEBACK", "WARN"))
@@ -586,23 +607,27 @@ class EvidenceAnalyzer:
                 ),
                 4,
             )
-            if shown < MAX_FACTS_PER_SOURCE:
-                fact = self._fact(f"backend log line {n}: {clean}", ref, a)
-                shown += 1
-                if by_id and meta_ref:
-                    self.findings.append(
-                        Finding(
-                            kind=FindingKind.INFERENCE,
-                            statement=(
-                                f"Backend log line {n} carries correlation id '{self._clean(by_id[0], 80)}' "
-                                "that the browser recorded for this execution."
-                            ),
-                            refs=[*ref, EvidenceRef(type="artifact", id=meta_ref[0].id)],
-                            rule="backend_log_matches_correlation_id",
-                            derived_from=[fact.id],
-                            trust="derived",
-                        )
+            hits.append((n, by_id, clean))
+        # lines carrying this execution's ids are itemised first, then the rest in order, up to the limit
+        for n, by_id, clean in sorted(sorted(hits, key=lambda h: (not h[1], h[0]))[:MAX_FACTS_PER_SOURCE]):
+            ref = [EvidenceRef(type="artifact", id=a.id, locator=f"line {n}")]
+            fact = self._fact(f"backend log line {n}: {clean}", ref, a)
+            if by_id and meta_ref:
+                self.findings.append(
+                    Finding(
+                        kind=FindingKind.INFERENCE,
+                        statement=(
+                            f"Backend log line {n} carries correlation id '{self._clean(by_id[0], 80)}' "
+                            "that the browser recorded for this execution."
+                        ),
+                        refs=[*ref, EvidenceRef(type="artifact", id=meta_ref[0].id)],
+                        rule="backend_log_matches_correlation_id",
+                        derived_from=[fact.id],
+                        trust="derived",
                     )
+                )
+        if len(hits) > MAX_FACTS_PER_SOURCE:
+            self.notes.append(f"backend_log: {len(hits) - MAX_FACTS_PER_SOURCE} further lines not itemised")
 
     def _occurrences(self, defect: Any, inv: Investigation, failing: StepResult | None) -> list[dict[str, Any]]:
         occ = defect.occurrences

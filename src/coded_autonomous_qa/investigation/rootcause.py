@@ -28,7 +28,13 @@ from coded_autonomous_qa.investigation.models import (
     HypothesisStatus,
     Investigation,
 )
-from coded_autonomous_qa.investigation.signals import SignalMatcher, explain
+from coded_autonomous_qa.investigation.signals import (
+    PERMISSION_STATUSES,
+    TEST_DATA_STATUSES,
+    UNAVAILABLE_STATUSES,
+    SignalMatcher,
+    explain,
+)
 from coded_autonomous_qa.knowledge import NotFound
 from coded_autonomous_qa.knowledge.models import ArtifactSource, stable_hash
 from coded_autonomous_qa.safety.masking import mask_text
@@ -62,6 +68,9 @@ _IDENT = [
     re.compile(r"\b([A-Z][A-Za-z0-9]*(?:Exception|Error))\b"),
     re.compile(r"\bHTTP\s+([1-5]\d\d)\b"),
 ]
+#: Response statuses that point at the account, the test data or the environment rather than at the application.
+_EXPLAINED_STATUSES = PERMISSION_STATUSES | TEST_DATA_STATUSES | UNAVAILABLE_STATUSES
+_WINDOW_STATUS = re.compile(r"\(HTTP (\d{1,3})\)")
 NEXT = {
     "http_failure_near_failing_step": (
         "Inspect how the failed request is handled server-side (backend log for its correlation id, response body) "
@@ -240,6 +249,9 @@ class RootCauseAnalyzer:
                 g,
             )
         cases += self._business_cases(findings, analysis, by_rule, outcome, repro_run, refs_of, matcher)
+        explained = _explained_by_status(by_rule.get("failed_request_in_failing_step_window", []))
+        for case in cases:
+            case["explained_by_status"] = explained and case["rule"] not in SIGNAL_CLASSES
         if outcome == "not_reproduced" and repro_run:
             cases.append(
                 {
@@ -502,6 +514,7 @@ class RootCauseAnalyzer:
             "two_independent_evidence_kinds": len(kinds) >= 2,
             "correlated_with_failing_step": has_step_anchor,
             "no_unresolved_contradiction": not contradicting,
+            "not_explained_by_response_status": not case.get("explained_by_status"),
         }
         if all(criteria.values()):
             status = HypothesisStatus.CONFIRMED
@@ -545,6 +558,12 @@ class RootCauseAnalyzer:
             criteria=criteria,
             classification=classification,
         )
+
+
+def _explained_by_status(window: list[dict[str, Any]]) -> bool:
+    """Every request that failed during the failing step has a status with its own explanation."""
+    statuses = [int(found[-1]) for f in window if (found := _WINDOW_STATUS.findall(f.get("statement", "")))]
+    return bool(statuses) and all(s in _EXPLAINED_STATUSES for s in statuses)
 
 
 def _classify(rule: str | None, status: HypothesisStatus, host: bool) -> Classification:
