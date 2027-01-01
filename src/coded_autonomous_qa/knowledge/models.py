@@ -591,6 +591,7 @@ class Approval(Strict):
     decided_at: str | None = None
     decided_by: str | None = None
     expires_at: str | None = None
+    used_at: str | None = None  # an approval covers one run
 
 
 class ChangeSet(Strict):

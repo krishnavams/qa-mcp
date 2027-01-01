@@ -96,14 +96,13 @@ def cmd_decide(args: argparse.Namespace, approve: bool) -> int:
         _show_proposal(svc, approval)
     else:
         _show_subject(svc, approval)
-    if not args.yes:
-        if not sys.stdin.isatty():
-            print("Refusing to decide without an interactive terminal (or pass --yes).", file=sys.stderr)
-            return 2
-        answer = input(f"Type '{'approve' if approve else 'reject'}' to confirm: ").strip().lower()
-        if answer != ("approve" if approve else "reject"):
-            print("Cancelled.")
-            return 1
+    if not sys.stdin.isatty():
+        print("Refusing to decide without an interactive terminal.", file=sys.stderr)
+        return 2
+    answer = input(f"Type '{'approve' if approve else 'reject'}' to confirm: ").strip().lower()
+    if answer != ("approve" if approve else "reject"):
+        print("Cancelled.")
+        return 1
     a = svc.execution.decide_approval(args.approval_id, approve, decided_by=getpass.getuser())
     print(f"{a.id} {a.status.value} by {a.decided_by}; expires {a.expires_at}.")
     return 0
@@ -222,7 +221,6 @@ def main(argv: list[str] | None = None) -> int:
     for name, approve in (("approve", True), ("reject", False)):
         p = sub.add_parser(name, help=f"{name.title()} a pending approval")
         p.add_argument("approval_id")
-        p.add_argument("--yes", action="store_true", help="Skip the typed confirmation")
         p.set_defaults(fn=lambda a, approve=approve: cmd_decide(a, approve))
     sub.add_parser("doctor", help="Check configuration").set_defaults(fn=cmd_doctor)
     p = sub.add_parser("coded-config", help="Print the Coded MCP configuration block")

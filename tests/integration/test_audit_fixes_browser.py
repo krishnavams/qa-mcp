@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -38,7 +39,7 @@ def site():
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
-            self.wfile.write(b"<input type=password id=pw aria-label=Password>")
+            self.wfile.write(b"<input type=password id=pw aria-label=Password><a href=/redir target=_blank>Help</a>")
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -92,3 +93,17 @@ def test_resolved_secrets_are_not_stored(tmp_path, workspace, site, monkeypatch)
     for path in services.settings.data_dir.rglob("*"):
         if path.is_file():
             assert b"Zx9-topsecret-Q" not in path.read_bytes(), path
+
+
+def test_a_popup_redirect_off_the_allow_list_is_never_requested(tmp_path, workspace, site):
+    base, hits = site
+    _services, out = _run(
+        tmp_path,
+        workspace,
+        base,
+        TestStep(action=StepAction.NAVIGATE, value=f"{base}/page"),
+        TestStep(action=StepAction.CLICK, target="Help"),
+    )
+    time.sleep(1)  # a request already on its way would have arrived by now
+    assert out["outcome"] == "failed"
+    assert [h for h in hits if h[0] == "localhost"] == []

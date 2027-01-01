@@ -105,6 +105,17 @@ class ExplorerEngine:
             )
         return url
 
+    def _crawlable_url(self, app: Application, url: str) -> str:
+        """The crawler goes further than a recorded observation may: it also stays on the application's port.
+        The http and https default ports count as one, so an upgrade to https is still the same application."""
+        url = self._same_app_url(app, url)
+        ports = [None if (p := urlsplit(u).port) in (80, 443) else p for u in (url, app.base_url)]
+        if ports[0] != ports[1]:
+            raise SafetyError(
+                f"{url} is not on the application's port ({urlsplit(app.base_url).netloc}).", code="foreign_port"
+            )
+        return url
+
     # ------------------------------------------------------------------
     # exploration
     # ------------------------------------------------------------------
@@ -117,7 +128,7 @@ class ExplorerEngine:
     ) -> dict[str, Any]:
         app = self._app(app_id)
         require_test_environment(self.ctx.settings, app.environment)
-        url = self._same_app_url(app, start_url or app.base_url)
+        url = self._crawlable_url(app, start_url or app.base_url)
         run_id = new_id("explore")
         run = {
             "id": run_id,
@@ -418,7 +429,7 @@ class ExplorerEngine:
                 continue
             if control.href:
                 try:  # every link target goes through the single navigation resolver
-                    target = self._same_app_url(app, self.ctx.resolve_url(control.href, obs.url))
+                    target = self._crawlable_url(app, self.ctx.resolve_url(control.href, obs.url))
                 except SafetyError as exc:
                     run["skipped"].append({"control": label, "screen": screen.name, "reason": exc.code})
                     continue

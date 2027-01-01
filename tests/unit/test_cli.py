@@ -22,8 +22,10 @@ def test_approve_via_cli(services, settings, monkeypatch, capsys):
     env(monkeypatch, settings)
     assert cli.main(["approvals"]) == 0
     assert apr in capsys.readouterr().out
-    assert cli.main(["approve", apr]) == 2  # no TTY and no --yes → refuses
-    assert cli.main(["approve", apr, "--yes"]) == 0
+    assert cli.main(["approve", apr]) == 2  # no TTY → refuses
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "approve")
+    assert cli.main(["approve", apr]) == 0
     out = capsys.readouterr().out
     assert "DESTRUCTIVE" in out and "approved" in out
     assert services.repo.get_approval(apr).status is ApprovalStatus.APPROVED

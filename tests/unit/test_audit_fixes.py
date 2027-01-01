@@ -175,3 +175,80 @@ def test_the_release_gate_sees_a_failing_test_for_the_change(services, workspace
     assert run_tests("")["verdict"] == "no_go"  # a later run that proves nothing does not clear the failure
     cleared = run_tests(_case("test_one"))
     assert cleared["verdict"] != "no_go" and cleared["failing_tests"] == []
+
+
+def test_an_approval_covers_one_run(services):
+    plan = _plan(services, _step(StepAction.CLICK, "Delete account"), instruction="delete the account")
+    asked = services.execution.start_run(plan["plan_id"])["approval_id"]
+    services.execution.decide_approval(asked, True, "tester")
+    assert services.execution.start_run(plan["plan_id"], approval_id=asked)["run_id"]
+    with pytest.raises(Exception, match="already used"):
+        services.execution.start_run(plan["plan_id"], approval_id=asked)
+    assert services.execution.start_run(plan["plan_id"])["approval_id"] != asked
+
+
+def test_the_approve_command_has_no_way_to_skip_the_person(services):
+    from coded_autonomous_qa import cli
+
+    with pytest.raises(SystemExit):
+        cli.main(["approve", "apr_x", "--yes"])
+
+
+@pytest.mark.parametrize(
+    ("url", "same"),
+    [
+        (f"{BASE}/x", True),
+        ("http://localhost:9999/x", False),
+        ("http://localhost/x", False),
+    ],
+)
+def test_the_crawler_stays_on_the_application_port(services, url, same):
+    app = services.repo.get_application(_app(services))
+    if same:
+        assert services.explorer._crawlable_url(app, url) == url
+    else:
+        with pytest.raises(Exception, match="application's port"):
+            services.explorer._crawlable_url(app, url)
+
+
+def _png(path, width, height, idat):
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
+    return path
+
+
+def test_an_oversized_image_is_refused(tmp_path):
+    import zlib
+
+    from coded_autonomous_qa.engines.visual_a11y import _validate_png_header
+
+    with pytest.raises(Exception, match="too many pixels"):
+        _validate_png_header(_png(tmp_path / "a.png", 100_000, 100_000, zlib.compress(b"")))
+
+
+def test_image_data_larger_than_its_header_says_is_not_expanded(tmp_path):
+    import tracemalloc
+    import zlib
+
+    from coded_autonomous_qa.engines.visual_a11y import decode_png_rgb
+
+    path = _png(tmp_path / "bomb.png", 1, 1, zlib.compress(b"\0" * 200_000_000))
+    tracemalloc.start()
+    try:
+        assert decode_png_rgb(path) is None
+        assert tracemalloc.get_traced_memory()[1] < 20_000_000
+    finally:
+        tracemalloc.stop()
+
+
+@pytest.mark.parametrize("secret", ["123", "9051"])
+def test_short_secrets_are_removed_as_whole_words(secret):
+    redactor = Redactor([secret])
+    assert redactor.text(f"entered {secret} on the card form") == "entered *** on the card form"
+    assert redactor.text(f"order A{secret}9 shipped") == f"order A{secret}9 shipped"

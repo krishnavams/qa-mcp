@@ -13,7 +13,7 @@ Start with `uv run coded-qa doctor` (same env vars as your Coded config) and `uv
 | Evidence shows "file not accessible to the server" | Screenshot written outside the allowed roots (Coded's browser writes to `<cwd>/.coded/screenshots/`) | Include Coded's working directory in `CODED_QA_ALLOWED_ROOTS`. |
 | `requires_approval` | Plan contains destructive steps | `uv run coded-qa approvals`, then `uv run coded-qa approve <id>` in a terminal; call again with `approval_id`. |
 | `approval_mismatch` / `plan_tampered` | Plan changed after creation or approval | Generate a new plan and approve that one. |
-| `coded-qa approve` exits with code 2 | Not an interactive terminal | Run it in Terminal, or pass `--yes` if you have reviewed the plan. |
+| `coded-qa approve` exits with code 2 | Not an interactive terminal | Run it yourself in a terminal. An approval covers one run. |
 | Approvals list is empty although the agent got one | CLI and server use different data dirs | Use the same `CODED_QA_DATA_DIR` (or neither). |
 | `doctor`: "host profile tools verified ✘ — placeholders: ui.click, …" | Using the `pymidsense` template | Create your own profile with real tool names (see coded-integration.md §3). |
 | Action requests have `tool_verified: false` | Same as above | Same as above. |

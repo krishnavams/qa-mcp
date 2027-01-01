@@ -176,9 +176,17 @@ class ExecutionEngine:
             )
         if a.status is not ApprovalStatus.APPROVED:
             raise SafetyError(f"Approval {approval_id} is {a.status.value}.", code="approval_not_granted")
+        if a.used_at:
+            raise SafetyError(
+                f"Approval {approval_id} was already used for a run; ask for a new one.", code="approval_used"
+            )
         if a.expires_at and datetime.fromisoformat(a.expires_at) < datetime.now(UTC):
             raise SafetyError(f"Approval {approval_id} expired.", code="approval_expired")
         return a
+
+    def _use_approval(self, approval: Approval | None) -> None:
+        if approval is not None:
+            self.ctx.repo.save_approval(approval.model_copy(update={"used_at": utcnow()}))
 
     def _destructive_steps(self, cases: list[TestCase]) -> tuple[list[str], list[str]]:
         """Destructive keywords in flagged steps, and flagged steps that match no keyword.
@@ -264,6 +272,7 @@ class ExecutionEngine:
             app_id=app.id, plan_id=plan.id, approval_id=approval.id if approval else None, change_id=change_id
         )
         if engine.mode == "direct":
+            self._use_approval(approval)
             return self._execute_direct(run, cases, start_urls, engine.name)
 
         # Host-mediated: build every request first, so an unverified/unsupported tool refuses the whole run
@@ -296,6 +305,7 @@ class ExecutionEngine:
                             "host, or enable injection; values are never stored or logged."
                         )
                 actions.append(req.model_dump())
+        self._use_approval(approval)
         for tc in cases:
             for step in tc.steps:
                 self.ctx.repo.save_step_result(StepResult(run_id=run.id, test_case_id=tc.id, step_id=step.id))
