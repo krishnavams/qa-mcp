@@ -20,6 +20,7 @@ from coded_autonomous_qa.adapters.framework import ResultParseError, parse_junit
 from coded_autonomous_qa.engines.context import EngineContext, file_evidence, result
 from coded_autonomous_qa.evidence.formats import EvidenceError
 from coded_autonomous_qa.evidence.recorder import CaseSession
+from coded_autonomous_qa.evidence.redaction import Redactor
 from coded_autonomous_qa.knowledge.models import (
     Approval,
     ApprovalStatus,
@@ -46,15 +47,42 @@ from coded_autonomous_qa.safety.guards import (
     destructive_terms,
     require_execution_permission,
     resolve_readable_path,
+    step_text,
 )
 from coded_autonomous_qa.safety.masking import mask_text, mask_value
-from coded_autonomous_qa.safety.secrets import SecretUnavailable, resolve_secrets
+from coded_autonomous_qa.safety.secrets import SecretUnavailable, resolve_secrets, secret_names
 
 log = logging.getLogger("coded_autonomous_qa.execution")
 
 STEP_REPORT_TOOL = "record_step_result"
 _SAFE_TEST_ID = re.compile(r"^[\w./:\-\[\]=,@ ]{1,300}$")
 ASSERTION_ERROR = re.compile(r"assert|expected|mismatch|not (shown|displayed|visible)|did not|should", re.I)
+
+
+def _tests_without_result(requested: list[str], outcomes: list[Any]) -> list[str]:
+    """Requested test ids with no passed, failed or errored entry in the results (a skip proves nothing)."""
+
+    def dotted(text: str) -> str:
+        return (
+            "."
+            + re.sub(r"\.py(?=$|::|/)", "", text.strip().removeprefix("./").rstrip("/"))
+            .replace("::", ".")
+            .replace("/", ".")
+            + "."
+        )
+
+    ran = []
+    for o in outcomes:
+        if o.status != "skipped":
+            name = o.test_id.rsplit("::", 1)[-1]
+            ran += [dotted(o.test_id), dotted(f"{o.classname}::{name}")]
+    missing = []
+    for test_id in requested:
+        want = dotted(test_id)
+        have = ran if "[" in test_id else [re.sub(r"\[.*\]", "", r) for r in ran]
+        if not any(want in r for r in have):
+            missing.append(test_id)
+    return missing
 
 
 class ExecutionEngine:
@@ -81,9 +109,7 @@ class ExecutionEngine:
         flagged = False
         for tc in cases:
             for step in tc.steps:
-                hits = destructive_terms(
-                    " ".join(filter(None, [step.target, step.value, step.expected])), self.ctx.settings
-                )
+                hits = destructive_terms(step_text(step), self.ctx.settings)
                 if hits:
                     step.destructive = True
                     terms.update(hits)
@@ -165,7 +191,7 @@ class ExecutionEngine:
             for st in tc.steps:
                 if not st.destructive:
                     continue
-                hits = destructive_terms(" ".join(filter(None, [st.target, st.value, st.expected])), self.ctx.settings)
+                hits = destructive_terms(step_text(st), self.ctx.settings)
                 terms.update(hits)
                 if not hits:
                     flagged.append(f"{tc.title}: {st.action.value} {st.target or ''}".strip()[:200])
@@ -294,6 +320,35 @@ class ExecutionEngine:
     # ------------------------------------------------------------------
     # direct engines (Playwright, Selenium): the server executes and verifies itself
     # ------------------------------------------------------------------
+    @staticmethod
+    def _redactor(cases: list[TestCase]) -> Redactor:
+        """Knows the secret values these cases refer to, so that no step result is stored with one."""
+        redactor = Redactor()
+        for name in secret_names([tc.model_dump() for tc in cases]):
+            try:
+                redactor.add(resolve_secrets(f"${{secret:{name}}}"))
+            except SecretUnavailable:
+                continue
+        return redactor
+
+    @staticmethod
+    def _redact_outcome(out: StepOutcome, redactor: Redactor) -> None:
+        checked = out.assertion_result or {}
+        observed = checked.get("observed")
+        # A secret too short to search for is still removed from the field the assertion about it read.
+        if "${secret:" in str(checked.get("assertion")) and isinstance(observed, dict) and observed.get("value"):
+            shown = f"'value': {observed['value']!r}"
+            out.actual = (out.actual or "").replace(shown, "'value': '***'")
+            out.error = (out.error or "").replace(shown, "'value': '***'")
+            observed["value"] = "***"
+        out.actual = redactor.text(out.actual or "") or None
+        out.error = redactor.text(out.error or "") or None
+        out.url = redactor.text(out.url) if out.url else out.url
+        out.assertion_result = redactor.scrub(out.assertion_result) if out.assertion_result else None
+        out.console_errors = [redactor.text(c) for c in out.console_errors]
+        out.network_failures = [redactor.text(n) for n in out.network_failures]
+        out.notes = redactor.scrub(out.notes)
+
     def _execute_direct(
         self, run: TestRun, cases: list[TestCase], start_urls: dict[str, str], engine: str
     ) -> dict[str, Any]:
@@ -308,6 +363,8 @@ class ExecutionEngine:
             for step in tc.steps:
                 self.ctx.repo.save_step_result(StepResult(run_id=run.id, test_case_id=tc.id, step_id=step.id))
         self.ctx.repo.save_run(run)
+
+        redactor = self._redactor(cases)
 
         def resolve_value(v: str) -> str:
             # Secrets are resolved inside the server process only, at the moment of typing; never stored.
@@ -374,6 +431,7 @@ class ExecutionEngine:
                                 resolve_url=lambda t, b=base: self.ctx.resolve_url(t, b),
                                 shot_name=f"{tc.id}_{i:02d}_{step.action.value}",
                             )
+                            self._redact_outcome(out, redactor)
                             executed.append((step, out))
                             if out.status in (StepStatus.FAILED, StepStatus.BLOCKED):
                                 failed_at = f"step {i + 1} ({step.action.value}) did not pass"
@@ -480,8 +538,16 @@ class ExecutionEngine:
                 "This run was executed by a direct engine; host reports are not accepted.", code="run_not_host_mediated"
             )
         self._check_host_dependency(run_id, pending, pending[step_id], status)
+        if pending[step_id].status is not StepStatus.PENDING:
+            raise SafetyError(
+                f"Step {step_id} was already reported; a recorded result cannot be changed. Start a new run.",
+                code="step_already_reported",
+            )
         step = self._step(pending[step_id].test_case_id, step_id)
         assertion_check = self._check_host_assertion(step, status, actual)
+        cases = [self.ctx.repo.get_test_case(i) for i in run.summary.get("test_cases", [])]
+        redactor = self._redactor(cases)
+        actual, error, log_excerpt = (redactor.text(t) if t else t for t in (actual, error, log_excerpt))
         provenance = {
             "reporter": "host",
             "source_tool": source_tool,
@@ -680,7 +746,7 @@ class ExecutionEngine:
             verification[r.verification.value] += 1
         if counts["failed"]:
             outcome = "failed"
-        elif counts["blocked"] or counts["skipped"]:
+        elif not results or counts["blocked"] or counts["skipped"]:
             outcome = "incomplete"
         else:
             outcome = "passed"
@@ -933,7 +999,15 @@ class ExecutionEngine:
             if o.status in ("failed", "error")
         ]
         ev = file_evidence(self.ctx, str(path), kind=EvidenceKind.TEST_RESULT, summary=json.dumps(counts))
-        outcome = "passed" if not failures else "failed"
+        missing = []
+        if "pytest" in run.summary.get("command", ""):  # only pytest ids can be matched to JUnit entries
+            missing = _tests_without_result(run.summary.get("test_ids", []), summary.outcomes)
+        if failures:
+            outcome = "failed"
+        elif missing or not counts["passed"]:
+            outcome = "incomplete"
+        else:
+            outcome = "passed"
         run = run.model_copy(
             update={
                 "state": ExecutionState.EXECUTED,
@@ -943,6 +1017,7 @@ class ExecutionEngine:
                     **run.summary,
                     "counts": counts,
                     "failures": failures,
+                    "tests_without_result": missing,
                     "evidence": ev.model_dump() if ev else None,
                     "outcomes": [o.__dict__ for o in summary.outcomes][:2000],
                 },
@@ -951,8 +1026,12 @@ class ExecutionEngine:
         self.ctx.repo.save_run(run)
         return result(
             ExecutionState.EXECUTED,
-            f"Ingested {len(summary.outcomes)} result(s) from the runner: {counts}. Test history updated.",
+            f"Ingested {len(summary.outcomes)} result(s) from the runner: {counts}. Outcome: {outcome}. "
+            + (f"No result for: {', '.join(missing[:10])}. " if missing else "")
+            + "Test history updated.",
             run_id=run_id,
+            outcome=outcome,
             counts=counts,
             failures=failures[:50],
+            tests_without_result=missing,
         )

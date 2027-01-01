@@ -52,6 +52,7 @@ from coded_autonomous_qa.safety.guards import (
     destructive_terms,
     require_test_environment,
     resolve_readable_path,
+    split_identifier,
     validate_app_url,
 )
 from coded_autonomous_qa.safety.masking import mask_text, mask_value
@@ -410,7 +411,9 @@ class ExplorerEngine:
             if not control.enabled:
                 continue
             label = control.label.strip()
-            if hits := destructive_terms(label, self.ctx.settings):
+            link = urlsplit(control.href or "")
+            where = split_identifier(" ".join(filter(None, [link.path, link.query, control.selector])))
+            if hits := destructive_terms(f"{label} {where}", self.ctx.settings):
                 run["skipped"].append({"control": label, "screen": screen.name, "reason": f"destructive ({hits[0]})"})
                 continue
             if control.href:

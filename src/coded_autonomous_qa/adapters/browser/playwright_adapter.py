@@ -87,6 +87,7 @@ class PlaywrightAdapter(BrowserAdapter):
         self._context.route("**/*", self._route)
         self._context.on("page", self._watch)
         self.page = self._context.new_page()
+        self._guard_redirects(self.page)
         self._console.clear()
         self._network.clear()
 
@@ -137,6 +138,32 @@ class PlaywrightAdapter(BrowserAdapter):
             handle.close()
         except Exception:
             pass
+
+    def _guard_redirects(self, page: Any) -> None:
+        """Check every hop of a server redirect before it is requested.
+
+        ``route`` only sees the first URL of a redirect chain, so this uses the DevTools protocol. Chromium only,
+        and only for the driven tab: on other browsers and in tabs a page opens, a redirect is refused after the
+        request was sent (``_check_location``)."""
+        if self.browser_name != "chromium":
+            return
+        session = self._context.new_cdp_session(page)
+        main_frame = session.send("Page.getFrameTree")["frameTree"]["frame"]["id"]
+
+        def paused(event: dict[str, Any]) -> None:
+            request = {"requestId": event["requestId"]}
+            url = event["request"]["url"]
+            if event.get("frameId") == main_frame:
+                try:
+                    self.url_guard(url)
+                except Exception:
+                    self._blocked.append(url)
+                    session.send("Fetch.failRequest", {**request, "errorReason": "BlockedByClient"})
+                    return
+            session.send("Fetch.continueRequest", request)
+
+        session.on("Fetch.requestPaused", paused)
+        session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "resourceType": "Document"}]})
 
     def _route(self, route: Any) -> None:
         req = route.request

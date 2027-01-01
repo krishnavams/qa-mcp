@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from pathlib import Path
+from typing import Any
 from urllib.parse import SplitResult, urljoin, urlsplit, urlunsplit
 
 from coded_autonomous_qa.config import TEST_ENVIRONMENTS, PermissionMode, Settings
@@ -204,6 +205,22 @@ def require_execution_permission(settings: Settings) -> None:
             code="discovery_only",
         )
     require_test_environment(settings)
+
+
+def split_identifier(text: str | None) -> str:
+    """``#deleteAccount`` / ``remove_user`` / ``/items/5/delete`` as words, so keywords can be found in them."""
+    return re.sub(r"[_\-/.#=?&]+", " ", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text or ""))
+
+
+def step_text(step: Any) -> str:
+    """Everything that says what a step does. For a click or key press that includes how the target is located:
+    a button described as "the bin" with the selector ``#delete-account`` still deletes."""
+    parts = [step.target, step.value, step.expected]
+    if step.action.value in ("click", "press"):
+        el = step.element
+        locators = [step.selector, el and el.css, el and el.test_id, el and el.name, el and el.text, el and el.label]
+        parts += [split_identifier(x) for x in locators if x]
+    return " ".join(filter(None, parts))
 
 
 def destructive_terms(text: str, settings: Settings) -> list[str]:

@@ -29,7 +29,7 @@ from coded_autonomous_qa.knowledge.models import (
     TestStep,
     utcnow,
 )
-from coded_autonomous_qa.safety.guards import SafetyError, data_path, destructive_terms
+from coded_autonomous_qa.safety.guards import SafetyError, data_path, destructive_terms, step_text
 from coded_autonomous_qa.safety.masking import mask_text, mask_value
 
 KEYS = {"enter", "tab", "escape", "esc", "backspace", "space", "arrowdown", "arrowup"}
@@ -242,7 +242,7 @@ class NaturalLanguageTestingEngine:
                 s.pom_ref = match.get("pom_ref")
             elif app_id and s.action in (StepAction.FILL, StepAction.SELECT, StepAction.CHECK, StepAction.CLICK):
                 ambiguities.append(f"'{s.target}' is not a known field/control of this application yet.")
-            hits = destructive_terms(" ".join(filter(None, [s.target, s.value, s.expected])), self.ctx.settings)
+            hits = destructive_terms(step_text(s), self.ctx.settings)
             s.destructive = bool(hits)
             resolved.append(
                 {
@@ -314,7 +314,8 @@ class NaturalLanguageTestingEngine:
                 parsed_steps[i] = nav.model_copy(update={"value": url})
         if parsed_steps and parsed_steps[0].action is StepAction.NAVIGATE:
             start_url = parsed_steps[0].value or app.base_url
-            parsed_steps = parsed_steps[1:]
+            if len(parsed_steps) > 1:  # a plan that only opens a page keeps the step, so the run can fail
+                parsed_steps = parsed_steps[1:]
         for i, st in enumerate(parsed_steps):
             if st.assertion is None and st.action in (StepAction.ASSERT, StepAction.OBSERVE) and st.expected:
                 parsed = parse_assertion(st.expected)

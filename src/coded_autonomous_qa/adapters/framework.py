@@ -51,6 +51,7 @@ class TestOutcome:
     duration_s: float
     message: str = ""
     details: str = ""
+    classname: str = ""
 
 
 @dataclass
@@ -101,7 +102,13 @@ def parse_junit_xml(path: Path) -> ResultSummary:
             duration = 0.0
         summary.outcomes.append(
             TestOutcome(
-                test_id=test_id, file=file, status=status, duration_s=duration, message=message[:2000], details=details
+                test_id=test_id,
+                file=file,
+                status=status,
+                duration_s=duration,
+                message=message[:2000],
+                details=details,
+                classname=classname,
             )
         )
     return summary

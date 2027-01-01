@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import quote, quote_plus
 
 from coded_autonomous_qa.evidence.formats import EvidenceError
-from coded_autonomous_qa.safety.masking import MASK, SENSITIVE_KEYS, mask_text
+from coded_autonomous_qa.safety.masking import MASK, is_sensitive_key, mask_text
 
 #: Secrets shorter than this are not substituted (they would garble ordinary text); patterns still apply.
 MIN_SECRET_LENGTH = 4
@@ -51,7 +51,7 @@ _TEXT_RESOURCE_EXT = (".html", ".htm", ".css", ".js", ".json", ".txt", ".svg", "
 
 def _is_sensitive_name(name: str) -> bool:
     low = name.strip().lower()
-    return low in SENSITIVE_HEADERS or bool(_HEADER_NAME_HINT.search(low)) or bool(SENSITIVE_KEYS.search(low))
+    return low in SENSITIVE_HEADERS or bool(_HEADER_NAME_HINT.search(low)) or is_sensitive_key(name.strip())
 
 
 class Redactor:
