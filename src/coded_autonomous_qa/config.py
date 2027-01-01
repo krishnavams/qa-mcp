@@ -6,11 +6,14 @@ reports, audit log) lives **outside the repository**:
 
 * macOS: ``~/Library/Application Support/coded-autonomous-qa``
 * other: ``$XDG_DATA_HOME/coded-autonomous-qa`` (``~/.local/share/...``)
-* project-local (default inside a project): ``<project root>/.qa-mcp``. The project is ``CODED_QA_PROJECT_DIR``, or the
-  nearest folder at or above the working directory with ``.git``, ``pyproject.toml``, ``package.json``, ``pom.xml`` or
-  ``build.gradle``. ``CODED_QA_LOCAL_STORAGE=false`` switches it off.
+* project-local (the default): ``<project>/.qa-mcp``. ``CODED_QA_LOCAL_STORAGE=false`` switches it off.
 
 ``CODED_QA_DATA_DIR`` overrides all of them.
+
+The project is ``CODED_QA_PROJECT_DIR``, or where the server was started (an MCP client starts it where the coding
+agent runs): the nearest folder at or above with ``.git``, ``pyproject.toml``, ``package.json``, ``pom.xml`` or
+``build.gradle``, else that folder itself. The home folder, folders that contain it (``/`` included) and read-only
+folders are never taken. The project is also what may be read unless ``CODED_QA_ALLOWED_ROOTS`` says otherwise.
 """
 
 from __future__ import annotations
@@ -359,12 +362,23 @@ def _project_root(start: Path) -> Path | None:
     return None
 
 
+def _project_folder(start: Path) -> Path | None:
+    """The folder the QA work is about: the project around ``start``, else ``start`` itself. The home folder, any folder
+    that contains it (``/`` included) and folders that cannot be written are never taken."""
+    if root := _project_root(start):
+        return root
+    if Path.home().resolve().is_relative_to(start) or not os.access(start, os.W_OK):
+        return None
+    return start
+
+
 def load_settings() -> Settings:
     explicit_data_dir = _env("DATA_DIR")
     local_storage = _env_bool("LOCAL_STORAGE", False)
-    detected = _project_root(Path.cwd().resolve()) if _env("LOCAL_STORAGE") is None else None
     project_dir_raw = _env("PROJECT_DIR")
     resolved_project_dir = Path(project_dir_raw).expanduser().resolve() if project_dir_raw else None
+    project = resolved_project_dir or _project_folder(Path.cwd().resolve())
+    detected = project if _env("LOCAL_STORAGE") is None else None
     if explicit_data_dir:
         resolved_data_dir = Path(explicit_data_dir).expanduser().resolve()
     elif resolved_project_dir is not None:
@@ -383,8 +397,11 @@ def load_settings() -> Settings:
         evidence = evidence.model_copy(update={"keep_passed": "all"})  # the project keeps every proof
     allowed_roots_raw = _env_list("ALLOWED_ROOTS")
     allowed_roots = _paths(allowed_roots_raw)
-    if resolved_project_dir is not None and not allowed_roots_raw:
-        allowed_roots = [resolved_project_dir]
+    if project is not None and not allowed_roots_raw:
+        allowed_roots = [project]
+    pom_dirs = _paths(_env_list("POM_DIRS"))
+    if not pom_dirs and project is not None and (pages := project / "pages").is_dir():
+        pom_dirs = [pages] if any(pages.is_relative_to(root) for root in allowed_roots) else []
     kwargs: dict = {
         "data_dir": resolved_data_dir,
         "local_storage": local_storage,
@@ -392,7 +409,7 @@ def load_settings() -> Settings:
         "environment": _env("ENVIRONMENT", "local"),
         "permission_mode": PermissionMode(_env("PERMISSION_MODE", "discovery")),
         "allowed_roots": allowed_roots,
-        "pom_dirs": _paths(_env_list("POM_DIRS")),
+        "pom_dirs": pom_dirs,
         "test_dirs": _paths(_env_list("TEST_DIRS")),
         "app_db_paths": _paths(_env_list("APP_DB_PATHS")),
         "app_databases": _databases(_env_list("APP_DATABASES")),

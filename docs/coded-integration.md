@@ -2,20 +2,18 @@
 
 ## 1. Register the MCP server
 
-Coded reads MCP servers from `mcp_servers` in `~/.config/coded/config.json` (user) or `./.coded/config.json` (project — Coded asks you to trust a project before it starts its MCP servers). Use absolute macOS paths; `uv --directory` makes the command independent of Coded's working directory.
+Coded reads MCP servers from `mcp_servers` in `~/.config/coded/config.json` (user) or `./.coded/config.json` (project — Coded asks you to trust a project before it starts its MCP servers). Use absolute macOS paths for `uv` and the server's folder. `uv run --project` uses that folder's code and leaves the server in Coded's working directory, which is how it knows your project. Don't use `uv --directory`: it moves the server into its own folder. One entry works for every project.
 
 ```json
 {
   "mcp_servers": {
     "coded-autonomous-qa": {
       "command": "/opt/homebrew/bin/uv",
-      "args": ["--directory", "/Users/you/tools/coded-autonomous-qa-mcp", "run", "coded-qa", "serve"],
+      "args": ["run", "--project", "/Users/you/tools/coded-autonomous-qa-mcp", "coded-qa", "serve"],
       "env": {
         "CODED_QA_ENVIRONMENT": "qa",
         "CODED_QA_PERMISSION_MODE": "discovery",
         "CODED_QA_ALLOWED_HOSTS": "localhost,127.0.0.1,*.qa.mybank.internal",
-        "CODED_QA_ALLOWED_ROOTS": "/Users/you/work/automation",
-        "CODED_QA_POM_DIRS": "/Users/you/work/automation/pages",
         "CODED_QA_HOST_PROFILE": "coded",
         "CODED_QA_TEST_RUNNER_CMD": "python -m pytest"
       }
@@ -24,7 +22,7 @@ Coded reads MCP servers from `mcp_servers` in `~/.config/coded/config.json` (use
 }
 ```
 
-`uv run coded-qa coded-config --project-dir /Users/you/work/automation` prints this block with your paths. Ready-made files: [`examples/coded/config.discovery.json`](../examples/coded/config.discovery.json) and [`examples/coded/config.execution.json`](../examples/coded/config.execution.json). Intel Macs: `uv` is usually `/usr/local/bin/uv` (`which uv`).
+`uv run coded-qa coded-config`, run in the server's folder, prints this block with your paths. Add `--project-dir <folder>` only to pin every run to one project. Ready-made files: [`examples/coded/config.discovery.json`](../examples/coded/config.discovery.json) and [`examples/coded/config.execution.json`](../examples/coded/config.execution.json). Intel Macs: `uv` is usually `/usr/local/bin/uv` (`which uv`).
 
 Coded also needs `"browser": true` (and Playwright) for its `browser` tool. The server's tools appear to the Coded model as `mcp__coded-autonomous-qa__<tool>` and go through Coded's normal permission gate.
 

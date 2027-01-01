@@ -39,7 +39,7 @@ def test_proofs_default_to_the_project_folder_even_from_a_subdirectory(tmp_path,
     s = load_settings()
     assert s.data_dir == root.resolve() / ".qa-mcp"
     assert s.evidence.keep_passed == "all"
-    assert s.allowed_roots == []  # where proofs are written does not widen what may be read
+    assert s.allowed_roots == [root.resolve()]  # the project the agent works in may be read, nothing else
 
 
 def test_local_storage_can_be_switched_off(tmp_path, clean_env):
@@ -51,9 +51,44 @@ def test_local_storage_can_be_switched_off(tmp_path, clean_env):
     assert s.evidence.keep_passed == "screenshots"
 
 
-def test_outside_a_project_the_user_data_dir_is_kept(tmp_path, clean_env):
-    clean_env.chdir(tmp_path)
-    assert load_settings().data_dir.name != ".qa-mcp"
+def test_the_folder_the_server_starts_in_is_the_project_even_without_project_files(tmp_path, clean_env):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    clean_env.chdir(plain)
+    s = load_settings()
+    assert s.data_dir == plain.resolve() / ".qa-mcp"
+    assert s.allowed_roots == [plain.resolve()]
+
+
+@pytest.mark.parametrize("where", ["home", "above home", "filesystem root", "read-only folder"])
+def test_some_folders_are_never_taken_as_the_project(tmp_path, clean_env, where):
+    home = tmp_path / "users" / "me"
+    home.mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    clean_env.setenv("HOME", str(home))
+    clean_env.chdir({"home": home, "above home": home.parent, "filesystem root": "/", "read-only folder": work}[where])
+    if where == "read-only folder":
+        clean_env.setattr("os.access", lambda *a, **k: False)
+    s = load_settings()
+    assert s.data_dir.name != ".qa-mcp" and s.allowed_roots == []
+
+
+def test_what_may_be_read_can_still_be_set_by_hand(tmp_path, clean_env):
+    clean_env.chdir(_project(tmp_path))
+    clean_env.setenv("CODED_QA_ALLOWED_ROOTS", str(tmp_path / "only"))
+    assert load_settings().allowed_roots == [(tmp_path / "only").resolve()]
+
+
+def test_page_objects_are_found_in_the_project_without_being_configured(tmp_path, clean_env):
+    root = _project(tmp_path)
+    clean_env.chdir(root)
+    clean_env.delenv("CODED_QA_POM_DIRS", raising=False)
+    assert load_settings().pom_dirs == []
+    (root / "pages").mkdir()
+    assert load_settings().pom_dirs == [root.resolve() / "pages"]
+    clean_env.setenv("CODED_QA_POM_DIRS", str(root / "po"))
+    assert load_settings().pom_dirs == [root.resolve() / "po"]
 
 
 def test_keep_passed_env_still_wins(tmp_path, clean_env):

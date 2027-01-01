@@ -223,13 +223,12 @@ Each change adds `execution` evidence (run id, outcome ids). Confidence caps (`h
 ### Resetting `verified` statuses
 
 A status stays `verified` until an independently verified check rejects it. To make it be earned again (for example
-after upgrading from a version with a validator bug), run this from the server's folder, naming the project whose
-`.qa-mcp` you want to change:
+after upgrading from a version with a validator bug), run this from your project folder (see
+[installation](../installation-macos.md#configure) for the `coded-qa` command):
 
 ```bash
-export CODED_QA_PROJECT_DIR=~/work/my-automation-project   # or CODED_QA_DATA_DIR, whichever the server is given
-uv run coded-qa reset-verified           # lists what is marked verified; changes nothing
-uv run coded-qa reset-verified --apply   # asks you to type "reset", keeps a copy of the store, sets them to inferred
+coded-qa reset-verified           # lists what is marked verified; changes nothing
+coded-qa reset-verified --apply   # asks you to type "reset", keeps a copy of the store, sets them to inferred
 ```
 
 The first line it prints is the store it opened; check it is the one you mean. It covers processes, steps and transitions in every stored version. Refuted statuses, business rules and past run

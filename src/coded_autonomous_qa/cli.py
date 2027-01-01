@@ -1,5 +1,7 @@
 """Command-line entry point.
 
+Every command works on the project folder it is run in (see ``config``), like the server does.
+
 ``coded-qa serve``          run the MCP server over stdio (what Coded launches)
 ``coded-qa approvals``      list pending approvals
 ``coded-qa approve <id>``   approve a destructive plan (local human decision; not reachable via MCP)
@@ -15,7 +17,6 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
-import os
 import shutil
 import sys
 from datetime import UTC, datetime
@@ -47,7 +48,7 @@ def cmd_approvals(_: argparse.Namespace) -> int:
     svc = _services()
     items = svc.repo.list_approvals(ApprovalStatus.PENDING)
     if not items:
-        print("No pending approvals.")
+        print(f"No pending approvals in {svc.settings.db_path}.")
     for a in items:
         print(f"{a.id}  {a.subject_type}:{a.subject_id}  requested {a.requested_at}\n    {a.reason}")
     return 0
@@ -92,8 +93,18 @@ def _show_proposal(svc, approval) -> None:
 
 
 def cmd_decide(args: argparse.Namespace, approve: bool) -> int:
+    from coded_autonomous_qa.knowledge.sqlite_repo import NotFound
+
     svc = _services()
-    approval = svc.repo.get_approval(args.approval_id)
+    try:
+        approval = svc.repo.get_approval(args.approval_id)
+    except NotFound:
+        print(
+            f"Approval {args.approval_id} is not in {svc.settings.db_path}. Run this from the project folder "
+            "your coding agent works in.",
+            file=sys.stderr,
+        )
+        return 2
     if approval.subject_type == "test_proposal":
         _show_proposal(svc, approval)
     else:
@@ -180,23 +191,27 @@ def cmd_doctor(_: argparse.Namespace) -> int:
 
 
 def cmd_coded_config(args: argparse.Namespace) -> int:
-    project = Path(args.project_dir or os.getcwd()).resolve()
-    uv = shutil.which("uv") or "uv"
-    root = str(project)
+    env = {
+        "CODED_QA_ENVIRONMENT": "qa",
+        "CODED_QA_PERMISSION_MODE": "discovery",
+        "CODED_QA_ALLOWED_HOSTS": "localhost,127.0.0.1",
+        "CODED_QA_HOST_PROFILE": "coded",
+    }
+    if args.project_dir:  # pins every run to one project; without it the folder the agent runs in is used
+        project = Path(args.project_dir).resolve()
+        env |= {
+            "CODED_QA_PROJECT_DIR": str(project),
+            "CODED_QA_ALLOWED_ROOTS": str(project),
+            "CODED_QA_POM_DIRS": str(project / "pages"),
+        }
+    source = str(Path(__file__).resolve().parents[2])
     block = {
         "mcp_servers": {
             "coded-autonomous-qa": {
-                "command": uv,
-                "args": ["--directory", str(Path(__file__).resolve().parents[2]), "run", "coded-qa", "serve"],
-                "env": {
-                    "CODED_QA_ENVIRONMENT": "qa",
-                    "CODED_QA_PERMISSION_MODE": "discovery",
-                    "CODED_QA_ALLOWED_HOSTS": "localhost,127.0.0.1",
-                    "CODED_QA_PROJECT_DIR": root,
-                    "CODED_QA_ALLOWED_ROOTS": root,
-                    "CODED_QA_POM_DIRS": str(project / "pages"),
-                    "CODED_QA_HOST_PROFILE": "coded",
-                },
+                "command": shutil.which("uv") or "uv",
+                # --project, not --directory: the server has to start in the folder the agent runs in
+                "args": ["run", "--project", source, "coded-qa", "serve"],
+                "env": env,
             }
         }
     }
@@ -252,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         p.set_defaults(fn=lambda a, approve=approve: cmd_decide(a, approve))
     sub.add_parser("doctor", help="Check configuration").set_defaults(fn=cmd_doctor)
     p = sub.add_parser("coded-config", help="Print the Coded MCP configuration block")
-    p.add_argument("--project-dir", help="Automation project to allow (default: current directory)")
+    p.add_argument("--project-dir", help="Always use this project (default: the folder the agent runs in)")
     p.set_defaults(fn=cmd_coded_config)
     p = sub.add_parser("reset-verified", help="Set 'verified' business process statuses back to 'inferred'")
     p.add_argument("--apply", action="store_true", help="Make the change (asks for confirmation); default: preview")
